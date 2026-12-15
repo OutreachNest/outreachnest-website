@@ -396,11 +396,11 @@ footer a{color:#4a7a6a;text-decoration:none}
       <div class="source-line" id="lpgc-src">📡 OGRA maximum consumer price (Rs./kg and 11.8&nbsp;kg domestic cylinder). This is the <strong>consumer</strong> price; it is separate from the OGRA <em>producer</em> price (Rs./MT) and is never mixed with it. Verified against the OGRA notification; shown only when verified.</div>
     </div>
 
-    <!-- Brent crude: international commodity, USD per barrel (not a Pakistan fuel price) -->
+    <!-- Brent crude: Europe Brent Spot (EIA/FRED), USD per barrel — not ICE Brent futures, not a Pakistan fuel price -->
     <div class="card" id="brent-card">
-      <div class="card-title">🛢️ Brent Crude Oil — International <span class="badge-src">USD / barrel</span></div>
+      <div class="card-title">🛢️ Brent Crude Oil <span class="badge-src">USD / bbl</span></div>
       <div id="brent-body"><div class="loading"></div></div>
-      <div class="source-line" id="brent-src">📡 International benchmark in US dollars per barrel (USD/bbl) — a different market and unit from Pakistan fuel prices (Rs./litre). Daily spot price, published on trading days only; weekends and holidays show the last market date.</div>
+      <div class="source-line" id="brent-src">📡 Europe Brent Spot price from the U.S. EIA (via EIA or FRED), in US dollars per barrel. This is a daily <strong>spot</strong> price, not an ICE Brent futures quote, and a different market and unit from Pakistan fuel prices (Rs./litre). <strong>Market date</strong> is the trading day of the price; <strong>Last fetched</strong> is when this site last retrieved data. Published on trading days only; weekends and holidays show the last market date.</div>
     </div>
 
     <!-- Gold & Silver -->
@@ -2414,7 +2414,7 @@ window.addEventListener('load', function(){
   setTimeout(function(){ var s2=document.getElementById('stocks-search'); if(s2) s2.value=''; }, 500);
 });
 
-// ── LPG consumer + Brent (PRICE_EXT) — rendered with textContent only; never invents a value ──
+// ── LPG consumer (PRICE_EXT) — rendered with textContent only; never invents a value ──
 (function(){
   function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e;}
   function row(label,val,unit,meta){
@@ -2434,19 +2434,97 @@ window.addEventListener('load', function(){
       box.appendChild(row('11.8 kg domestic cylinder',num(l.cylinder11_8,2),'Rs.',''));
     }).catch(function(){fail(box,'LPG consumer price temporarily unavailable.');});
   }
+  window.addEventListener('load',function(){loadLpgConsumer();});
+})();
+// ==== BRENT_UI BEGIN ====
+// Brent card — Europe Brent Spot (U.S. EIA daily spot, USD/bbl; NOT ICE Brent futures). textContent only.
+// Never invents a price or a change: every figure comes from /api/brent and is validated here before it is drawn.
+(function(){
+  var STALE_DAYS=5, MAX_GAP_DAYS=4;   // previous observation must be <=4 calendar days earlier (weekend + holiday)
+  function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e;}
+  function isIso(s){return typeof s==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(s)&&isFinite(Date.parse(s+'T00:00:00Z'));}
+  function okPrice(n){return typeof n==='number'&&isFinite(n)&&n>0&&n<1000;}
+  function usd(n){return Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});}
+  function dayDiff(a,b){return Math.round((Date.parse(b+'T00:00:00Z')-Date.parse(a+'T00:00:00Z'))/86400000);}
+  function fmtDate(iso){return new Date(iso+'T00:00:00Z').toLocaleDateString('en-GB',{timeZone:'UTC',weekday:'short',day:'numeric',month:'short',year:'numeric'});}
+  function fmtPkt(ms){var d=new Date(ms);if(!isFinite(d.getTime()))return null;
+    return d.toLocaleString('en-PK',{timeZone:'Asia/Karachi',day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'})+' PKT';}
+  function srcLabel(s){s=String(s||'');if(/^EIA/i.test(s))return 'U.S. EIA';if(/FRED/i.test(s))return 'FRED (U.S. EIA data)';return s.slice(0,60)||null;}
+  // Pure view-model: returns {state:'unavailable'} unless a valid price AND a valid market date exist.
+  function brentView(d,nowMs){
+    if(!d||d.ok!==true||!d.latest)return {state:'unavailable'};
+    var l=d.latest;
+    if(!okPrice(l.price)||!isIso(l.marketDate))return {state:'unavailable'};
+    var age=Math.floor((nowMs-Date.parse(l.marketDate+'T00:00:00Z'))/86400000);
+    var v={state:'ok',price:l.price,marketDate:l.marketDate,source:srcLabel(l.source),
+           ageDays:(typeof l.ageDays==='number'&&isFinite(l.ageDays))?l.ageDays:(age>=0?age:null),
+           stale:l.stale===true||age>STALE_DAYS,change:null,fetchedMs:null,refreshFailing:false};
+    var st=d.status||{};
+    var f=(typeof st.lastSuccess==='number'&&st.lastSuccess>0)?st.lastSuccess:Date.parse(l.fetchedAt||'');
+    v.fetchedMs=isFinite(f)&&f>0?f:null;             // a FETCH time — never used as the market date
+    v.refreshFailing=!!st.sourceError;
+    // daily change: only from a valid earlier observation, consistent with the latest row, and not when stale
+    if(!v.stale&&Array.isArray(d.history)&&d.history[0]&&d.history[0].marketDate===l.marketDate&&Math.abs(d.history[0].price-l.price)<0.005){
+      for(var i=1;i<d.history.length;i++){var p=d.history[i];
+        if(p&&isIso(p.marketDate)&&p.marketDate<l.marketDate&&okPrice(p.price)){
+          var gap=dayDiff(p.marketDate,l.marketDate);
+          if(gap>=1&&gap<=MAX_GAP_DAYS){var diff=l.price-p.price;v.change={diff:diff,pct:diff/p.price*100,prevDate:p.marketDate};}
+          break;}}}
+    return v;
+  }
+  function detailRow(label,value,last){
+    var r=el('div','');r.style.cssText='display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:6px 0;'+(last?'':'border-bottom:1px solid var(--border)');
+    var a=el('span','',label);a.style.cssText='font-size:13px;color:var(--dim);flex:0 0 auto';
+    var b=el('span','',value);b.style.cssText='font-size:13px;font-weight:600;color:var(--text);text-align:right;min-width:0';
+    r.appendChild(a);r.appendChild(b);return r;}
+  function note(txt,color){var n=el('div','',txt);n.style.cssText='font-size:11px;color:'+color+';margin-top:8px';return n;}
+  function render(box,v){
+    box.textContent='';
+    if(v.state!=='ok'){var u=el('div','','Data temporarily unavailable');u.style.cssText='font-size:13px;color:var(--muted);padding:18px 0;text-align:center';box.appendChild(u);return;}
+    var amber='#f59e0b';
+    // header row — same pattern as the Gold card (name left, status right)
+    var head=el('div','gold-row');
+    var hl=el('div','');hl.appendChild(el('div','gold-name','Europe Brent Spot'));
+    var sub=el('div','gold-usd','Daily spot price · US dollars per barrel');hl.appendChild(sub);
+    var chip=el('span','',v.stale?('STALE'+(v.ageDays!=null?' · '+v.ageDays+' days old':'')):'LATEST PUBLISHED');
+    chip.style.cssText='font-size:10px;font-weight:700;letter-spacing:.04em;padding:2px 8px;border-radius:999px;white-space:nowrap;border:1px solid '+(v.stale?amber:'var(--green)')+';color:'+(v.stale?amber:'var(--green)');
+    head.appendChild(hl);head.appendChild(chip);box.appendChild(head);
+    // price
+    var main=el('div','');main.style.cssText='display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;padding:12px 0 2px';
+    var price=el('span','','$'+usd(v.price));price.style.cssText='font-size:30px;font-weight:700;line-height:1.1;color:'+(v.stale?'var(--muted)':'var(--yellow)');
+    main.appendChild(price);var unit=el('span','','/ bbl');unit.style.cssText='font-size:12px;color:var(--muted)';main.appendChild(unit);
+    box.appendChild(main);
+    if(v.stale)box.appendChild(note('Last available price — not current','var(--muted)'));
+    // daily change
+    if(v.change){
+      var rd=Math.round(v.change.diff*100)/100, dir=rd>0?'up':rd<0?'dn':'';
+      var sign=rd>0?'+':rd<0?'−':'';
+      var line=el('div','');line.style.cssText='margin-top:6px;font-size:13px';
+      var chg=el('span','row-change'+(dir?' '+dir:''),(rd>0?'▲ ':rd<0?'▼ ':'')+sign+'$'+usd(Math.abs(v.change.diff))+' ('+sign+Math.abs(v.change.pct).toFixed(2)+'%)');
+      chg.style.marginLeft='0';if(!dir)chg.style.color='var(--muted)';
+      line.appendChild(chg);var vs=el('span','',' vs '+fmtDate(v.change.prevDate));vs.style.cssText='font-size:11px;color:var(--muted)';line.appendChild(vs);
+      box.appendChild(line);
+    }else if(!v.stale){box.appendChild(note('Daily change not available (no valid previous observation)','var(--muted)'));}
+    // details — market observation date and fetch time are deliberately separate rows
+    var det=el('div','');det.style.cssText='margin-top:12px';
+    det.appendChild(detailRow('Market date',fmtDate(v.marketDate),false));
+    det.appendChild(detailRow('Source',v.source||'Not stated',false));
+    det.appendChild(detailRow('Last fetched',(v.fetchedMs?fmtPkt(v.fetchedMs):null)||'Not available',true));
+    box.appendChild(det);
+    // notes
+    if(v.stale)box.appendChild(note('⚠ Stale: the latest market price is '+(v.ageDays!=null?v.ageDays+' days':'several days')+' old and the source has not published a newer one. Do not treat it as the current price.',amber));
+    else if(v.ageDays!=null&&v.ageDays>=1)box.appendChild(note('Latest published market date (weekend/holiday or publication lag) — not a live quote.','var(--muted)'));
+    if(v.refreshFailing&&!v.stale)box.appendChild(note('The most recent refresh attempt failed; showing the last stored price.','var(--muted)'));
+  }
   function loadBrent(){
     var box=document.getElementById('brent-body');if(!box)return;
-    fetch('/api/brent').then(function(r){return r.json();}).then(function(d){
-      box.textContent='';
-      if(!d||!d.latest){fail(box,'Brent price not available yet. No value is shown until a market price has been fetched from the source.');return;}
-      var l=d.latest,meta='Market date '+l.marketDate+' · Source: '+l.source+' · fetched '+String(l.fetchedAt||'').slice(0,16).replace('T',' ')+' UTC';
-      var r=row('🛢️ Brent crude',num(l.price,2),'USD/bbl',meta);box.appendChild(r);
-      if(l.stale){var w=el('div','','⚠ Stale: last market price is '+l.ageDays+' days old. The source has not published a newer price.');w.style.cssText='font-size:11px;color:#b45309;padding:2px 0 6px 0';box.appendChild(w);}
-      else if(l.ageDays>=1){var n=el('div','','Latest published market date (weekend/holiday or publication lag) — not a live quote.');n.style.cssText='font-size:10px;color:var(--muted)';box.appendChild(n);}
-    }).catch(function(){fail(box,'Brent price temporarily unavailable.');});
+    fetch('/api/brent').then(function(r){if(!r.ok)throw new Error('http');return r.json();})
+      .then(function(d){render(box,brentView(d,Date.now()));})
+      .catch(function(){render(box,{state:'unavailable'});});
   }
-  window.addEventListener('load',function(){loadLpgConsumer();loadBrent();});
+  window.addEventListener('load',loadBrent);
 })();
+// ==== BRENT_UI END ====
 </script>
 </body>
 </html>

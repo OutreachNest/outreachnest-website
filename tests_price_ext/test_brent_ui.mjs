@@ -1,0 +1,144 @@
+// Frontend tests for the Brent card (market.html). Runs the REAL BRENT_UI block from the page against a tiny fake DOM
+// with injected fetch and a fixed clock. No jsdom, no network. Run via: sh tests_price_ext/run_all.sh
+import fs from 'fs';
+import { t, summary } from './harness.mjs';
+if (!process.env.BASE_MARKET || !process.env.PATCHED_MARKET) { console.error('Run via run_all.sh (needs BASE_MARKET and PATCHED_MARKET)'); process.exit(2); }
+const base = fs.readFileSync(process.env.BASE_MARKET, 'utf8'), cur = fs.readFileSync(process.env.PATCHED_MARKET, 'utf8');
+const A = cur.indexOf('// ==== BRENT_UI BEGIN'), B = cur.indexOf('// ==== BRENT_UI END ====');
+t('BRENT_UI block markers present', A > 0 && B > A);
+const block = cur.slice(A, B);
+
+// ── fake DOM
+class N {
+  constructor(tag) { this.tag = tag; this.className = ''; this.children = []; this._t = ''; this.style = {}; }
+  set textContent(v) { this._t = String(v); this.children = []; }
+  get textContent() { return this._t + this.children.map(c => c.textContent).join(''); }
+  appendChild(c) { this.children.push(c); return c; }
+}
+const flat = n => [n, ...n.children.flatMap(flat)];
+const NOW = Date.parse('2026-12-15T17:30:00Z');
+class FixedDate extends Date { static now() { return NOW; } constructor(...a) { if (a.length) super(...a); else super(NOW); } }
+async function show(api, opts = {}) {
+  const box = new N('div'); let onload = null;
+  const document = { createElement: tag => new N(tag), getElementById: id => id === 'brent-body' ? box : null };
+  const window = { addEventListener: (ev, fn) => { if (ev === 'load') onload = fn; } };
+  const fetchFn = async url => {
+    if (opts.reject) throw new Error('network');
+    if (opts.status && opts.status !== 200) return { ok: false, status: opts.status, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => { if (opts.badJson) throw new Error('bad json'); return api; } };
+  };
+  new Function('document', 'window', 'fetch', 'Date', block)(document, window, fetchFn, FixedDate);
+  onload(); await new Promise(r => setTimeout(r, 5));
+  return { box, text: box.textContent, nodes: flat(box) };
+}
+const row = (marketDate, price) => ({ marketDate, price, unit: 'USD/bbl', source: 'S' });
+const latest = (o = {}) => ({ marketDate: '2026-12-11', price: 73.55, unit: 'USD/bbl', source: 'FRED / U.S. EIA (DCOILBRENTEU) Europe Brent spot', fetchedAt: '2026-12-14T00:00:00.000Z', ageDays: 4, stale: false, ...o });
+const api = (o = {}) => ({ ok: true, unit: 'USD per barrel', latest: latest(), history: [row('2026-12-11', 73.55), row('2026-12-10', 72.10)],
+  status: { lastSuccess: Date.parse('2026-12-15T17:00:47Z'), lastAttempt: Date.parse('2026-12-15T17:00:47Z'), sourceError: null, sheetError: null }, ...o });
+const priceNode = r => r.nodes.find(n => /^\$\d/.test(n._t) && n.style.cssText && /font-size:30px/.test(n.style.cssText));
+
+// ── 1. valid data: every required element, correct format
+let r = await show(api());
+t('title area data: "Europe Brent Spot" subtitle shown', /Europe Brent Spot/.test(r.text));
+t('price formatted $XX.XX / bbl', /\$73\.55/.test(r.text) && /\/ bbl/.test(r.text));
+t('market date shown with label (11 Dec 2026)', /Market date/.test(r.text) && /11 Dec 2026/.test(r.text));
+t('source shown with label and mapped to FRED (U.S. EIA data)', /Source/.test(r.text) && /FRED \(U\.S\. EIA data\)/.test(r.text));
+t('last fetched shown in PKT with label', /Last fetched/.test(r.text) && /PKT/.test(r.text) && /15 Dec 2026/.test(r.text) && /(10:00\s?(am|pm))|22:00/i.test(r.text));
+t('fresh data labelled "LATEST PUBLISHED", not stale', /LATEST PUBLISHED/.test(r.text) && !/STALE/.test(r.text));
+t('price uses the Gold-card accent colour (var(--yellow))', /var\(--yellow\)/.test(priceNode(r).style.cssText));
+t('header row reuses Gold card classes (gold-row / gold-name)', r.nodes.some(n => n.className === 'gold-row') && r.nodes.some(n => n.className === 'gold-name'));
+t('market date and fetch time are SEPARATE rows with different values', (() => {
+  const md = r.nodes.find(n => n._t === 'Market date'), lf = r.nodes.find(n => n._t === 'Last fetched');
+  return md && lf && /11 Dec 2026/.test(r.text.split('Market date')[1].split('Source')[0]) && /15 Dec 2026/.test(r.text.split('Last fetched')[1]) && !/15 Dec 2026/.test(r.text.split('Market date')[1].split('Source')[0]); })());
+t('EIA source mapped to "U.S. EIA"', /U\.S\. EIA/.test((await show(api({ latest: latest({ source: 'EIA (api.eia.gov) spot price, Europe Brent' }) }))).text));
+t('never labelled ICE Brent in the rendered card', !/\bICE\b/.test(r.text));
+
+// ── 2. daily change from valid previous observation only
+t('up move: ▲ +$1.45 (+2.01%) vs 10 Dec 2026', /▲ \+\$1\.45 \(\+2\.01%\)/.test(r.text) && /vs .*10 Dec 2026/.test(r.text) && r.nodes.some(n => n.className === 'row-change up'));
+let d = await show(api({ history: [row('2026-12-11', 73.55), row('2026-12-10', 75.00)] }));
+t('down move: ▼ −$1.45 (−1.93%) styled dn', /▼ −\$1\.45 \(−1\.93%\)/.test(d.text) && d.nodes.some(n => n.className === 'row-change dn'));
+d = await show(api({ history: [row('2026-12-11', 73.55), row('2026-12-10', 73.55)] }));
+t('unchanged: no arrow, neutral, $0.00 (0.00%)', /\$0\.00 \(0\.00%\)/.test(d.text) && !/[▲▼]/.test(d.text) && d.nodes.some(n => n.className === 'row-change'));
+d = await show(api({ latest: latest({ marketDate: '2026-12-14', ageDays: 1 }), history: [row('2026-12-14', 73.55), row('2026-12-11', 71.00)] }));
+t('Friday -> Monday (3-day gap) is a valid previous observation', /▲ \+\$2\.55 \(\+3\.59%\)/.test(d.text) && /vs .*11 Dec 2026/.test(d.text));
+d = await show(api({ history: [row('2026-12-11', 73.55), row('2026-12-04', 70)] }));
+t('7-day gap is NOT used as a "daily" change', !/[▲▼]/.test(d.text) && /Daily change not available/.test(d.text) && !/vs /.test(d.text));
+d = await show(api({ history: [row('2026-12-11', 73.55)] }));
+t('no previous observation -> no change, honest note', !/[▲▼]/.test(d.text) && /Daily change not available/.test(d.text));
+d = await show(api({ history: undefined }));
+t('history missing -> no change, card still shows the price', /\$73\.55/.test(d.text) && /Daily change not available/.test(d.text));
+d = await show(api({ history: [row('2026-12-11', 73.55), { marketDate: '2026-12-10', price: 0 }, row('2026-12-09', 72.00)] }));
+t('invalid previous price (0) skipped; next valid one used if within gap', /▲ \+\$1\.55/.test(d.text) && /vs .*09 Dec 2026|vs .*9 Dec 2026/.test(d.text));
+d = await show(api({ history: [row('2026-12-11', 73.55), { marketDate: '2026-12-10', price: NaN }, { marketDate: '2026-12-09', price: 'abc' }] }));
+t('only invalid previous prices -> no change invented', !/[▲▼]/.test(d.text) && /Daily change not available/.test(d.text));
+d = await show(api({ history: [row('2026-12-11', 99.99), row('2026-12-10', 72.10)] }));
+t('history[0] inconsistent with latest -> change suppressed', !/[▲▼]/.test(d.text));
+d = await show(api({ history: [row('2026-12-11', 73.55), row('2026-12-12', 70), row('2026-12-10', 72.10)] }));
+t('future-dated history row ignored', /vs .*10 Dec 2026/.test(d.text) && /\+\$1\.45/.test(d.text));
+
+// ── 3. stale data is identified and never shown as current
+d = await show(api({ latest: latest({ marketDate: '2026-12-04', ageDays: 11, stale: true }), history: [row('2026-12-04', 73.55), row('2026-12-03', 72.10)] }));
+t('stale: chip "STALE · 11 days old", not "LATEST"', /STALE · 11 days old/.test(d.text) && !/LATEST PUBLISHED/.test(d.text));
+t('stale: "Last available price — not current" and explicit warning', /Last available price — not current/.test(d.text) && /Do not treat it as the current price/.test(d.text));
+t('stale: price drawn muted (not the "current" accent colour)', /var\(--muted\)/.test(priceNode(d).style.cssText) && !/var\(--yellow\)/.test(priceNode(d).style.cssText));
+t('stale: no daily change shown (even though history exists)', !/[▲▼]/.test(d.text) && !/Daily change not available/.test(d.text));
+t('stale: market date still shown truthfully', /4 Dec 2026/.test(d.text));
+d = await show(api({ latest: latest({ marketDate: '2026-11-20', ageDays: 2, stale: false }), history: [row('2026-11-20', 73.55)] }));
+t('client-side guard: API says fresh but date is 25 days old -> treated as stale', /STALE/.test(d.text) && !/LATEST PUBLISHED/.test(d.text));
+d = await show(api({ latest: latest({ ageDays: 2 }) }));
+t('weekend/holiday lag note shown for 1-5 day old data', /not a live quote/.test(d.text));
+d = await show(api({ status: { lastSuccess: Date.parse('2026-12-15T17:00:47Z'), sourceError: 'source temporarily unavailable' } }));
+t('failing refresh: neutral note, last stored price still labelled with its real market date', /most recent refresh attempt failed/.test(d.text) && /11 Dec 2026/.test(d.text));
+
+// ── 4. no valid price -> "Data temporarily unavailable" (and never $0.00)
+const bad = [
+  ['latest null (no data yet)', api({ latest: null, history: [] })],
+  ['ok:false', api({ ok: false })],
+  ['price 0', api({ latest: latest({ price: 0 }) })],
+  ['price negative', api({ latest: latest({ price: -5 }) })],
+  ['price NaN', api({ latest: latest({ price: NaN }) })],
+  ['price string', api({ latest: latest({ price: '73.55' }) })],
+  ['price missing', api({ latest: { marketDate: '2026-12-11', source: 'S' } })],
+  ['price absurd (>=1000)', api({ latest: latest({ price: 5000 }) })],
+  ['market date missing', api({ latest: latest({ marketDate: undefined }) })],
+  ['market date garbage', api({ latest: latest({ marketDate: 'yesterday' }) })],
+  ['market date impossible', api({ latest: latest({ marketDate: '2026-13-45' }) })],
+  ['empty object', {}], ['null body', null],
+];
+for (const [label, body] of bad) { const x = await show(body); t('unavailable: ' + label, x.text === 'Data temporarily unavailable' && !/\$/.test(x.text)); }
+t('unavailable: HTTP 500', (await show(api(), { status: 500 })).text === 'Data temporarily unavailable');
+t('unavailable: HTTP 403', (await show(api(), { status: 403 })).text === 'Data temporarily unavailable');
+t('unavailable: network error', (await show(api(), { reject: true })).text === 'Data temporarily unavailable');
+t('unavailable: invalid JSON', (await show(api(), { badJson: true })).text === 'Data temporarily unavailable');
+d = await show(api({ latest: latest({ marketDate: undefined, fetchedAt: '2026-12-15T17:00:47Z' }) }));
+t('fetch timestamp is NEVER promoted to market date (unavailable instead)', d.text === 'Data temporarily unavailable');
+
+// ── 5. fetch-time handling
+d = await show(api({ status: { sourceError: null } }));
+t('no lastSuccess: falls back to the record fetch time (14 Dec 2026, PKT), labelled Last fetched', /Last fetched/.test(d.text) && /14 Dec 2026/.test(d.text) && /PKT/.test(d.text));
+d = await show(api({ status: {}, latest: latest({ fetchedAt: 'not a date' }) }));
+t('no usable fetch time anywhere: "Not available", nothing fabricated', /Last fetched\s*Not available/.test(d.text.replace(/\s+/g, ' ').replace('Last fetchedNot available', 'Last fetched Not available')) || /Not available/.test(d.text));
+d = await show(api({ latest: latest({ source: '<img src=x onerror=alert(1)>' }) }));
+t('hostile source text is rendered as plain text (textContent), length-capped', /<img src=x onerror=alert\(1\)>/.test(d.text));
+
+// ── 6. static markup and safety
+t('block never uses innerHTML / insertAdjacentHTML / document.write', !/innerHTML|insertAdjacentHTML|document\.write/.test(block));
+const card = cur.slice(cur.indexOf('<div class="card" id="brent-card">'), cur.indexOf('<!-- Gold & Silver -->'));
+t('card title is "🛢️ Brent Crude Oil" with USD / bbl badge', /<div class="card-title">🛢️ Brent Crude Oil <span class="badge-src">USD \/ bbl<\/span><\/div>/.test(card));
+t('card text says spot, NOT ICE Brent futures; ICE only appears in a negation', /not an ICE Brent futures quote/.test(card) && (card.match(/ICE Brent/g) || []).length === 1);
+t('card explains Market date vs Last fetched', /Market date<\/strong> is the trading day/.test(card) && /Last fetched<\/strong> is when this site last retrieved/.test(card));
+t('card keeps id="brent-body" loader placeholder', /id="brent-body"><div class="loading"><\/div>/.test(card));
+
+// ── 7. no regression: only the Brent card, the old Brent loader and its listener changed
+const idx = (s, x) => { const i = s.indexOf(x); if (i < 0) throw new Error('missing ' + x); return i; };
+const bCardS = idx(base, '    <!-- Brent crude'), bGold = idx(base, '    <!-- Gold & Silver -->');
+const cCardS = idx(cur, '    <!-- Brent crude'), cGold = idx(cur, '    <!-- Gold & Silver -->');
+const bIife = idx(base, '// ── LPG consumer'), cIife = idx(cur, '// ── LPG consumer');
+t('everything before the Brent card is unchanged (header, exchange rates, fuel, LPG card)', base.slice(0, bCardS) === cur.slice(0, cCardS));
+t('Gold & Silver card, PSX, and ALL page scripts up to the LPG script are byte-identical', base.slice(bGold, bIife) === cur.slice(cGold, cIife));
+const bEnd = idx(base, 'loadLpgConsumer();loadBrent();});\n})();\n') + 'loadLpgConsumer();loadBrent();});\n})();\n'.length;
+const cEnd = idx(cur, '// ==== BRENT_UI END ====\n') + '// ==== BRENT_UI END ====\n'.length;
+t('everything after the Brent script (rest of page) is byte-identical', base.slice(bEnd) === cur.slice(cEnd));
+const lpgFn = (s, end) => s.slice(idx(s, '  function loadLpgConsumer(){'), idx(s, end));
+t('LPG consumer loader is byte-identical', lpgFn(base, '  function loadBrent(){') === lpgFn(cur, "  window.addEventListener('load',function(){loadLpgConsumer();});"));
+summary('brent-ui');

@@ -3588,7 +3588,13 @@ export default {
 // fuel `lpg` column. Brent is an international commodity in USD/bbl and is never mixed with Pakistan fuel (Rs).
 const BRENT_MIN_USD = 10, BRENT_MAX_USD = 300;      // sanity band; outside = rejected, never stored
 const BRENT_STALE_AFTER_DAYS = 5;                    // weekend + a holiday is fine; older than this is flagged stale
-const BRENT_THROTTLE_MS = 6 * 3600 * 1000;           // at most one fetch attempt per 6h (cron runs hourly)
+const BRENT_THROTTLE_MS = 6 * 3600 * 1000;           // after a SUCCESSFUL refresh: at most one fetch attempt per 6h (cron runs hourly)
+const BRENT_RETRY_AFTER_FAILURE_MS = 50 * 60 * 1000; // after a FAILED refresh: retry on the next hourly cron (50 min < cron period, so cron jitter cannot skip it)
+const BRENT_FETCH_TIMEOUT_MS = 10000;                // per HTTP attempt
+const BRENT_RETRY_DELAY_MS = 1500;                   // pause before the single in-run retry of a transient failure
+const BRENT_RETRY_AFTER_MAX_MS = 5000;               // a longer server "Retry-After" is not waited for (next cron retries instead)
+const BRENT_FRED_LOOKBACK_DAYS = 60;                 // FRED request window (~40 trading days; only the 30 newest rows are used)
+const BRENT_FETCH_UA = 'OutreachNest-Market/1.0 (getoutreachnest.com)';
 const BRENT_HISTORY_MAX = 800;
 const LPG_CONSUMER_KG_MIN = 50, LPG_CONSUMER_KG_MAX = 1000;
 const LPG_CYLINDER_KG = 11.8;
@@ -3682,8 +3688,50 @@ function mergeBrentHistory(history, rows, meta) {
 // Fetch (network injected for tests). Primary EIA API (needs EIA_API_KEY secret), fallback FRED public CSV.
 // A source counts as successful ONLY if it yields at least one VALID observation (numeric, in range, not future,
 // no conflicting duplicate). A response that parses but has no usable rows falls through to the next source.
-async function fetchBrentRows(env, fetchFn, nowMs) {
-  const attempts = [], todayIso = new Date(nowMs || Date.now()).toISOString().slice(0, 10);
+// Transient failures (network error, timeout, HTTP 408/425/429/5xx incl. Cloudflare 520-524) get ONE controlled in-run retry;
+// permanent ones (other 4xx, unparseable body) do not. Diagnostic text stays in protected KV status; it is never public.
+function brentRedact(m) { return String(m).replace(/api_key=[^&\s]+/g, 'api_key=***'); }
+function brentIsTransientStatus(st) { return st === 408 || st === 425 || st === 429 || (st >= 500 && st <= 599); }
+function brentRetryDelayMs(resp) {
+  const ra = resp && resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('Retry-After') : null;
+  if (ra !== null && ra !== undefined && ra !== '') {
+    const secs = Number(ra);
+    if (Number.isFinite(secs) && secs >= 0) return secs * 1000 <= BRENT_RETRY_AFTER_MAX_MS ? Math.max(secs * 1000, BRENT_RETRY_DELAY_MS) : -1; // -1 = too long, do not wait
+  }
+  return BRENT_RETRY_DELAY_MS;
+}
+// GET with timeout + at most one retry for transient failures. Returns the body (text or parsed JSON) or throws Error(trace).
+async function brentGet(fetchFn, url, init, kind, sleepFn) {
+  const trace = [], maxAttempts = 2;
+  for (let n = 1; n <= maxAttempts; n++) {
+    let transient = false, delay = BRENT_RETRY_DELAY_MS;
+    try {
+      const r = await fetchFn(url, { ...init, signal: AbortSignal.timeout(BRENT_FETCH_TIMEOUT_MS) });
+      if (!r.ok) {
+        trace.push('HTTP ' + r.status + ' (attempt ' + n + ')');
+        if (!brentIsTransientStatus(r.status)) throw new Error(trace.join('; '));
+        transient = true; delay = brentRetryDelayMs(r);
+      } else {
+        return kind === 'json' ? await r.json() : await r.text();
+      }
+    } catch (e) {
+      const msg = brentRedact(e && e.message || e);
+      if (trace.length && trace[trace.length - 1].indexOf('attempt ' + n) !== -1) throw e;   // already a recorded permanent failure
+      trace.push((e && e.name === 'TimeoutError' ? 'timeout' : 'error: ' + msg) + ' (attempt ' + n + ')');
+      transient = true;
+    }
+    if (!transient || n === maxAttempts || delay < 0) break;
+    await sleepFn(delay);
+  }
+  throw new Error(trace.join('; '));
+}
+function brentFredUrl(nowMs) {
+  const start = new Date(nowMs - BRENT_FRED_LOOKBACK_DAYS * 86400000).toISOString().slice(0, 10);
+  return 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=DCOILBRENTEU&cosd=' + start;
+}
+async function fetchBrentRows(env, fetchFn, nowMs, sleepFn) {
+  const attempts = [], now = nowMs || Date.now(), todayIso = new Date(now).toISOString().slice(0, 10);
+  const sleep = sleepFn || (ms => new Promise(res => setTimeout(res, ms)));
   const usable = (parsed, label) => {
     if (!parsed.ok) throw new Error(parsed.error || label + ' unparseable');
     const v = validBrentRows(parsed.rows, todayIso);
@@ -3694,18 +3742,17 @@ async function fetchBrentRows(env, fetchFn, nowMs) {
     try {
       const u = 'https://api.eia.gov/v2/petroleum/pri/spt/data/?api_key=' + encodeURIComponent(env.EIA_API_KEY) +
         '&frequency=daily&data[0]=value&facets[series][]=RBRTE&sort[0][column]=period&sort[0][direction]=desc&length=30';
-      const r = await fetchFn(u, { signal: AbortSignal.timeout(15000) });
-      if (!r.ok) throw new Error('EIA HTTP ' + r.status);
-      const v = usable(parseEiaBrentJson(await r.json()), 'EIA');
+      const body = await brentGet(fetchFn, u, { headers: { 'Accept': 'application/json', 'User-Agent': BRENT_FETCH_UA } }, 'json', sleep);
+      const v = usable(parseEiaBrentJson(body), 'EIA');
       return { ok: true, source: 'EIA (api.eia.gov) spot price, Europe Brent', series: 'RBRTE', rows: v.good.slice(0, 30), rejected: v.rejected, attempts };
-    } catch (e) { attempts.push('EIA: ' + String(e && e.message || e).replace(/api_key=[^&\s]+/g, 'api_key=***')); }
+    } catch (e) { attempts.push('EIA: ' + brentRedact(e && e.message || e)); }
   } else attempts.push('EIA: EIA_API_KEY not configured');
   try {
-    const r = await fetchFn('https://fred.stlouisfed.org/graph/fredgraph.csv?id=DCOILBRENTEU', { signal: AbortSignal.timeout(15000) });
-    if (!r.ok) throw new Error('FRED HTTP ' + r.status);
-    const v = usable(parseFredBrentCsv(await r.text()), 'FRED');
+    // Only the recent window is requested (cosd=); the former request downloaded the whole history back to 1987.
+    const body = await brentGet(fetchFn, brentFredUrl(now), { headers: { 'Accept': 'text/csv, text/plain;q=0.9, */*;q=0.5', 'User-Agent': BRENT_FETCH_UA } }, 'text', sleep);
+    const v = usable(parseFredBrentCsv(body), 'FRED');
     return { ok: true, source: 'FRED / U.S. EIA (DCOILBRENTEU) Europe Brent spot', series: 'DCOILBRENTEU', rows: v.good.slice(0, 30), rejected: v.rejected, attempts };
-  } catch (e) { attempts.push('FRED: ' + String(e && e.message || e)); }
+  } catch (e) { attempts.push('FRED: ' + brentRedact(e && e.message || e)); }
   return { ok: false, error: 'all Brent sources failed', attempts };
 }
 const BRENT_SHEET_BATCH = 100;   // Apps Script brent-upsert accepts at most 100 rows per call
@@ -3717,19 +3764,22 @@ async function refreshBrent(env, opts) {
   let history = JSON.parse((await kv.get('brent_history')) || '[]');
   // Records the Sheet reported as conflict/invalid are preserved for investigation and NOT re-sent every run.
   const syncable = () => history.filter(h => !h.sheetSynced && h.sheetState !== 'conflict' && h.sheetState !== 'invalid');
-  if (!o.force && status.lastAttempt && nowMs - status.lastAttempt < BRENT_THROTTLE_MS && !syncable().length) return { skipped: 'throttled' };
+  // Healthy -> at most one attempt per 6h. After a failure -> retry on the next hourly cron (never wait 6h for a recovered source).
+  const minGap = status.error ? BRENT_RETRY_AFTER_FAILURE_MS : BRENT_THROTTLE_MS;
+  if (!o.force && status.lastAttempt && nowMs - status.lastAttempt < minGap && !syncable().length) return { skipped: 'throttled' };
   const fetchedAt = new Date(nowMs).toISOString();
-  const res = await fetchBrentRows(env, fetchFn, nowMs);
+  const res = await fetchBrentRows(env, fetchFn, nowMs, o.sleepFn);
   status.lastAttempt = nowMs;
+  status.attempts = res.attempts || [];                 // protected diagnostics (KV only): per-source outcome of the latest run
   let merged = { added: [], unchanged: [], conflicts: [] }, rejected = [];
   if (res.ok && res.rows.length) {
     rejected = res.rejected || [];
     merged = mergeBrentHistory(history, res.rows, { source: res.source, series: res.series, fetchedAt });
     history = merged.history;
-    status.lastSuccess = nowMs; status.source = res.source; status.error = null;   // only when valid observations were accepted
+    status.lastSuccess = nowMs; status.source = res.source; status.error = null; status.failures = 0;   // only when valid observations were accepted
     if (merged.conflicts.length) status.conflicts = merged.conflicts.slice(0, 10);
   } else {
-    status.error = res.error || 'no valid Brent observations'; status.attempts = res.attempts;
+    status.error = res.error || 'no valid Brent observations'; status.failures = (status.failures || 0) + 1; status.lastFailure = nowMs;
     console.error('[brent] fetch failed:', (res.attempts || []).join(' | '));
   }
   // Sheet mirror in batches of <=100. A row is marked synced ONLY by its own result (inserted/unchanged).
@@ -3779,8 +3829,9 @@ function brentApiPayload(history, status, nowMs) {
     latest: latest ? { marketDate: latest.date, price: latest.price, unit: 'USD/bbl', source: latest.source,
                        fetchedAt: latest.fetchedAt, ageDays: fr.ageDays, stale: fr.stale } : null,
     history: (history || []).slice(0, 30).map(h => ({ marketDate: h.date, price: h.price, unit: 'USD/bbl', source: h.source })),
+    // Public status is deliberately generic: source/Apps Script error text and per-source diagnostics stay in protected KV (brent_status).
     status: { lastSuccess: status.lastSuccess || null, lastAttempt: status.lastAttempt || null,
-              sourceError: status.error || null, sheetError: status.sheetError || null }
+              sourceError: status.error ? 'source temporarily unavailable' : null, sheetError: status.sheetError ? 'archive sync pending' : null }
   };
 }
 

@@ -3544,59 +3544,97 @@ export default {
 // ── Fuel scraper — called by cron every 6h ───────────────────────────────────
 async function fetchAndSaveFuelRates(env) {
 
-  // Helper: parse PSO HTML — extracts supply-point prices (exclusive of freight per PSO note)
-  // PSO HTML: product name and price are in adjacent <td> cells — match the </td><td> boundary.
-  // [^<]* stays within one cell; \s*<td[^>]*> bridges to the price cell without crossing other rows.
+  // Helper: parse PSO HTML (production parser as deployed in Worker version 8c95b900;
+  // reconstructed from the deployed bundle, comments of the original source are not recoverable)
   function parsePsoHtml(html) {
-    const petrolM  = html.match(/PREMIER[^<]*<\/td>\s*<td[^>]*>\s*Rs\.?\s*([\d,]+(?:\.\d+)?)\s*(?:\/\s*(?:Ltr|Litre|L))?\s*<\/td>/i);
-    const dieselM  = html.match(/(?:HI-CETANE|HIGH.SPEED.DIESEL)[^<]*<\/td>\s*<td[^>]*>\s*Rs\.?\s*([\d,]+(?:\.\d+)?)\s*(?:\/\s*(?:Ltr|Litre|L))?\s*<\/td>/i);
-    const keroM    = html.match(/<td[^>]*>\s*SKO\s*<\/td>\s*<td[^>]*>\s*Rs\.?\s*([\d,]+(?:\.\d+)?)\s*(?:\/\s*(?:Ltr|Litre|L))?\s*<\/td>/i);
-    // LDO: PSO supply-point price (exclusive of freight) — not equivalent to OGRA consumer retail
-    const ldoM     = html.match(/<td[^>]*>\s*LDO\s*<\/td>\s*<td[^>]*>\s*Rs\.?\s*([\d,]+(?:\.\d+)?)\s*(?:\/\s*(?:Ltr|Litre|L))?\s*<\/td>/i);
-    // Date: "Effective From: December 05, 2026" or "Last Updated on: 5 December 2026"
-    const dateM    = html.match(/Effective\s+From\s*:?\s*([A-Za-z]+\s+\d{1,2},?\s+\d{4})/i)
-                  || html.match(/Last\s+Updated\s+on\s*:\s*(\d{1,2}\s+[A-Za-z]+\s+\d{4})/i);
-    const petrol   = petrolM ? parseFloat(petrolM[1]) : null;
-    const diesel   = dieselM ? parseFloat(dieselM[1]) : null;
-    const kerosene = keroM   ? parseFloat(keroM[1])   : null; // null if not found — no hardcoded fallback
-    // LDO range 150–400; null if absent or out of range — never hardcode a fallback
-    const ldo      = ldoM && parseFloat(ldoM[1]) > 150 && parseFloat(ldoM[1]) < 400
-                     ? parseFloat(ldoM[1]) : null;
-    // LPG range 100–600; null if absent or out of range
-    // DESIGN (OGRA-only LPG): PSO's retail Rs./kg is a different basis from the OGRA producer price
-    // stored in the LPG column, so it is parsed for reference but NEVER returned as `lpg`.
-    const lpgPso   = null;
-    let effective  = null; // never fabricate today's date
-    if (dateM) {
-      const raw = dateM[1].trim();
-      // Parse without timezone to avoid UTC off-by-one (new Date().toISOString() can land a day earlier)
-      const isoM = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-      if (isoM) {
-        effective = raw; // already ISO
-      } else {
-        const months = ['january','february','march','april','may','june',
-                        'july','august','september','october','november','december'];
-        // "December 05, 2026" or "05 December 2026"
-        const partsA = raw.match(/([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})/);
-        const partsB = raw.match(/(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})/);
-        if (partsA) {
-          const mi = months.indexOf(partsA[1].toLowerCase());
-          if (mi !== -1) effective = partsA[3] + '-' + String(mi+1).padStart(2,'0') + '-' + String(partsA[2]).padStart(2,'0');
-        } else if (partsB) {
-          const mi = months.indexOf(partsB[2].toLowerCase());
-          if (mi !== -1) effective = partsB[3] + '-' + String(mi+1).padStart(2,'0') + '-' + String(partsB[1]).padStart(2,'0');
-        }
+    const FUEL_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    function fuelParseDate(raw) {
+      if (!raw) return null;
+      raw = String(raw).trim();
+      let m = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (m) return raw;
+      m = raw.match(/([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})/);
+      if (m) {
+        const i = FUEL_MONTHS.indexOf(m[1].slice(0, 3).toLowerCase());
+        if (i >= 0) return m[3] + "-" + String(i + 1).padStart(2, "0") + "-" + String(m[2]).padStart(2, "0");
       }
+      m = raw.match(/(\d{1,2})\s+([A-Za-z]{3,9})\.?,?\s+(\d{4})/);
+      if (m) {
+        const i = FUEL_MONTHS.indexOf(m[2].slice(0, 3).toLowerCase());
+        if (i >= 0) return m[3] + "-" + String(i + 1).padStart(2, "0") + "-" + String(m[1]).padStart(2, "0");
+      }
+      return null;
     }
-    if (petrol && petrol > 200 && petrol < 500 && diesel && diesel > 200 && effective) {
-      return { petrol, diesel, ldo, kerosene, lpg: lpgPso, effective, source: 'psopk.com' };
+    function fuelHtmlToText(html2) {
+      return String(html2 || "").replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<\/(td|th|p|span|div|li)>/gi, " | ").replace(/<\/(tr|h\d|table|section)>/gi, "\n").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;|&#160;/gi, " ").replace(/&amp;/gi, "&").replace(/[ \t\r\f\v]+/g, " ");
     }
-    // Partial result: LDO/kerosene are independent of petrol/diesel. If the page has a dated LDO or SKO
-    // row, return it flagged `partial` (merge-only; never used as a standalone fallback record).
-    if (effective && (ldo || (kerosene && kerosene > 100 && kerosene < 600))) {
-      return { petrol: null, diesel: null, ldo, kerosene, lpg: null, effective, source: 'psopk.com', partial: true };
+    function fuelRowPrice(text, labelRe, lo, hi) {
+      const re = new RegExp(labelRe.source, "ig");
+      let m, sawLabel = false, bad = null;
+      while (m = re.exec(text)) {
+        sawLabel = true;
+        const after = text.slice(m.index + m[0].length, m.index + m[0].length + 70);
+        const pm = after.match(/^[\s|:\-–]*Rs\.?\s*([\d,]+(?:\.\d+)?)\s*(?:\/\s*(?:Ltr|Litre|Liter|L|kg|Kg))?/i);
+        if (!pm) continue;
+        const v = parseFloat(pm[1].replace(/,/g, ""));
+        if (v > lo && v < hi) return { value: v };
+        bad = v;
+      }
+      return bad !== null ? { value: null, reason: "out-of-range:" + bad } : { value: null, reason: sawLabel ? "no-price" : "not-found" };
     }
-    return null;
+    function parsePsoArchive(html2) {
+      const text = fuelHtmlToText(html2);
+      const parts = text.split(/Effective\s+From/i);
+      const out = [];
+      for (let i = 1; i < parts.length; i++) {
+        const seg = parts[i];
+        const dm = seg.match(/^[\s|:]*([A-Za-z]{3,9}\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+[A-Za-z]{3,9}\.?,?\s+\d{4}|\d{4}-\d{2}-\d{2})/);
+        const effective = dm ? fuelParseDate(dm[1]) : null;
+        if (!effective) continue;
+        const pr = fuelRowPrice(seg, /PREMIER(?:\s+EURO\s*5)?/, 200, 500), di = fuelRowPrice(seg, /(?:HI-?\s?CETANE|HIGH[\s.-]*SPEED[\s.-]*DIESEL)(?:\s+DIESEL)?(?:\s+EURO\s*5)?(?:\s*\(HSD\))?/, 200, 500);
+        const ld = fuelRowPrice(seg, /\bLDO\b/, 150, 600), sk = fuelRowPrice(seg, /\bSKO\b/, 100, 700);
+        out.push({
+          effective,
+          petrol: pr.value,
+          diesel: di.value,
+          ldo: ld.value,
+          kerosene: sk.value,
+          diag: { petrol: pr.reason || "ok", diesel: di.reason || "ok", ldo: ld.reason || "ok", kerosene: sk.reason || "ok" }
+        });
+      }
+      return out;
+    }
+    function parsePsoArchiveLatest(html2) {
+      const entries = parsePsoArchive(html2);
+      if (!entries.length) return null;
+      const latest = entries.reduce((a, e) => e.effective > a ? e.effective : a, "");
+      const same = entries.filter((e) => e.effective === latest);
+      const res = { effective: latest, entries: entries.length, diag: {} };
+      for (const f of ["petrol", "diesel", "ldo", "kerosene"]) {
+        const vals = [...new Set(same.map((e) => e[f]).filter((v) => v !== null))];
+        res[f] = vals.length === 1 ? vals[0] : null;
+        res.diag[f] = vals.length === 1 ? "ok" : vals.length > 1 ? "conflict:" + vals.join("/") : "missing";
+      }
+      return res;
+    }
+    function parsePsoPrices(html2) {
+      const entries = parsePsoArchive(html2);
+      let e = entries.find((x) => x.petrol && x.diesel);
+      if (e) return { petrol: e.petrol, diesel: e.diesel, ldo: e.ldo, kerosene: e.kerosene, lpg: null, effective: e.effective, source: "psopk.com", diag: e.diag };
+      e = entries.find((x) => x.ldo || x.kerosene);
+      if (e) return { petrol: null, diesel: null, ldo: e.ldo, kerosene: e.kerosene, lpg: null, effective: e.effective, source: "psopk.com", partial: true, diag: e.diag };
+      const text = fuelHtmlToText(html2);
+      const dm = text.match(/Effective\s+From[\s|:]*([A-Za-z]{3,9}\.?\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+[A-Za-z]{3,9}\.?,?\s+\d{4}|\d{4}-\d{2}-\d{2})/i) || text.match(/Last\s+Updated\s+on[\s|:]*(\d{1,2}\s+[A-Za-z]+\s+\d{4})/i);
+      const effective = dm ? fuelParseDate(dm[1]) : null;
+      if (!effective) return null;
+      const pr = fuelRowPrice(text, /PREMIER(?:\s+EURO\s*5)?/, 200, 500), di = fuelRowPrice(text, /(?:HI-?\s?CETANE|HIGH[\s.-]*SPEED[\s.-]*DIESEL)(?:\s+DIESEL)?(?:\s+EURO\s*5)?(?:\s*\(HSD\))?/, 200, 500);
+      const ld = fuelRowPrice(text, /\bLDO\b/, 150, 600), sk = fuelRowPrice(text, /\bSKO\b/, 100, 700);
+      const diag = { petrol: pr.reason || "ok", diesel: di.reason || "ok", ldo: ld.reason || "ok", kerosene: sk.reason || "ok" };
+      if (pr.value && di.value) return { petrol: pr.value, diesel: di.value, ldo: ld.value, kerosene: sk.value, lpg: null, effective, source: "psopk.com", diag };
+      if (ld.value || sk.value) return { petrol: null, diesel: null, ldo: ld.value, kerosene: sk.value, lpg: null, effective, source: "psopk.com", partial: true, diag };
+      return null;
+    }
+    return arguments[1] === "archive-latest" ? parsePsoArchiveLatest(html) : parsePsoPrices(html);
   }
 
   // Helper: convert ISO date "YYYY-MM-DD" to "D Mon YYYY" for Sheets (matches manual entry format)

@@ -389,6 +389,20 @@ footer a{color:#4a7a6a;text-decoration:none}
       <div class="source-line">📡 Each fuel lists its own source and effective date. Petrol/diesel come from an aggregator (AutoOnes) unless marked otherwise; LDO/kerosene from PSO supply-point prices when available; LPG appears only with a documented OGRA producer notification.</div>
     </div>
 
+    <!-- LPG consumer price (separate from OGRA producer price) -->
+    <div class="card" id="lpgc-card">
+      <div class="card-title">🟠 LPG Consumer Price (OGRA) <span class="badge-src">Rs./kg</span></div>
+      <div id="lpgc-body"><div class="loading"></div></div>
+      <div class="source-line" id="lpgc-src">📡 OGRA maximum consumer price (Rs./kg and 11.8&nbsp;kg domestic cylinder). This is the <strong>consumer</strong> price; it is separate from the OGRA <em>producer</em> price (Rs./MT) and is never mixed with it. Verified against the OGRA notification; shown only when verified.</div>
+    </div>
+
+    <!-- Brent crude: international commodity, USD per barrel (not a Pakistan fuel price) -->
+    <div class="card" id="brent-card">
+      <div class="card-title">🛢️ Brent Crude Oil — International <span class="badge-src">USD / barrel</span></div>
+      <div id="brent-body"><div class="loading"></div></div>
+      <div class="source-line" id="brent-src">📡 International benchmark in US dollars per barrel (USD/bbl) — a different market and unit from Pakistan fuel prices (Rs./litre). Daily spot price, published on trading days only; weekends and holidays show the last market date.</div>
+    </div>
+
     <!-- Gold & Silver -->
     <div class="card">
       <div class="card-title">🥇 Gold &amp; Silver Rate in Pakistan <span class="badge-src">XAU / XAG</span></div>
@@ -2399,6 +2413,40 @@ window.addEventListener('load', function(){
   setTimeout(function(){ var s2=document.getElementById('stocks-search'); if(s2) s2.value=''; }, 100);
   setTimeout(function(){ var s2=document.getElementById('stocks-search'); if(s2) s2.value=''; }, 500);
 });
+
+// ── LPG consumer + Brent (PRICE_EXT) — rendered with textContent only; never invents a value ──
+(function(){
+  function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e;}
+  function row(label,val,unit,meta){
+    var r=el('div','row');r.appendChild(el('div','row-label',label));
+    var d=el('div');d.appendChild(el('span','row-val',val));if(unit)d.appendChild(el('span','',' '+unit)).style.cssText='font-size:11px;color:var(--muted)';
+    if(meta){var s=el('div','',meta);s.style.cssText='font-size:10px;color:var(--muted);padding:2px 0 6px 0';d.appendChild(s);}
+    r.appendChild(d);return r;}
+  function fail(box,msg){box.textContent='';var n=el('div','',msg);n.style.cssText='font-size:12px;color:var(--muted);padding:8px 0';box.appendChild(n);}
+  function num(n,d){return Number(n).toLocaleString('en-PK',{minimumFractionDigits:d,maximumFractionDigits:d});}
+  function loadLpgConsumer(){
+    var box=document.getElementById('lpgc-body');if(!box)return;
+    fetch('/api/lpg-consumer').then(function(r){return r.json();}).then(function(d){
+      box.textContent='';
+      if(!d||!d.latest){fail(box,'Consumer price not yet verified for this month. Last verified value will appear here once the OGRA notification is confirmed.');return;}
+      var l=d.latest;
+      box.appendChild(row('🟠 LPG (consumer)',num(l.pricePerKg,2),'Rs./kg','Effective '+l.effective+' · '+l.source+(l.reference?' · Ref '+l.reference:'')));
+      box.appendChild(row('11.8 kg domestic cylinder',num(l.cylinder11_8,2),'Rs.',''));
+    }).catch(function(){fail(box,'LPG consumer price temporarily unavailable.');});
+  }
+  function loadBrent(){
+    var box=document.getElementById('brent-body');if(!box)return;
+    fetch('/api/brent').then(function(r){return r.json();}).then(function(d){
+      box.textContent='';
+      if(!d||!d.latest){fail(box,'Brent price not available yet. No value is shown until a market price has been fetched from the source.');return;}
+      var l=d.latest,meta='Market date '+l.marketDate+' · Source: '+l.source+' · fetched '+String(l.fetchedAt||'').slice(0,16).replace('T',' ')+' UTC';
+      var r=row('🛢️ Brent crude',num(l.price,2),'USD/bbl',meta);box.appendChild(r);
+      if(l.stale){var w=el('div','','⚠ Stale: last market price is '+l.ageDays+' days old. The source has not published a newer price.');w.style.cssText='font-size:11px;color:#b45309;padding:2px 0 6px 0';box.appendChild(w);}
+      else if(l.ageDays>=1){var n=el('div','','Latest published market date (weekend/holiday or publication lag) — not a live quote.');n.style.cssText='font-size:10px;color:var(--muted)';box.appendChild(n);}
+    }).catch(function(){fail(box,'Brent price temporarily unavailable.');});
+  }
+  window.addEventListener('load',function(){loadLpgConsumer();loadBrent();});
+})();
 </script>
 </body>
 </html>

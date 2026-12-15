@@ -348,6 +348,10 @@ function doPost(e) {
       return handleSolarPost_(body);
     }
 
+    // ── Route Brent / LPG-consumer actions (own tabs; never touch the "Fuel Prices" tab) ──
+    if (body.action === 'brent-upsert')        { return handleBrentUpsert_(body, true); }
+    if (body.action === 'lpg-consumer-upsert') { return handleLpgConsumerUpsert_(body, true); }
+
     // ── Fuel: delete ──────────────────────────────────────────────
     if (body.action === 'delete') {
       var delDate  = validDate_(body.date);
@@ -1296,4 +1300,124 @@ function fixSheetFormattingAndDates() {
 
   SpreadsheetApp.flush();
   Logger.log('✅ Dates fixed and formatting applied: rows 2-105');
+}
+
+
+// ════════════════════════════════════════════════════════════════════
+// BRENT (USD/bbl) + LPG CONSUMER PRICE — separate tabs, one record per key, never overwritten
+// ════════════════════════════════════════════════════════════════════
+var BRENT_TAB_NAME = 'Brent';
+var BRENT_HEADERS  = ['Market Date', 'Price (USD/bbl)', 'Unit', 'Source', 'Series', 'Fetched At', 'Entered At'];
+var LPGC_TAB_NAME  = 'LPG Consumer';
+var LPGC_HEADERS   = ['Effective', 'Notified', 'Reference', 'Composition', 'Consumer Rs/MT', 'Consumer Rs/kg',
+                      'Cylinder 11.8kg Rs', 'Source URL', 'Entered At'];
+
+// Returns the tab. Creates it (with headers) ONLY if it does not exist or is completely empty.
+// If it exists, row 1 must match the expected headers exactly, otherwise nothing is written (throws).
+function getVerifiedTab_(name, headers) {
+  if (name === 'Fuel Prices') throw new Error('refusing to use the Fuel Prices tab');
+  var ss = SpreadsheetApp.openById(SHEET_ID);
+  var sh = ss.getSheetByName(name);
+  if (!sh) {
+    sh = ss.insertSheet(name);
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+    return sh;
+  }
+  if (sh.getLastRow() === 0) {
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+    return sh;
+  }
+  var found = sh.getRange(1, 1, 1, headers.length).getValues()[0];
+  for (var i = 0; i < headers.length; i++) {
+    if (String(found[i] || '').trim() !== headers[i])
+      throw new Error('Tab "' + name + '" has unexpected headers (column ' + (i + 1) + ': expected "' + headers[i] +
+                      '", found "' + String(found[i] || '').trim() + '"). Nothing was written.');
+  }
+  return sh;
+}
+
+// Runs fn under the script lock. doPost already holds that lock when routing here (lockHeld=true), so it is not
+// re-acquired; direct callers get their own lock so the duplicate-check + insert is atomic.
+function withScriptLock_(lockHeld, fn) {
+  if (lockHeld) return fn();
+  var lock = LockService.getScriptLock();
+  try { lock.waitLock(10000); }
+  catch (le) { return jsonOut_({ ok: false, error: 'Server busy — lock timeout. Retry shortly.' }); }
+  try { return fn(); } finally { lock.releaseLock(); }
+}
+
+// Normalise a date cell (string or Date) to YYYY-MM-DD.
+function cellIso_(v) {
+  if (v instanceof Date) return Utilities.formatDate(v, 'UTC', 'yyyy-MM-dd');
+  return String(v || '').trim();
+}
+
+/** body.rows = [{date, price, unit, source, series, fetchedAt}] — returns per-date status
+ *  inserted | unchanged | conflict | invalid. Existing dates are never overwritten. */
+function handleBrentUpsert_(body, lockHeld) {
+  return withScriptLock_(lockHeld, function () { return handleBrentUpsertLocked_(body); });
+}
+function handleBrentUpsertLocked_(body) {
+  var rows = body.rows;
+  if (!Array.isArray(rows) || rows.length === 0 || rows.length > 100)
+    return jsonOut_({ ok: false, error: 'rows must be an array of 1-100 items' });
+  var sh;
+  try { sh = getVerifiedTab_(BRENT_TAB_NAME, BRENT_HEADERS); } catch (he) { return jsonOut_({ ok: false, error: String(he.message) }); }
+  var last = sh.getLastRow();
+  var existing = {};
+  if (last >= 2) {
+    var data = sh.getRange(2, 1, last - 1, 2).getValues();
+    for (var i = 0; i < data.length; i++) existing[cellIso_(data[i][0])] = parseFloat(data[i][1]);
+  }
+  var results = [], now = new Date().toISOString();
+  rows.forEach(function (r) {
+    var d = String(r.date || ''), p = parseFloat(r.price);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || !isFinite(p) || p < 10 || p > 300) { results.push({ date: d, status: 'invalid' }); return; }
+    if (Object.prototype.hasOwnProperty.call(existing, d)) {
+      results.push({ date: d, status: Math.abs(existing[d] - p) < 0.005 ? 'unchanged' : 'conflict' });
+      return;
+    }
+    var row = sh.getLastRow() + 1;
+    sh.getRange(row, 1).setNumberFormat('@');
+    sh.getRange(row, 1, 1, 7).setValues([[d, p, 'USD/bbl', String(r.source || '').substring(0, 120),
+      String(r.series || '').substring(0, 40), String(r.fetchedAt || '').substring(0, 40), now]]);
+    SpreadsheetApp.flush();
+    var saved = sh.getRange(row, 1, 1, 2).getValues()[0];
+    if (cellIso_(saved[0]) !== d || Math.abs(parseFloat(saved[1]) - p) > 0.005) { results.push({ date: d, status: 'verify-failed' }); return; }
+    existing[d] = p;
+    results.push({ date: d, status: 'inserted' });
+  });
+  return jsonOut_({ ok: true, results: results });
+}
+
+/** body.record = validated record from the Worker. One row per effective date; never overwritten. */
+function handleLpgConsumerUpsert_(body, lockHeld) {
+  return withScriptLock_(lockHeld, function () { return handleLpgConsumerUpsertLocked_(body); });
+}
+function handleLpgConsumerUpsertLocked_(body) {
+  var r = body.record || {};
+  var kg = parseFloat(r.pricePerKg);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(r.effective || '')) || !isFinite(kg) || kg < 50 || kg > 1000)
+    return jsonOut_({ ok: false, error: 'invalid record' });
+  var sh;
+  try { sh = getVerifiedTab_(LPGC_TAB_NAME, LPGC_HEADERS); } catch (he) { return jsonOut_({ ok: false, error: String(he.message) }); }
+  var last = sh.getLastRow();
+  if (last >= 2) {
+    var data = sh.getRange(2, 1, last - 1, 6).getValues();
+    for (var i = 0; i < data.length; i++) {
+      if (cellIso_(data[i][0]) === r.effective)
+        return jsonOut_({ ok: true, status: Math.abs(parseFloat(data[i][5]) - kg) < 0.005 ? 'unchanged' : 'conflict' });
+    }
+  }
+  var row = sh.getLastRow() + 1;
+  sh.getRange(row, 1, 1, 2).setNumberFormat('@');
+  sh.getRange(row, 1, 1, 9).setValues([[r.effective, String(r.notified || ''), String(r.reference || '').substring(0, 100),
+    String(r.composition || '').substring(0, 60), r.pricePerMt, kg, r.cylinder11_8,
+    String(r.sourceUrl || '').substring(0, 300), new Date().toISOString()]]);
+  SpreadsheetApp.flush();
+  var saved = sh.getRange(row, 1, 1, 6).getValues()[0];
+  if (cellIso_(saved[0]) !== r.effective || Math.abs(parseFloat(saved[5]) - kg) > 0.005)
+    return jsonOut_({ ok: false, error: 'Write verification failed.' });
+  return jsonOut_({ ok: true, status: 'inserted', sheetRow: row });
 }

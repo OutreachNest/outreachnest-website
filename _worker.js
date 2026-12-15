@@ -2491,6 +2491,46 @@ export default {
       }
     }
 
+    // ── PRICE_EXT routes: /api/brent, /api/lpg-consumer (GET, same-origin) and /api/lpg-consumer-update (admin POST) ──
+    if ((url.pathname === "/api/brent" || url.pathname === "/api/lpg-consumer") && request.method === "GET") {
+      if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
+      try {
+        if (url.pathname === "/api/brent") {
+          const hist = JSON.parse((await env.LICENSE_KV.get('brent_history')) || '[]');
+          const st = JSON.parse((await env.LICENSE_KV.get('brent_status')) || '{}');
+          return pxJson(brentApiPayload(hist, st, Date.now()));
+        }
+        const hist = JSON.parse((await env.LICENSE_KV.get('lpg_consumer_history')) || '[]');
+        return pxJson({ ok: true, commodity: 'LPG consumer price (OGRA maximum consumer price)', unit: 'Rs./kg',
+          notice: 'Consumer price. Separate from the OGRA producer price (Rs./MT) — the two are never mixed.',
+          latest: hist[0] || null, history: hist.slice(0, 12),
+          message: hist[0] ? null : 'No verified OGRA consumer-price notification has been recorded yet.' });
+      } catch (e) { return pxJson({ ok: false, error: 'read failed' }, 500); }
+    }
+    if (url.pathname === "/api/lpg-consumer-update" && request.method === "POST") {
+      const _pxDeny = await requireFuelAdmin(request, url);
+      if (_pxDeny) return _pxDeny;
+      try {
+        const v = validateLpgConsumerEntry(await request.json());
+        if (!v.ok) return pxJson({ ok: false, error: v.error }, 400);
+        const hist = JSON.parse((await env.LICENSE_KV.get('lpg_consumer_history')) || '[]');
+        const m = mergeLpgConsumerHistory(hist, { ...v.record, enteredAt: new Date().toISOString() });
+        if (m.status === 'conflict') return pxJson({ ok: false, error: 'A different consumer price already exists for effective date ' + v.record.effective + ' (' + m.stored + ' Rs./kg). Existing records are never overwritten.' }, 409);
+        if (!env.APPS_SCRIPT_URL || !env.FUEL_API_SECRET) return pxJson({ ok: false, error: 'APPS_SCRIPT_URL / FUEL_API_SECRET not configured' }, 503);
+        let sheet;
+        try {
+          const r = await fetch(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ secret: env.FUEL_API_SECRET, action: 'lpg-consumer-upsert', record: v.record }),
+            signal: AbortSignal.timeout(FUEL_APPS_SCRIPT_TIMEOUT_MS) });
+          sheet = await r.json();
+        } catch (e) { return pxJson({ ok: false, error: 'Sheet write failed: ' + String(e && e.message || e).slice(0, 150) }, 502); }
+        if (!sheet || !sheet.ok || !['inserted', 'unchanged'].includes(sheet.status))
+          return pxJson({ ok: false, error: 'Sheet rejected the record: ' + String((sheet && (sheet.error || sheet.status)) || 'unknown').slice(0, 150) }, 502);
+        if (m.status === 'inserted') await env.LICENSE_KV.put('lpg_consumer_history', JSON.stringify(m.history), { expirationTtl: 86400 * 800 });
+        return pxJson({ ok: true, status: m.status, sheetStatus: sheet.status, saved: v.record });
+      } catch (e) { return pxJson({ ok: false, error: 'Invalid request' }, 400); }
+    }
+
     if (url.pathname === "/api/fuel" && request.method === "GET") {
       const fuelRef = request.headers.get('Referer') || '';
       if (!fuelRef.startsWith(url.origin)) {
@@ -3538,8 +3578,252 @@ export default {
     // Solar prices: scrape weekly (cron.triggers in wrangler.toml already fires this every 6h;
     // solar scrape is cheap so we run it every time but KV TTL is 7 days)
     ctx.waitUntil(fetchAndSaveSolarPrices(env));
+    // Brent crude (USD/bbl): independent of the fuel pipeline; failures are logged and never affect fuel.
+    ctx.waitUntil(refreshBrent(env).catch(e => console.error('[brent] cron error:', e && e.message)));
   },
 };
+
+// ==== PRICE_EXT BEGIN — LPG consumer price + Brent crude (added; no existing fuel logic changed) ====
+// LPG consumer price (OGRA "maximum consumer price") is a SEPARATE record from the OGRA producer price kept in the
+// fuel `lpg` column. Brent is an international commodity in USD/bbl and is never mixed with Pakistan fuel (Rs).
+const BRENT_MIN_USD = 10, BRENT_MAX_USD = 300;      // sanity band; outside = rejected, never stored
+const BRENT_STALE_AFTER_DAYS = 5;                    // weekend + a holiday is fine; older than this is flagged stale
+const BRENT_THROTTLE_MS = 6 * 3600 * 1000;           // at most one fetch attempt per 6h (cron runs hourly)
+const BRENT_HISTORY_MAX = 800;
+const LPG_CONSUMER_KG_MIN = 50, LPG_CONSUMER_KG_MAX = 1000;
+const LPG_CYLINDER_KG = 11.8;
+
+function pxIsoDate(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || '').trim());
+  if (!m) return null;
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+  if (d.getUTCFullYear() !== +m[1] || d.getUTCMonth() !== +m[2] - 1 || d.getUTCDate() !== +m[3]) return null;
+  return m[0];
+}
+function pxStrictNum(v) {
+  const s = String(v ?? '').trim();
+  if (!/^\d+(\.\d+)?$/.test(s)) return null;
+  const n = parseFloat(s);
+  return isFinite(n) ? n : null;
+}
+function pxJson(obj, status) {
+  return new Response(JSON.stringify(obj), { status: status || 200,
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
+}
+
+// ── Brent parsing (pure) ──
+// FRED CSV (series DCOILBRENTEU, originates from EIA): header "observation_date,DCOILBRENTEU" (or "DATE,..."),
+// holidays/non-trading days are "." or empty and are SKIPPED (never turned into a price).
+function parseFredBrentCsv(text) {
+  const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (!lines.length || !/DCOILBRENTEU/i.test(lines[0])) return { ok: false, error: 'unexpected CSV header', rows: [] };
+  const rows = [];
+  for (const line of lines.slice(1)) {
+    const [d, v] = line.split(',');
+    const date = pxIsoDate(d), val = pxStrictNum(v);
+    if (!date || val === null) continue;
+    rows.push({ date, value: val });
+  }
+  return { ok: true, rows };
+}
+// EIA API v2 JSON: { response: { data: [ { period:"YYYY-MM-DD", value:"74.12", series:"RBRTE", ... } ] } }
+function parseEiaBrentJson(obj) {
+  const data = obj && obj.response && Array.isArray(obj.response.data) ? obj.response.data : null;
+  if (!data) return { ok: false, error: 'unexpected EIA response shape', rows: [] };
+  const rows = [];
+  for (const r of data) {
+    if (r.series && String(r.series) !== 'RBRTE') continue;
+    const date = pxIsoDate(r.period), val = pxStrictNum(r.value);
+    if (!date || val === null) continue;
+    rows.push({ date, value: val });
+  }
+  return { ok: true, rows };
+}
+function validBrentRows(rows, todayIso) {
+  const good = [], rejected = [];
+  const seen = new Map();
+  for (const r of rows) {
+    if (!(r.value >= BRENT_MIN_USD && r.value <= BRENT_MAX_USD)) { rejected.push({ date: r.date, reason: 'out-of-range' }); continue; }
+    if (todayIso && r.date > todayIso) { rejected.push({ date: r.date, reason: 'future-date' }); continue; }
+    if (seen.has(r.date)) {
+      if (seen.get(r.date) !== r.value) rejected.push({ date: r.date, reason: 'conflicting-duplicate-in-source' });
+      continue;
+    }
+    seen.set(r.date, r.value);
+    good.push({ date: r.date, value: r.value });
+  }
+  // a date that appeared twice with different values is dropped entirely (ambiguous)
+  const bad = new Set(rejected.filter(x => x.reason === 'conflicting-duplicate-in-source').map(x => x.date));
+  return { good: good.filter(g => !bad.has(g.date)).sort((a, b) => (a.date < b.date ? 1 : -1)), rejected };
+}
+function brentFreshness(latestDate, nowMs) {
+  if (!pxIsoDate(latestDate)) return { ageDays: null, stale: true };
+  const age = Math.floor((nowMs - Date.parse(latestDate + 'T00:00:00Z')) / 86400000);
+  return { ageDays: age, stale: age > BRENT_STALE_AFTER_DAYS };
+}
+// History = newest-first array of { date, price, unit, source, series, fetchedAt, sheetSynced }.
+// One record per date. A date that already exists is NEVER overwritten: identical -> unchanged, different -> conflict.
+function mergeBrentHistory(history, rows, meta) {
+  const out = (history || []).slice();
+  const byDate = new Map(out.map(h => [h.date, h]));
+  const added = [], unchanged = [], conflicts = [];
+  for (const r of rows) {
+    const ex = byDate.get(r.date);
+    if (!ex) {
+      const rec = { date: r.date, price: r.value, unit: 'USD/bbl', source: meta.source, series: meta.series,
+                    fetchedAt: meta.fetchedAt, sheetSynced: false };
+      out.push(rec); byDate.set(r.date, rec); added.push(rec);
+    } else if (Math.abs(ex.price - r.value) < 0.005) unchanged.push(r.date);
+    else conflicts.push({ date: r.date, stored: ex.price, fetched: r.value });
+  }
+  out.sort((a, b) => (a.date < b.date ? 1 : -1));
+  return { history: out.slice(0, BRENT_HISTORY_MAX), added, unchanged, conflicts };
+}
+// Fetch (network injected for tests). Primary EIA API (needs EIA_API_KEY secret), fallback FRED public CSV.
+// A source counts as successful ONLY if it yields at least one VALID observation (numeric, in range, not future,
+// no conflicting duplicate). A response that parses but has no usable rows falls through to the next source.
+async function fetchBrentRows(env, fetchFn, nowMs) {
+  const attempts = [], todayIso = new Date(nowMs || Date.now()).toISOString().slice(0, 10);
+  const usable = (parsed, label) => {
+    if (!parsed.ok) throw new Error(parsed.error || label + ' unparseable');
+    const v = validBrentRows(parsed.rows, todayIso);
+    if (!v.good.length) throw new Error(label + ' returned no valid observations (' + parsed.rows.length + ' parsed, ' + v.rejected.length + ' rejected)');
+    return v;
+  };
+  if (env.EIA_API_KEY) {
+    try {
+      const u = 'https://api.eia.gov/v2/petroleum/pri/spt/data/?api_key=' + encodeURIComponent(env.EIA_API_KEY) +
+        '&frequency=daily&data[0]=value&facets[series][]=RBRTE&sort[0][column]=period&sort[0][direction]=desc&length=30';
+      const r = await fetchFn(u, { signal: AbortSignal.timeout(15000) });
+      if (!r.ok) throw new Error('EIA HTTP ' + r.status);
+      const v = usable(parseEiaBrentJson(await r.json()), 'EIA');
+      return { ok: true, source: 'EIA (api.eia.gov) spot price, Europe Brent', series: 'RBRTE', rows: v.good.slice(0, 30), rejected: v.rejected, attempts };
+    } catch (e) { attempts.push('EIA: ' + String(e && e.message || e).replace(/api_key=[^&\s]+/g, 'api_key=***')); }
+  } else attempts.push('EIA: EIA_API_KEY not configured');
+  try {
+    const r = await fetchFn('https://fred.stlouisfed.org/graph/fredgraph.csv?id=DCOILBRENTEU', { signal: AbortSignal.timeout(15000) });
+    if (!r.ok) throw new Error('FRED HTTP ' + r.status);
+    const v = usable(parseFredBrentCsv(await r.text()), 'FRED');
+    return { ok: true, source: 'FRED / U.S. EIA (DCOILBRENTEU) Europe Brent spot', series: 'DCOILBRENTEU', rows: v.good.slice(0, 30), rejected: v.rejected, attempts };
+  } catch (e) { attempts.push('FRED: ' + String(e && e.message || e)); }
+  return { ok: false, error: 'all Brent sources failed', attempts };
+}
+const BRENT_SHEET_BATCH = 100;   // Apps Script brent-upsert accepts at most 100 rows per call
+// Cron entry. Never writes a price it did not fetch; on failure keeps stored data and records the error.
+async function refreshBrent(env, opts) {
+  const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now();
+  const kv = env.LICENSE_KV;
+  const status = JSON.parse((await kv.get('brent_status')) || '{}');
+  let history = JSON.parse((await kv.get('brent_history')) || '[]');
+  // Records the Sheet reported as conflict/invalid are preserved for investigation and NOT re-sent every run.
+  const syncable = () => history.filter(h => !h.sheetSynced && h.sheetState !== 'conflict' && h.sheetState !== 'invalid');
+  if (!o.force && status.lastAttempt && nowMs - status.lastAttempt < BRENT_THROTTLE_MS && !syncable().length) return { skipped: 'throttled' };
+  const fetchedAt = new Date(nowMs).toISOString();
+  const res = await fetchBrentRows(env, fetchFn, nowMs);
+  status.lastAttempt = nowMs;
+  let merged = { added: [], unchanged: [], conflicts: [] }, rejected = [];
+  if (res.ok && res.rows.length) {
+    rejected = res.rejected || [];
+    merged = mergeBrentHistory(history, res.rows, { source: res.source, series: res.series, fetchedAt });
+    history = merged.history;
+    status.lastSuccess = nowMs; status.source = res.source; status.error = null;   // only when valid observations were accepted
+    if (merged.conflicts.length) status.conflicts = merged.conflicts.slice(0, 10);
+  } else {
+    status.error = res.error || 'no valid Brent observations'; status.attempts = res.attempts;
+    console.error('[brent] fetch failed:', (res.attempts || []).join(' | '));
+  }
+  // Sheet mirror in batches of <=100. A row is marked synced ONLY by its own result (inserted/unchanged).
+  const toSync = syncable();
+  if (toSync.length && env.APPS_SCRIPT_URL && env.FUEL_API_SECRET) {
+    let failed = 0;
+    for (let i = 0; i < toSync.length; i += BRENT_SHEET_BATCH) {
+      const batch = toSync.slice(i, i + BRENT_SHEET_BATCH);
+      try {
+        const r = await fetchFn(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ secret: env.FUEL_API_SECRET, action: 'brent-upsert',
+            rows: batch.map(h => ({ date: h.date, price: h.price, unit: h.unit, source: h.source, series: h.series, fetchedAt: h.fetchedAt })) }),
+          signal: AbortSignal.timeout(30000) });
+        const j = await r.json();
+        if (!j || !j.ok) { status.sheetError = String((j && j.error) || 'Apps Script error').slice(0, 200); break; }
+        const byDate = new Map((j.results || []).map(x => [x.date, x.status]));
+        for (const h of batch) {
+          const s = byDate.get(h.date);
+          if (s === 'inserted' || s === 'unchanged') { h.sheetSynced = true; delete h.sheetState; }
+          else if (s === 'conflict' || s === 'invalid') h.sheetState = s;
+          else { h.sheetState = 'failed'; failed++; }
+        }
+      } catch (e) { status.sheetError = String(e && e.message || e).slice(0, 200); break; }
+    }
+    const held = history.filter(h => !h.sheetSynced && (h.sheetState === 'conflict' || h.sheetState === 'invalid'));
+    status.sheetConflicts = held.slice(0, 50).map(h => ({ date: h.date, price: h.price, state: h.sheetState }));
+    if (!status.sheetError) status.sheetError = (held.length || failed) ? (held.length + ' conflict/invalid, ' + failed + ' failed (kept, not marked synced)') : null;
+  } else if (toSync.length) status.sheetError = 'APPS_SCRIPT_URL/FUEL_API_SECRET not configured';
+  else status.sheetError = status.sheetConflicts && status.sheetConflicts.length ? status.sheetError : null;
+  await kv.put('brent_history', JSON.stringify(history), { expirationTtl: 86400 * 800 });
+  await kv.put('brent_status', JSON.stringify(status), { expirationTtl: 86400 * 800 });
+  return { ok: !!(res.ok && res.rows.length), added: merged.added.length, unchanged: merged.unchanged.length, conflicts: merged.conflicts.length, rejected, error: res.ok ? null : res.error };
+}
+// Exact parsed-origin check for same-origin API reads. Missing/malformed Referer -> false (fail closed).
+function pxSameOrigin(request, url) {
+  const ref = request.headers.get('Referer');
+  if (!ref) return false;
+  try { return new URL(ref).origin === url.origin; } catch (e) { return false; }
+}
+function brentApiPayload(history, status, nowMs) {
+  const latest = history && history[0] ? history[0] : null;
+  const fr = latest ? brentFreshness(latest.date, nowMs) : null;
+  return {
+    ok: true,
+    commodity: 'Brent crude oil (international benchmark)', unit: 'USD per barrel',
+    notice: 'International crude price in US dollars per barrel. Not a Pakistan fuel price.',
+    latest: latest ? { marketDate: latest.date, price: latest.price, unit: 'USD/bbl', source: latest.source,
+                       fetchedAt: latest.fetchedAt, ageDays: fr.ageDays, stale: fr.stale } : null,
+    history: (history || []).slice(0, 30).map(h => ({ marketDate: h.date, price: h.price, unit: 'USD/bbl', source: h.source })),
+    status: { lastSuccess: status.lastSuccess || null, lastAttempt: status.lastAttempt || null,
+              sourceError: status.error || null, sheetError: status.sheetError || null }
+  };
+}
+
+// ── LPG consumer price (OGRA maximum consumer price; manual verified entry — OGRA publishes a scanned PDF) ──
+function validateLpgConsumerEntry(body) {
+  const err = m => ({ ok: false, error: m });
+  if (!body || body.verified !== true) return err('verified:true required (a person must confirm the value against the original OGRA consumer-price notification)');
+  if (body.kind && body.kind !== 'consumer') return err('kind must be "consumer"; producer prices are recorded separately');
+  const kg = pxStrictNum(body.pricePerKg);
+  if (kg === null) return err('pricePerKg must be a plain number (Rs./kg)');
+  if (kg < LPG_CONSUMER_KG_MIN || kg > LPG_CONSUMER_KG_MAX) return err('pricePerKg out of range [' + LPG_CONSUMER_KG_MIN + ',' + LPG_CONSUMER_KG_MAX + '] — did you enter Rs./MT?');
+  let mt = null;
+  if (body.pricePerMt !== undefined && body.pricePerMt !== '') {
+    mt = pxStrictNum(body.pricePerMt);
+    if (mt === null || Math.abs(mt - kg * 1000) > 1) return err('pricePerMt must equal pricePerKg x 1000 (within Rs.1)');
+  }
+  let cyl = null;
+  if (body.cylinder11_8 !== undefined && body.cylinder11_8 !== '') {
+    cyl = pxStrictNum(body.cylinder11_8);
+    if (cyl === null || Math.abs(cyl - kg * LPG_CYLINDER_KG) > 1) return err('cylinder11_8 must equal pricePerKg x 11.8 (within Rs.1)');
+  }
+  const effective = pxIsoDate(body.effective), notified = pxIsoDate(body.notified);
+  if (!effective || !notified) return err('effective and notified must be YYYY-MM-DD');
+  if (notified > effective) return err('notified date cannot be after effective date');
+  const reference = String(body.reference || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 100);
+  if (!reference) return err('reference (OGRA notification number) required');
+  const composition = String(body.composition || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 60);
+  let host = ''; try { host = new URL(String(body.sourceUrl || '')).hostname; } catch (e) {}
+  if (!(host === 'ogra.org.pk' || host === 'www.ogra.org.pk')) return err('sourceUrl must be an ogra.org.pk link');
+  return { ok: true, record: { kind: 'consumer', effective, notified, reference, composition,
+    pricePerKg: kg, pricePerMt: mt !== null ? mt : Math.round(kg * 1000 * 100) / 100,
+    cylinder11_8: cyl !== null ? cyl : Math.round(kg * LPG_CYLINDER_KG * 100) / 100,
+    unit: 'Rs./kg', sourceUrl: String(body.sourceUrl).slice(0, 300), source: 'OGRA consumer-price notification' } };
+}
+function mergeLpgConsumerHistory(history, rec) {
+  const h = (history || []).slice();
+  const ex = h.find(x => x.effective === rec.effective);
+  if (ex) return Math.abs(ex.pricePerKg - rec.pricePerKg) < 0.005 ? { status: 'unchanged', history: h }
+    : { status: 'conflict', history: h, stored: ex.pricePerKg };
+  h.push(rec); h.sort((a, b) => (a.effective < b.effective ? 1 : -1));
+  return { status: 'inserted', history: h.slice(0, 240) };
+}
+// ==== PRICE_EXT END ====
 
 // ── Fuel scraper — called by cron every 6h ───────────────────────────────────
 async function fetchAndSaveFuelRates(env) {

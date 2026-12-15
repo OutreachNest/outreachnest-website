@@ -1,0 +1,23 @@
+#!/bin/sh
+# Reproducible test run. Usage (from anywhere inside a checkout that contains the patched files):
+#     sh tests_price_ext/run_all.sh
+# Requires: git (with commit 3f8cc97 present, i.e. not a shallow clone that lacks it) and Node 18+.
+# Creates its own temporary copies of the base Worker (git commit 3f8cc97) and the patched Worker; no pre-existing
+# /tmp files are used. Optional override of the base commit: BASE_COMMIT=<sha> sh tests_price_ext/run_all.sh
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+BASE_COMMIT="${BASE_COMMIT:-3f8cc97}"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT INT TERM
+git -C "$ROOT" cat-file -e "$BASE_COMMIT^{commit}" 2>/dev/null || { echo "ERROR: base commit $BASE_COMMIT not found in this checkout (run: git fetch --unshallow)"; exit 2; }
+git -C "$ROOT" show "$BASE_COMMIT:_worker.js" > "$TMP/base_worker.mjs"
+cp "$ROOT/_worker.js" "$TMP/patched_worker.mjs"
+echo "base   : $BASE_COMMIT  _worker.js sha256 $(sha256sum "$TMP/base_worker.mjs" | cut -c1-16)..."
+echo "patched: working tree _worker.js sha256 $(sha256sum "$TMP/patched_worker.mjs" | cut -c1-16)..."
+export BASE_WORKER="$TMP/base_worker.mjs" PATCHED_WORKER="$TMP/patched_worker.mjs"
+cd "$HERE"
+node test_unit.mjs
+node test_appsscript.mjs
+node test_worker_integration.mjs
+echo "ALL SUITES PASSED"

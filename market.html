@@ -403,6 +403,13 @@ footer a{color:#4a7a6a;text-decoration:none}
       <div class="source-line" id="brent-src">📡 Europe Brent Spot price from the U.S. EIA (via EIA or FRED), in US dollars per barrel. This is a daily <strong>spot</strong> price, not an ICE Brent futures quote, and a different market and unit from Pakistan fuel prices (Rs./litre). <strong>Market date</strong> is the trading day of the price; <strong>Last fetched</strong> is when this site last retrieved data. Published on trading days only; weekends and holidays show the last market date.</div>
     </div>
 
+    <!-- Brent price history: historical EIA observations from the same /api/brent response (not a live price) -->
+    <div class="card" id="brent-history-card" style="grid-column:1/-1">
+      <div class="card-title">📋 Brent Price History <span class="badge-src">Historical observations · USD / bbl</span></div>
+      <div id="brent-history-body"><div class="loading"></div></div>
+      <div class="source-line">📡 Historical daily observations of Europe Brent Spot (U.S. EIA series RBRTE), newest first, up to the latest 30. These are past market-date prices, <strong>not a live quote</strong>. Daily movement is shown only against the immediately preceding published observation (at most 4 calendar days earlier); otherwise it is left blank.</div>
+    </div>
+
     <!-- Gold & Silver -->
     <div class="card">
       <div class="card-title">🥇 Gold &amp; Silver Rate in Pakistan <span class="badge-src">XAU / XAG</span></div>
@@ -2472,6 +2479,52 @@ window.addEventListener('load', function(){
           break;}}}
     return v;
   }
+  // Pure view-model for the history table: latest <=30 valid, de-duplicated observations, newest first.
+  // Movement is computed only against the immediately preceding observation, and only when it is 1..MAX_GAP_DAYS earlier.
+  function historyView(d,nowMs){
+    if(!d||d.ok!==true||!Array.isArray(d.history))return {state:'unavailable'};
+    var seen={},rows=[];
+    for(var i=0;i<d.history.length;i++){var h=d.history[i];
+      if(!h||!isIso(h.marketDate)||!okPrice(h.price)||seen[h.marketDate])continue;
+      seen[h.marketDate]=1;rows.push({marketDate:h.marketDate,price:h.price,source:srcLabel(h.source)});}
+    rows.sort(function(a,b){return a.marketDate<b.marketDate?1:a.marketDate>b.marketDate?-1:0;});
+    rows=rows.slice(0,30);
+    if(!rows.length)return {state:'unavailable'};
+    var latestStale=false;
+    if(d.latest&&okPrice(d.latest.price)&&isIso(d.latest.marketDate)){latestStale=d.latest.stale===true||Math.floor((nowMs-Date.parse(d.latest.marketDate+'T00:00:00Z'))/86400000)>STALE_DAYS;}
+    else latestStale=Math.floor((nowMs-Date.parse(rows[0].marketDate+'T00:00:00Z'))/86400000)>STALE_DAYS;
+    for(var j=0;j<rows.length;j++){var prev=rows[j+1];rows[j].change=null;
+      if(prev){var gap=dayDiff(prev.marketDate,rows[j].marketDate);
+        if(gap>=1&&gap<=MAX_GAP_DAYS){var diff=rows[j].price-prev.price;rows[j].change={diff:diff,pct:diff/prev.price*100};}}}
+    return {state:'ok',rows:rows,latestStale:latestStale,ageDays:Math.floor((nowMs-Date.parse(rows[0].marketDate+'T00:00:00Z'))/86400000)};
+  }
+  function renderHistory(box,v){
+    box.textContent='';
+    if(v.state!=='ok'){var u=el('div','','Data temporarily unavailable');u.style.cssText='font-size:13px;color:var(--muted);padding:18px 0;text-align:center';box.appendChild(u);return;}
+    var amber='#f59e0b',COLS='minmax(96px,1.2fr) minmax(70px,1fr) minmax(96px,1.3fr) minmax(56px,.8fr)';
+    var wrap=el('div','');wrap.style.cssText='overflow-x:auto';
+    var hd=el('div','');hd.style.cssText='display:grid;grid-template-columns:'+COLS+';gap:8px;font-size:10px;color:var(--muted);font-weight:600;padding:4px 0;border-bottom:1px solid var(--border);letter-spacing:.03em';
+    ['Market date','Price (USD/bbl)','Daily movement','Source'].forEach(function(t,k){var c=el('span','',t);if(k===1||k===2)c.style.textAlign='right';hd.appendChild(c);});
+    wrap.appendChild(hd);
+    v.rows.forEach(function(r,i){
+      var first=(i===0);
+      var row=el('div','');row.style.cssText='display:grid;grid-template-columns:'+COLS+';gap:8px;padding:6px 0;border-bottom:1px solid rgba(30,53,35,.4);align-items:start'+(first?';background:rgba(74,222,128,.05);border-radius:4px':'');
+      var dc=el('div','');dc.style.cssText='font-size:11px;color:'+(first?(v.latestStale?amber:'var(--green)'):'var(--dim)')+';padding-top:2px';
+      dc.appendChild(el('span','',fmtDate(r.marketDate)));
+      if(first){var tag=el('div','',v.latestStale?'STALE · latest published':'latest published');
+        tag.style.cssText='display:inline-block;font-size:9px;font-weight:700;padding:1px 5px;border-radius:4px;margin-top:2px;'+(v.latestStale?'background:rgba(245,158,11,.15);color:'+amber:'background:rgba(74,222,128,.18);color:var(--green)');
+        dc.appendChild(el('br',''));dc.appendChild(tag);}
+      var pc=el('div','','$'+usd(r.price));pc.style.cssText='font-size:13px;font-weight:700;text-align:right;color:'+(first&&v.latestStale?'var(--muted)':'var(--text)');
+      var mv=el('div','');mv.style.cssText='font-size:12px;text-align:right';
+      if(r.change){var rd=Math.round(r.change.diff*100)/100,dir=rd>0?'up':rd<0?'dn':'',sg=rd>0?'+':rd<0?'−':'';
+        var m=el('span','row-change'+(dir?' '+dir:''),(rd>0?'▲ ':rd<0?'▼ ':'')+sg+'$'+usd(Math.abs(r.change.diff))+' ('+sg+Math.abs(r.change.pct).toFixed(2)+'%)');
+        m.style.marginLeft='0';if(!dir)m.style.color='var(--muted)';mv.appendChild(m);}
+      else{var na=el('span','','—');na.style.color='var(--muted)';mv.appendChild(na);}
+      var sc=el('div','',r.source||'—');sc.style.cssText='font-size:11px;color:var(--dim);padding-top:2px';
+      row.appendChild(dc);row.appendChild(pc);row.appendChild(mv);row.appendChild(sc);wrap.appendChild(row);});
+    box.appendChild(wrap);
+    if(v.latestStale){var n=el('div','','⚠ Stale: the newest observation is '+v.ageDays+' days old and the source has not published a newer one.');n.style.cssText='font-size:11px;color:'+amber+';margin-top:8px';box.appendChild(n);}
+  }
   function detailRow(label,value,last){
     var r=el('div','');r.style.cssText='display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:6px 0;'+(last?'':'border-bottom:1px solid var(--border)');
     var a=el('span','',label);a.style.cssText='font-size:13px;color:var(--dim);flex:0 0 auto';
@@ -2518,9 +2571,10 @@ window.addEventListener('load', function(){
   }
   function loadBrent(){
     var box=document.getElementById('brent-body');if(!box)return;
+    var hbox=document.getElementById('brent-history-body');
     fetch('/api/brent').then(function(r){if(!r.ok)throw new Error('http');return r.json();})
-      .then(function(d){render(box,brentView(d,Date.now()));})
-      .catch(function(){render(box,{state:'unavailable'});});
+      .then(function(d){render(box,brentView(d,Date.now()));if(hbox)renderHistory(hbox,historyView(d,Date.now()));})
+      .catch(function(){render(box,{state:'unavailable'});if(hbox)renderHistory(hbox,{state:'unavailable'});});
   }
   window.addEventListener('load',loadBrent);
 })();

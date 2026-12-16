@@ -10,6 +10,9 @@ class N {
   set textContent(v) { this._t = String(v); this.children = []; }
   get textContent() { return this._t + this.children.map(c => c.textContent).join(''); }
   appendChild(c) { this.children.push(c); return c; }
+  addEventListener(ev, fn) { (this._h = this._h || {})[ev] = fn; }
+  setAttribute(k, v) { (this.attrs = this.attrs || {})[k] = v; }
+  click() { this._h.click(); }
 }
 const flat = n => [n, ...n.children.flatMap(flat)];
 const NOW = Date.parse('2026-12-15T17:30:00Z');
@@ -54,11 +57,28 @@ t('Friday->Monday 3-day gap is valid', /▲ \+\$2\.00/.test(r.text));
 r = await show(api({ history: [row('2026-12-11', 73.55), row('2026-12-11', 73.55)] }));
 t('single observation: one row, dash movement', /\$73\.55/.test(r.text) && !/[▲▼]/.test(r.text));
 
-// window
+// window: the section shows the newest 5 by default, "Show All (N)" reveals the complete available history (at most 30), "Show Less" returns to 5
+const dataRows = n => flat(n).filter(x => x.style.cssText && /grid-template-columns/.test(x.style.cssText) && x.children.length === 4);
+const toggle = n => flat(n).find(x => x.id === 'brent-hist-toggle');
 r = await show(api({ history: gen(45) }));
-t('at most 30 observations shown, newest first', r.nodes.filter(n => n.style.cssText && /grid-template-columns/.test(n.style.cssText) && n.children.length === 4).length === 1 + 30 && /11 Dec 2026/.test(r.text));
+t('45 input records -> only 30 are available; collapsed shows the latest 5 (header + 5 rows), newest first', dataRows(r.hbox).length === 1 + 5 && /11 Dec 2026/.test(r.text) && /7 Dec 2026/.test(r.text) && !/6 Dec 2026/.test(r.text));
+t('collapsed: button reads "Show All (30)", aria-expanded=false, label "Latest 5 of 30"', toggle(r.hbox).textContent === 'Show All (30)' && toggle(r.hbox).attrs['aria-expanded'] === 'false' && /Latest 5 of 30/.test(r.text));
+toggle(r.hbox).click();
+t('expanded: complete available history (30 rows) newest first, button reads "Show Less"', dataRows(r.hbox).length === 1 + 30 && toggle(r.hbox).textContent === 'Show Less' && toggle(r.hbox).attrs['aria-expanded'] === 'true' && /All 30 readings/.test(r.hbox.textContent) && /12 Nov 2026/.test(r.hbox.textContent));
+toggle(r.hbox).click();
+t('Show Less returns to the latest 5 readings and "Show All (30)"', dataRows(r.hbox).length === 1 + 5 && toggle(r.hbox).textContent === 'Show All (30)');
 r = await show(api({ history: gen(30) }));
-t('exactly 30 -> 30 rows', r.nodes.filter(n => n.style.cssText && /grid-template-columns/.test(n.style.cssText) && n.children.length === 4).length === 31);
+t('exactly 30 records: collapsed 5, button "Show All (30)"; expanded 30', dataRows(r.hbox).length === 6 && toggle(r.hbox).textContent === 'Show All (30)' && (toggle(r.hbox).click(), dataRows(r.hbox).length === 31));
+r = await show(api({ history: gen(6) }));
+t('6 records: collapsed 5 + "Show All (6)"; expanded 6 rows', dataRows(r.hbox).length === 6 && toggle(r.hbox).textContent === 'Show All (6)' && (toggle(r.hbox).click(), dataRows(r.hbox).length === 7 && toggle(r.hbox).textContent === 'Show Less'));
+r = await show(api({ history: gen(5) }));
+t('exactly 5 records: all shown, no toggle button', dataRows(r.hbox).length === 6 && !toggle(r.hbox));
+r = await show(api());
+t('3 records: all shown, no toggle button, count label only', dataRows(r.hbox).length === 4 && !toggle(r.hbox) && /3 readings/.test(r.text));
+r = await show(api({ history: gen(12) }));
+t('latest reading keeps its "latest published" badge and the price/movement/source fields in both states', (() => { const c = r.text; const c1 = /latest published/.test(c) && /\$70\.00|\$70\.0/.test(c) || /▲|▼/.test(c); toggle(r.hbox).click(); const e = r.hbox.textContent; return c1 && /latest published/.test(e) && (e.match(/U\.S\. EIA/g) || []).length === 12 && (e.match(/latest published/g) || []).length === 1; })());
+r = await show(api({ latest: latest({ marketDate: '2026-12-04', ageDays: 11, stale: true }), history: gen(12).map((x, i) => ({ ...x, marketDate: new Date(Date.parse('2026-12-04') - i * 86400000).toISOString().slice(0, 10) })) }));
+t('stale status is kept in the collapsed and expanded states (tag + warning note)', (() => { const c = /STALE · latest published/.test(r.text) && /Stale: the newest observation is 11 days old/.test(r.text); toggle(r.hbox).click(); return c && /STALE · latest published/.test(r.hbox.textContent) && /Stale: the newest observation is 11 days old/.test(r.hbox.textContent); })());
 
 // stale
 r = await show(api({ latest: latest({ marketDate: '2026-12-04', ageDays: 11, stale: true }), history: [row('2026-12-04', 73.55), row('2026-12-03', 72.10)] }));

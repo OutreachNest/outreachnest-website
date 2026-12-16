@@ -2573,15 +2573,27 @@ window.addEventListener('load', function(){
         if(gap>=1&&gap<=MAX_GAP_DAYS){var diff=rows[j].price-prev.price;rows[j].change={diff:diff,pct:diff/prev.price*100};}}}
     return {state:'ok',rows:rows,latestStale:latestStale,ageDays:Math.floor((nowMs-Date.parse(rows[0].marketDate+'T00:00:00Z'))/86400000)};
   }
+  var HIST_INIT=5,histShowAll=false;   // Fuel Price History pattern: newest N by default, toggle for the complete available history
   function renderHistory(box,v){
     box.textContent='';
     if(v.state!=='ok'){var u=el('div','','Data temporarily unavailable');u.style.cssText='font-size:13px;color:var(--muted);padding:18px 0;text-align:center';box.appendChild(u);return;}
     var amber='#f59e0b',COLS='minmax(80px,1.1fr) minmax(58px,.9fr) minmax(80px,1.2fr) minmax(52px,.7fr)';
+    var total=v.rows.length,collapsed=total>HIST_INIT&&!histShowAll,shown=collapsed?v.rows.slice(0,HIST_INIT):v.rows;
+    // toolbar: same style as the Fuel Price History header row (small muted caps label left, green pill button right)
+    var bar=el('div','');bar.style.cssText='display:flex;align-items:center;justify-content:space-between;margin-bottom:8px';
+    var lab=el('div','',collapsed?('Latest '+HIST_INIT+' of '+total):(total>HIST_INIT?('All '+total+' readings'):(total+(total===1?' reading':' readings'))));
+    lab.style.cssText='font-size:11px;font-weight:700;color:var(--muted);letter-spacing:.06em;text-transform:uppercase';bar.appendChild(lab);
+    if(total>HIST_INIT){
+      var tg=el('button','',collapsed?('Show All ('+total+')'):'Show Less');tg.type='button';tg.id='brent-hist-toggle';tg.setAttribute('aria-expanded',collapsed?'false':'true');
+      tg.style.cssText='font-size:10px;color:var(--green);background:rgba(74,222,128,.1);border:1px solid rgba(74,222,128,.2);border-radius:6px;padding:2px 8px;cursor:pointer';
+      tg.addEventListener('click',function(){histShowAll=!histShowAll;renderHistory(box,v);});
+      bar.appendChild(tg);}
+    box.appendChild(bar);
     var wrap=el('div','');wrap.style.cssText='overflow-x:auto';
     var hd=el('div','');hd.style.cssText='display:grid;grid-template-columns:'+COLS+';gap:6px;font-size:10px;color:var(--muted);font-weight:600;padding:4px 0;border-bottom:1px solid var(--border);letter-spacing:.03em';
     ['Market date','Price (USD/bbl)','Daily movement','Source'].forEach(function(t,k){var c=el('span','',t);if(k===1||k===2)c.style.textAlign='right';hd.appendChild(c);});
     wrap.appendChild(hd);
-    v.rows.forEach(function(r,i){
+    shown.forEach(function(r,i){
       var first=(i===0);
       var row=el('div','');row.style.cssText='display:grid;grid-template-columns:'+COLS+';gap:6px;padding:6px 0;border-bottom:1px solid rgba(30,53,35,.4);align-items:start'+(first?';background:rgba(74,222,128,.05);border-radius:4px':'');
       var dc=el('div','');dc.style.cssText='font-size:11px;color:'+(first?(v.latestStale?amber:'var(--green)'):'var(--dim)')+';padding-top:2px';

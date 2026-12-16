@@ -2507,6 +2507,20 @@ export default {
           message: hist[0] ? null : 'No official LPG consumer price is currently published. Since 1 December 2026 OGRA notifies only the LPG producer price; under the revised policy PSO and SSGC LPG announce their own selling prices (city-wise, excluding freight). No consumer price is shown unless a verified, dated notification is recorded.' });
       } catch (e) { return pxJson({ ok: false, error: 'read failed' }, 500); }
     }
+    // ── PSX_SESSION route: market status (schedule engine + PSX state) and the last valid KSE-100 session (GET, same-origin) ──
+    if (url.pathname === "/api/psx-session" && request.method === "GET") {
+      if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
+      try {
+        const nowMs = Date.now(), ov = await psxLoadOverrides(env);
+        let st = JSON.parse((await env.LICENSE_KV.get('psx_session')) || '{}');
+        const eff = psxEffectiveStatus(nowMs, ov, st.pstate);
+        const gap = eff.state === 'OPEN' ? PSX_REFRESH_OPEN_MS : PSX_REFRESH_CLOSED_MS;
+        if (!st.status || !st.status.lastAttempt || nowMs - st.status.lastAttempt >= gap) {
+          try { await psxRefresh(env, { nowMs, overrides: ov }); st = JSON.parse((await env.LICENSE_KV.get('psx_session')) || '{}'); } catch (e) { /* stored data is served as-is */ }
+        }
+        return pxJson(psxSessionPayload(st, nowMs, ov));
+      } catch (e) { return pxJson({ ok: false, error: 'read failed' }, 500); }
+    }
     // ── SOLAR_IRR route: observed daily GHI per city (GET, same-origin). Reads KV only — never calls NASA from a visitor request. ──
     if (url.pathname === "/api/solar-irradiation" && request.method === "GET") {
       if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
@@ -3590,6 +3604,8 @@ export default {
     ctx.waitUntil(refreshBrent(env).catch(e => console.error('[brent] cron error:', e && e.message)));
     // Observed solar irradiation (NASA POWER, no key): independent of every other pipeline; failures only log.
     ctx.waitUntil(refreshSolarIrr(env).catch(e => console.error('[solar-irr] cron error:', e && e.message)));
+    // PSX KSE-100 session store (final results of each trading day) — independent of every other pipeline.
+    ctx.waitUntil(psxRefresh(env).catch(e => console.error('[psx] cron error:', e && e.message)));
   },
 };
 
@@ -4900,3 +4916,228 @@ function solarIrrApiPayload(state, nowMs) {
   };
 }
 // ==== SOLAR_IRR END ====
+
+// ==== PSX_SESSION BEGIN — KSE-100 session persistence + exchange open/closed status. Separate from fuel, Brent, LPG and solar. ====
+// Principles: results are keyed by the EXCHANGE trading date (the "As of" date PSX prints), never by the calendar date; the last valid
+// session is kept until a real new session (volume > 0) is accepted; status comes from the official schedule + PSX's own market state,
+// never from "midnight". Source of truth for hours: https://www.psx.com.pk/psx/exchange/general/trading-hours (Designated Time Schedule).
+const PSX_TZ = 'Asia/Karachi';
+const PSX_REFRESH_OPEN_MS = 60 * 1000;            // while open: at most one PSX request per minute (data is 5-minute delayed anyway)
+const PSX_REFRESH_CLOSED_MS = 15 * 60 * 1000;     // while closed: one request per 15 minutes (captures the final print + PSX state)
+const PSX_STATE_FRESH_MS = 20 * 60 * 1000;        // PSX market state older than this is ignored in favour of the schedule
+const PSX_HISTORY_MAX = 90;
+const PSX_INDEX_MIN = 50000, PSX_INDEX_MAX = 400000, PSX_MAX_DAILY_MOVE = 0.2;
+// Regular-market windows in minutes after midnight PKT: [from, to, phase]. Mon–Thu: pre-open 09:15, matching 09:30, open 09:32–15:30.
+// Friday: two sessions, 09:17–12:00 and 14:32–16:30.
+const PSX_DAY_WINDOWS = {
+  monThu: [[555, 570, 'pre-open'], [570, 572, 'matching'], [572, 930, 'open']],
+  fri:    [[540, 555, 'pre-open'], [555, 557, 'matching'], [557, 720, 'open'], [855, 870, 'pre-open'], [870, 872, 'matching'], [872, 990, 'open']],
+};
+// Fixed-date national holidays (same date every year) + dates confirmed by PSX notices. Islamic-calendar holidays move every year and are
+// NOT guessed: they come from PSX notices through the KV override key `psx_overrides` and from PSX's own live market state.
+const PSX_FIXED_HOLIDAYS = ['02-05', '03-23', '05-01', '08-14', '11-09', '12-25'];
+const PSX_NOTICED_CLOSED = ['2026-06-25', '2026-06-26', '2026-08-26'];
+function psxPkt(ms) {
+  const f = new Intl.DateTimeFormat('en-GB', { timeZone: PSX_TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23' });
+  const o = {}; for (const p of f.formatToParts(new Date(ms))) o[p.type] = p.value;
+  const dow = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }[o.weekday];
+  return { date: o.year + '-' + o.month + '-' + o.day, dow, min: (+o.hour) * 60 + (+o.minute), time: o.hour + ':' + o.minute };
+}
+function psxDateDow(d) { return new Date(d + 'T00:00:00Z').getUTCDay(); }
+function psxAddDays(d, n) { return new Date(Date.parse(d + 'T00:00:00Z') + n * 86400000).toISOString().slice(0, 10); }
+function psxHm(t) { const m = /^(\d{1,2}):(\d{2})$/.exec(String(t)); return m && +m[1] < 24 && +m[2] < 60 ? (+m[1]) * 60 + (+m[2]) : null; }
+const psxMinToHm = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+// overrides (KV `psx_overrides`): { closedDates:[YYYY-MM-DD], openDates:[YYYY-MM-DD], hours:[{ from, to, monThu:["HH:MM-HH:MM"], fri:["HH:MM-HH:MM","HH:MM-HH:MM"], note }] }
+function psxCleanOverrides(raw) {
+  const o = { closedDates: [], openDates: [], hours: [] };
+  if (!raw || typeof raw !== 'object') return o;
+  const dt = x => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x);
+  if (Array.isArray(raw.closedDates)) o.closedDates = raw.closedDates.filter(dt);
+  if (Array.isArray(raw.openDates)) o.openDates = raw.openDates.filter(dt);
+  const win = arr => { const r = []; for (const w of (Array.isArray(arr) ? arr : [])) { const m = /^(\d{1,2}:\d{2})-(\d{1,2}:\d{2})$/.exec(String(w)); const a = m && psxHm(m[1]), b = m && psxHm(m[2]); if (m && a !== null && b !== null && a < b) r.push([a, b, 'open']); else return null; } return r.length ? r : null; };
+  if (Array.isArray(raw.hours)) for (const h of raw.hours) {
+    if (!h || !dt(h.from) || !dt(h.to) || h.from > h.to) continue;
+    const mt = win(h.monThu), fr = win(h.fri);
+    if (mt && fr) o.hours.push({ from: h.from, to: h.to, monThu: mt, fri: fr, note: String(h.note || '').slice(0, 80) });
+  }
+  return o;
+}
+async function psxLoadOverrides(env) { try { return psxCleanOverrides(JSON.parse((await env.LICENSE_KV.get('psx_overrides')) || 'null')); } catch (e) { return psxCleanOverrides(null); } }
+function psxIsTradingDay(date, ov) {
+  ov = ov || psxCleanOverrides(null);
+  if (ov.openDates.includes(date)) return true;
+  const dow = psxDateDow(date);
+  if (dow === 0 || dow === 6) return false;
+  if (ov.closedDates.includes(date) || PSX_NOTICED_CLOSED.includes(date) || PSX_FIXED_HOLIDAYS.includes(date.slice(5))) return false;
+  return true;
+}
+function psxWindowsFor(date, ov) {
+  ov = ov || psxCleanOverrides(null);
+  const fri = psxDateDow(date) === 5;
+  const h = ov.hours.find(x => date >= x.from && date <= x.to);
+  if (h) return { windows: fri ? h.fri : h.monThu, note: h.note || 'special schedule' };
+  return { windows: PSX_DAY_WINDOWS[fri ? 'fri' : 'monThu'], note: null };
+}
+const psxOpenWins = w => w.filter(x => x[2] === 'open');
+// Pure schedule status for an instant. state is OPEN only inside an "open" window of a trading day.
+function psxScheduleStatus(nowMs, ov) {
+  const k = psxPkt(nowMs), trading = psxIsTradingDay(k.date, ov);
+  const out = { state: 'CLOSED', phase: null, pktDate: k.date, pktTime: k.time, tradingDay: trading, special: null, nextChangeIso: null };
+  const next = psxNextOpen(nowMs, ov);
+  if (!trading) {
+    out.phase = (k.dow === 0 || k.dow === 6) ? 'weekend' : 'holiday';
+    out.nextChangeIso = next ? next.iso : null; out.next = next; return out;
+  }
+  const { windows, note } = psxWindowsFor(k.date, ov); out.special = note;
+  const opens = psxOpenWins(windows), last = opens[opens.length - 1][1];
+  const w = windows.find(x => k.min >= x[0] && k.min < x[1]);
+  if (w && w[2] === 'open') { out.state = 'OPEN'; out.phase = 'open'; out.nextChangeIso = k.date + 'T' + psxMinToHm(w[1]) + ':00+05:00'; return out; }
+  if (w) out.phase = w[2]; else if (k.min < windows[0][0]) out.phase = 'before-open'; else if (k.min >= last) out.phase = 'after-close'; else out.phase = 'between-sessions';
+  out.next = next; out.nextChangeIso = next ? next.iso : null; return out;
+}
+function psxNextOpen(nowMs, ov) {
+  const k = psxPkt(nowMs);
+  for (let i = 0; i < 21; i++) {
+    const d = psxAddDays(k.date, i);
+    if (!psxIsTradingDay(d, ov)) continue;
+    for (const w of psxOpenWins(psxWindowsFor(d, ov).windows)) if (i > 0 || w[0] > k.min) return { date: d, time: psxMinToHm(w[0]), iso: d + 'T' + psxMinToHm(w[0]) + ':00+05:00' };
+  }
+  return null;
+}
+// Final session minute of a trading date (for "has this session ended" decisions).
+function psxLastCloseMin(date, ov) { const o = psxOpenWins(psxWindowsFor(date, ov).windows); return o[o.length - 1][1]; }
+function psxFirstOpenMin(date, ov) { return psxOpenWins(psxWindowsFor(date, ov).windows)[0][0]; }
+// Effective status = schedule, corrected by PSX's own regular-market state when that reading is fresh (special notices, halts, unannounced closures).
+function psxEffectiveStatus(nowMs, ov, pstate) {
+  const sch = psxScheduleStatus(nowMs, ov);
+  let state = sch.state, phase = sch.phase, source = 'schedule';
+  if (pstate && pstate.at && nowMs - pstate.at >= 0 && nowMs - pstate.at <= PSX_STATE_FRESH_MS && typeof pstate.value === 'string') {
+    const v = pstate.value.trim().toUpperCase();
+    if (v === 'OPEN') { if (state !== 'OPEN') { state = 'OPEN'; phase = 'open'; } source = 'psx-state'; }
+    else if (/CLOS/.test(v)) { if (state === 'OPEN') { state = 'CLOSED'; phase = 'halted-or-closed'; } source = 'psx-state'; }
+    else if (state === 'OPEN') { state = 'CLOSED'; phase = /PRE/.test(v) ? 'pre-open' : 'not-open'; source = 'psx-state'; }
+  }
+  return { state, phase, source, schedule: sch, pktDate: sch.pktDate, pktTime: sch.pktTime, special: sch.special, nextChangeIso: sch.nextChangeIso, next: sch.next || null };
+}
+// ── PSX page parsing (text based, independent of CSS class names) ──
+function psxHtmlToText(html) {
+  return String(html || '').replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, '\n')
+    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&#?\w+;/g, ' ').replace(/[ \t\r\f]+/g, ' ').replace(/\n\s*/g, '\n').trim();
+}
+const psxNum = x => { const n = Number(String(x).replace(/,/g, '')); return isFinite(n) ? n : null; };
+const PSX_MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+function psxParsePage(html) {
+  const t = psxHtmlToText(html);
+  const out = { ok: false, error: null, state: null, snapshot: null };
+  const sm = /REGULAR\s+STATE\s+([A-Za-z][A-Za-z -]{1,14}?)\s+TRADES/.exec(t);
+  if (sm) out.state = sm[1].trim().toUpperCase();
+  const top = /KSE100\s+([\d,]+\.\d+)\s+[-+−▲▼]?\s*([\d,]+\.\d+)\s+\(\s*[-+−]?[\d.]+%\s*\)/.exec(t);
+  const d = /([\d,]+\.\d+)\s+[-+−▲▼]?\s*([\d,]+\.\d+)\s+\(\s*[-+−]?([\d.]+)%\s*\)\s+As of\s+([A-Za-z]{3,9})\s+(\d{1,2}),\s+(\d{4})\s+(\d{1,2}):(\d{2})\s*(AM|PM)\s+HIGH\s+([\d,]+\.\d+)\s+LOW\s+([\d,]+\.\d+)\s+VOLUME\s+([\d,]+)\s+(?:1-YEAR CHANGE\s+[-+−]?[\d.]+%\s+YTD CHANGE\s+[-+−]?[\d.]+%\s+)?PREVIOUS CLOSE\s+([\d,]+\.\d+)/.exec(t);
+  if (!top) { out.error = 'index-not-found'; return out; }
+  if (!d) { out.error = 'detail-not-found'; return out; }
+  const price = psxNum(d[1]);
+  if (Math.abs(price - psxNum(top[1])) > 0.011) { out.error = 'detail-is-not-kse100'; return out; }   // the detail block must belong to KSE100
+  const mon = PSX_MONTHS[d[4].slice(0, 3).toLowerCase()];
+  if (!mon) { out.error = 'bad-date'; return out; }
+  let hh = (+d[7]) % 12 + (d[9].toUpperCase() === 'PM' ? 12 : 0);
+  const date = d[6] + '-' + String(mon).padStart(2, '0') + '-' + String(+d[5]).padStart(2, '0');
+  const wk = /52-WEEK RANGE\s+([\d,]+\.\d+)\s*[—–-]\s*([\d,]+\.\d+)/.exec(t);
+  const prev = psxNum(d[13]);
+  out.snapshot = { date, asOfMin: hh * 60 + (+d[8]), price, prev, printedChange: psxNum(d[2]), high: psxNum(d[10]), low: psxNum(d[11]), volume: psxNum(d[12]),
+    wk52: wk ? [psxNum(wk[1]), psxNum(wk[2])] : null };
+  out.ok = true; return out;
+}
+// Strict validation: a snapshot that fails is never stored and never replaces valid data.
+function psxValidateSnapshot(s, nowMs) {
+  if (!s || typeof s !== 'object') return { ok: false, error: 'no-snapshot' };
+  const inr = v => typeof v === 'number' && isFinite(v) && v >= PSX_INDEX_MIN && v <= PSX_INDEX_MAX;
+  if (!inr(s.price) || !inr(s.prev)) return { ok: false, error: 'index-out-of-range' };
+  if (Math.abs(s.price / s.prev - 1) > PSX_MAX_DAILY_MOVE) return { ok: false, error: 'implausible-move' };
+  if (Math.abs(Math.abs(s.price - s.prev) - Math.abs(s.printedChange == null ? s.price - s.prev : s.printedChange)) > 0.06) return { ok: false, error: 'change-inconsistent' };
+  if (!(typeof s.high === 'number' && typeof s.low === 'number' && s.high >= s.low && inr(s.high) && inr(s.low))) return { ok: false, error: 'bad-high-low' };
+  if (s.price > s.high + 0.5 || s.price < s.low - 0.5) return { ok: false, error: 'price-outside-range' };
+  if (!(typeof s.volume === 'number' && isFinite(s.volume) && s.volume >= 0 && s.volume < 1e12)) return { ok: false, error: 'bad-volume' };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s.date || '') || !(s.asOfMin >= 0 && s.asOfMin < 1440)) return { ok: false, error: 'bad-date' };
+  const today = psxPkt(nowMs).date;
+  if (s.date > today) return { ok: false, error: 'future-date' };
+  if (s.date < psxAddDays(today, -400)) return { ok: false, error: 'ancient-date' };
+  return { ok: true };
+}
+// ── merge: decides whether a validated snapshot becomes the stored session. Calendar rollover alone never changes anything. ──
+function psxMergeSnapshot(state, snap, nowMs, ov, pstate) {
+  const st = JSON.parse(JSON.stringify(state || {})); st.history = st.history || [];
+  const latest = st.latest || null, k = psxPkt(nowMs);
+  const eff = psxEffectiveStatus(nowMs, ov, pstate);
+  const change = Math.round((snap.price - snap.prev) * 100) / 100;
+  const sessionOver = snap.date < k.date || (snap.date === k.date && eff.state !== 'OPEN' && k.min >= psxLastCloseMin(snap.date, ov) && snap.asOfMin >= psxLastCloseMin(snap.date, ov) - 10);
+  const rec = { date: snap.date, final: !!sessionOver && !(eff.state === 'OPEN' && snap.date === k.date), asOf: snap.date + 'T' + psxMinToHm(snap.asOfMin) + ':00+05:00',
+    price: snap.price, change, changePct: Math.round(change / snap.prev * 10000) / 100, prev: snap.prev, high: snap.high, low: snap.low, volume: Math.round(snap.volume),
+    wk52: snap.wk52 || null, fetchedAt: new Date(nowMs).toISOString() };
+  if (latest && snap.date < latest.date) return { state: st, action: 'ignored:older-trading-date' };
+  if (!latest || snap.date > latest.date) {
+    if (!(snap.volume > 0)) return { state: st, action: 'ignored:no-trading-yet' };      // a new date with zero volume is not a trading session
+    if (latest) { st.history = [latest].concat(st.history.filter(h => h.date !== latest.date)).slice(0, PSX_HISTORY_MAX); }
+    st.latest = rec; return { state: st, action: 'stored:new-trading-date' };
+  }
+  if (latest.final && !rec.final) return { state: st, action: 'ignored:keep-final' };
+  if (rec.asOf < latest.asOf) return { state: st, action: 'ignored:not-newer' };
+  if (rec.volume < latest.volume) return { state: st, action: 'ignored:volume-regressed' };
+  if (rec.asOf === latest.asOf && rec.final === latest.final) return { state: st, action: 'unchanged' };
+  st.latest = rec; return { state: st, action: rec.final && !latest.final ? 'stored:finalised' : 'stored:updated' };
+}
+async function psxFetchPage(fetchFn) {
+  const H = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml', 'Accept-Language': 'en-US,en;q=0.5', 'Referer': 'https://dps.psx.com.pk/', 'Cache-Control': 'no-cache' };
+  let last = 'fetch', state = null;
+  for (const u of ['https://dps.psx.com.pk/', 'https://dps.psx.com.pk/indices']) {
+    try {
+      const r = await fetchFn(u, { headers: H, signal: AbortSignal.timeout(8000) });
+      if (!r.ok) { last = 'http-' + r.status; continue; }
+      const p = psxParsePage(await r.text());
+      if (p.state && !state) state = p.state;
+      if (p.ok) { p.state = p.state || state; return p; }
+      last = p.error || 'parse';
+    } catch (e) { last = 'network'; }
+  }
+  return { ok: false, error: last, state, snapshot: null };
+}
+async function psxRefresh(env, opts) {
+  const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now(), kv = env.LICENSE_KV;
+  const ov = o.overrides || await psxLoadOverrides(env);
+  let st = JSON.parse((await kv.get('psx_session')) || '{}'); st.status = st.status || {};
+  const eff0 = psxEffectiveStatus(nowMs, ov, st.pstate), gap = eff0.state === 'OPEN' ? PSX_REFRESH_OPEN_MS : PSX_REFRESH_CLOSED_MS;
+  if (!o.force && st.status.lastAttempt && nowMs - st.status.lastAttempt < gap) return { skipped: 'throttled' };
+  st.status.lastAttempt = nowMs;
+  const page = await psxFetchPage(fetchFn);
+  let result = { ok: false, action: null };
+  if (page.ok) {
+    if (page.state) st.pstate = { value: page.state, at: nowMs };
+    const v = psxValidateSnapshot(page.snapshot, nowMs);
+    if (v.ok) {
+      const m = psxMergeSnapshot(st, page.snapshot, nowMs, ov, st.pstate);
+      st.latest = m.state.latest; st.history = m.state.history; st.status.lastSuccess = nowMs; st.status.error = null; st.status.failures = 0; st.status.lastAction = m.action;
+      result = { ok: true, action: m.action };
+    } else { st.status.error = 'invalid:' + v.error; st.status.failures = (st.status.failures || 0) + 1; result = { ok: false, error: v.error }; }
+  } else { if (page.state) st.pstate = { value: page.state, at: nowMs }; st.status.error = page.error || 'fetch'; st.status.failures = (st.status.failures || 0) + 1; result = { ok: false, error: st.status.error }; }
+  await kv.put('psx_session', JSON.stringify(st), { expirationTtl: 86400 * 400 });   // only valid data was merged; failure never clears stored sessions
+  return result;
+}
+function psxSessionPayload(st, nowMs, ov) {
+  st = st || {};
+  const eff = psxEffectiveStatus(nowMs, ov, st.pstate), l = st.latest || null, k = psxPkt(nowMs);
+  const live = !!(l && eff.state === 'OPEN' && l.date === k.date && !l.final);
+  const label = eff.state === 'OPEN' ? 'MARKET OPEN' : 'MARKET CLOSED';
+  const phaseText = { open: 'Trading session in progress', 'pre-open': 'Pre-open (no matching yet)', matching: 'Order matching break', 'before-open': 'Before the session opens', 'after-close': 'Session ended', 'between-sessions': 'Between Friday sessions', weekend: 'Weekend', holiday: 'Exchange holiday', 'halted-or-closed': 'Closed per PSX market state', 'not-open': 'Not open' }[eff.phase] || '';
+  return {
+    ok: true, symbol: 'KSE100', unit: 'index points',
+    status: { state: eff.state, label, phase: eff.phase, phaseText, source: eff.source, special: eff.special, pktDate: k.date, pktTime: k.time, timezone: PSX_TZ,
+      nextChangeAt: eff.nextChangeIso, nextOpen: eff.next ? { date: eff.next.date, time: eff.next.time } : null },
+    display: l ? { kind: live ? 'live' : 'last-session', tradingDate: l.date, final: !!l.final, asOf: l.asOf, price: l.price, change: l.change, changePct: l.changePct, prev: l.prev,
+      high: l.high, low: l.low, volume: l.volume, wk52: l.wk52 || null, fetchedAt: l.fetchedAt } : null,
+    history: (st.history || []).slice(0, 5).map(h => ({ tradingDate: h.date, final: !!h.final, price: h.price, change: h.change, changePct: h.changePct, high: h.high, low: h.low, volume: h.volume })),
+    notice: 'KSE-100 results are keyed by the exchange trading date. When the market is closed the last completed session is shown unchanged; it is never reset at midnight and never labelled live. PSX data is delayed by about 5 minutes.',
+    source: 'Pakistan Stock Exchange data portal (dps.psx.com.pk); hours from the PSX Designated Time Schedule',
+    health: { lastSuccess: (st.status && st.status.lastSuccess) || null, lastAttempt: (st.status && st.status.lastAttempt) || null, sourceError: st.status && st.status.error ? 'source temporarily unavailable' : null }
+  };
+}
+// ==== PSX_SESSION END ====

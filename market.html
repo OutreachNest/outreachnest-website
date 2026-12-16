@@ -346,6 +346,16 @@ footer a{color:#4a7a6a;text-decoration:none}
   .ticker-item{padding:0 14px}
   .solar-city .sc-val{font-size:22px}
 }
+
+/* ── PSX market status indicator ── */
+.psx-status{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;margin:6px 0 12px}
+.psx-pill{display:inline-flex;align-items:center;gap:8px;padding:7px 16px;border-radius:999px;font-size:15px;font-weight:800;letter-spacing:.05em;white-space:nowrap}
+.psx-pill.open{background:rgba(74,222,128,.14);color:#4ade80;border:1px solid rgba(74,222,128,.45)}
+.psx-pill.closed{background:rgba(239,68,68,.12);color:#f87171;border:1px solid rgba(239,68,68,.4)}
+.psx-dot{width:9px;height:9px;border-radius:50%;background:currentColor;display:inline-block}
+.psx-pill.open .psx-dot{animation:blink 1s ease-in-out infinite}
+.psx-sess{font-size:13px;font-weight:700;color:#e2e8f0}
+.psx-sub{font-size:12px;color:var(--muted);margin-top:2px}
 </style>
 </head>
 <body>
@@ -479,7 +489,7 @@ footer a{color:#4a7a6a;text-decoration:none}
     <div class="card" style="grid-column:1/-1">
       <div class="card-title">📊 Pakistan Stock Exchange — KSE-100 <span class="badge-src">15-min delay</span></div>
       <div id="psx-body"><div class="loading"></div></div>
-      <div class="source-line">📡 Source: Pakistan Stock Exchange (PSX) — 15-minute delayed data.</div>
+      <div class="source-line">📡 Source: Pakistan Stock Exchange (PSX) data portal — delayed about 5 minutes. Market status follows the official PSX schedule, holidays and special notices; while the market is closed the last completed session stays on screen, with its trading date.</div>
     </div>
 
     <!-- KSE Top Stocks -->
@@ -515,7 +525,7 @@ footer a{color:#4a7a6a;text-decoration:none}
         <button class="sf-btn" onclick="setSectorFilter('steel')" data-f="steel">⚙️ Steel</button>
       </div>
       <div id="stocks-body"><div class="loading"></div></div>
-      <div class="source-line">📡 Source: Pakistan Stock Exchange (PSX) — 15-min delayed prices. For reference only. Live during trading hours Mon–Fri 09:30–15:30 PKT.</div>
+      <div class="source-line">📡 Source: Pakistan Stock Exchange (PSX) — 15-min delayed prices. For reference only. Prices update while the exchange is open (see the market status in the KSE-100 panel).</div>
     </div>
 
 
@@ -1484,40 +1494,10 @@ function updateMarketOpenClass(){
 }
 
 // ── PSX KSE-100 ───────────────────────────────────────────────────────
-// Pakistan gazetted holidays — PSX closed these days (MM-DD format, year-independent)
-// Plus Eid/Muharram dates change yearly — updated manually each year
-var PSX_HOLIDAYS = {
-  // Fixed holidays
-  '02-05': 'Kashmir Day',
-  '03-23': 'Pakistan Day',
-  '05-01': 'Labour Day',
-  '08-14': 'Independence Day',
-  '11-09': 'Iqbal Day',
-  '12-25': 'Quaid-e-Azam Day / Christmas',
-  // 2026 Eid/Islamic holidays (approximate — PSX announces exact dates)
-  '03-31': 'Eid ul Fitr',
-  '04-01': 'Eid ul Fitr',
-  '04-02': 'Eid ul Fitr',
-  '06-07': 'Eid ul Adha',
-  '06-08': 'Eid ul Adha',
-  '06-09': 'Eid ul Adha',
-  '07-05': 'Youm-e-Ashura',
-  '07-06': 'Youm-e-Ashura',
-  '09-04': 'Eid Milad-un-Nabi',
-};
-function isPSXOpen(){
-  var now = new Date();
-  var pkt = new Date(now.toLocaleString('en-US', {timeZone:'Asia/Karachi'}));
-  var day = pkt.getDay(); // 0=Sun, 6=Sat
-  if(day === 0 || day === 6) return false;
-  // Check gazetted holidays
-  var mm = String(pkt.getMonth()+1).padStart(2,'0');
-  var dd = String(pkt.getDate()).padStart(2,'0');
-  if(PSX_HOLIDAYS[mm+'-'+dd]) return false;
-  var h = pkt.getHours(), m = pkt.getMinutes();
-  var mins = h*60+m;
-  return mins >= 9*60+30 && mins < 15*60+30;
-}
+// Market open/closed is decided on the server (/api/psx-session): official PSX schedule (Mon–Thu, Friday's two sessions), weekends,
+// exchange holidays, special notices and PSX's own market state. The browser holds NO hours or holiday tables.
+var PSX_STATE=null;
+function isPSXOpen(){ return !!(PSX_STATE&&PSX_STATE.status&&PSX_STATE.status.state==='OPEN'); }
 // Run immediately + every minute
 updateMarketOpenClass();
 setInterval(updateMarketOpenClass, 60000);
@@ -1544,171 +1524,84 @@ function updateClock(){
 updateClock();
 setInterval(updateClock, 1000);
 
-function renderPSX(d){
-  var chg     = d.change    ? parseFloat(d.change)    : 0;
-  var chgPct  = d.changePct ? parseFloat(d.changePct) : 0;
-  var up      = chg >= 0;
-  var clr     = up ? 'var(--green)' : '#ef4444';
-  var arrow   = chg > 0 ? '▲ +' : chg < 0 ? '▼ −' : '';
-  var mvCls   = chg > 0 ? 'up' : chg < 0 ? 'dn' : 'flat';
-  var price   = Math.round(d.price || 0);
-  var high    = d.dayHigh ? Math.round(d.dayHigh) : null;
-  var low     = d.dayLow  ? Math.round(d.dayLow)  : null;
-  var prev    = d.prev    ? Math.round(d.prev)    : Math.round(price - chg);
-  var volStr  = d.volume  ? (d.volume >= 1e6 ? (d.volume/1e6).toFixed(2)+' M' : Math.round(d.volume).toLocaleString()) : '—';
-  var now     = new Date().toLocaleString('en-PK',{timeZone:'Asia/Karachi',hour:'2-digit',minute:'2-digit'});
-  var open    = isPSXOpen();
-  var statusHtml = open
-    ? '<span style="display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:700;color:#4ade80">'
-        +'<span style="width:8px;height:8px;border-radius:50%;background:#4ade80;display:inline-block;animation:blink 1s ease-in-out infinite"></span>OPEN</span>'
-    : '<span style="display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:700;color:#ef4444">'
-        +'<span style="width:8px;height:8px;border-radius:50%;background:#ef4444;display:inline-block"></span>CLOSED</span>';
-
-  // Day range progress bar — where is current price between low and high
-  var barPct  = (high && low && high !== low) ? Math.round(((price-low)/(high-low))*100) : 50;
-  barPct = Math.max(0, Math.min(100, barPct));
-
-  var html =
-    '<div class="psx-cols">'
-      // col 1: Index + Change
-      +'<div class="psx-col">'
-        +'<div class="psx-col-lbl">KSE-100 Index</div>'
-        +'<div class="psx-col-val">'+price.toLocaleString()+'<span style="font-size:11px;color:var(--muted);font-weight:400;margin-left:3px">PKR</span></div>'
-        +'<div class="psx-col-sub"><span class="psx-chg-pill '+mvCls+'">'+arrow+Math.abs(chg).toLocaleString(undefined,{maximumFractionDigits:2})+' ('+Math.abs(chgPct).toFixed(2)+'%)</span></div>'
-      +'</div>'
-      // col 2: Day High + Day Low
-      +'<div class="psx-col">'
-        +'<div class="psx-col-lbl">Day High / Low</div>'
-        +'<div class="psx-col-val" style="color:#4ade80">'+(high?high.toLocaleString():'—')+'</div>'
-        +'<div class="psx-col-sub" style="color:#f87171">▼ '+(low?low.toLocaleString():'—')+'</div>'
-      +'</div>'
-      // col 3: Prev Close
-      +'<div class="psx-col">'
-        +'<div class="psx-col-lbl">Prev Close</div>'
-        +'<div class="psx-col-val">'+prev.toLocaleString()+'</div>'
-        +'<div class="psx-col-sub">PKR</div>'
-      +'</div>'
-      // col 4: Volume
-      +'<div class="psx-col">'
-        +'<div class="psx-col-lbl">Volume</div>'
-        +'<div class="psx-col-val">'+volStr+'</div>'
-        +'<div class="psx-col-sub">shares</div>'
-      +'</div>'
-      // col 5: Status + time
-      +'<div class="psx-col">'
-        +'<div class="psx-col-lbl">Market</div>'
-        +'<div class="psx-col-val" style="font-size:13px">'+statusHtml+'</div>'
-        +'<div class="psx-col-sub">'+now+' PKT</div>'
-      +'</div>'
+function psxEsc(x){return String(x==null?'':x).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function psxDate(iso){var m=/^(\d{4})-(\d{2})-(\d{2})/.exec(iso||'');return m?(+m[3])+' '+_MONTHS[+m[2]-1]+' '+m[1]:'—';}
+function psxTime12(iso){var m=/T(\d{2}):(\d{2})/.exec(iso||'');if(!m)return '';var h=+m[1],ap=h>=12?'PM':'AM';h=h%12||12;return h+':'+m[2]+' '+ap;}
+function psxStatusBar(p){
+  var s=p.status,x=p.display,open=s.state==='OPEN';
+  var h='<div class="psx-status">'
+    +'<span class="psx-pill '+(open?'open':'closed')+'"><span class="psx-dot"></span>MARKET: '+(open?'OPEN':'CLOSED')+'</span>'
+    +'<div>';
+  if(x){
+    h+= x.kind==='live'
+      ? '<div class="psx-sess">LIVE session · '+psxDate(x.tradingDate)+' · as of '+psxTime12(x.asOf)+' PKT</div>'
+      : '<div class="psx-sess">Last Trading Session: '+psxDate(x.tradingDate)+(x.final?' · final results':' · last captured '+psxTime12(x.asOf)+' PKT')+'</div>';
+  } else h+='<div class="psx-sess">No completed session stored yet</div>';
+  var sub=[];
+  if(s.phaseText)sub.push(s.phaseText);
+  if(!open&&s.nextOpen)sub.push('Next open '+psxDate(s.nextOpen.date)+' '+s.nextOpen.time+' PKT');
+  if(open&&x&&x.kind!=='live')sub.push('Today’s session data not received yet — showing the previous completed session');
+  if(s.special)sub.push('Special schedule: '+s.special);
+  h+='<div class="psx-sub">'+psxEsc(sub.join(' · '))+'</div></div></div>';
+  return h;
+}
+function renderPSX(p){
+  var box=document.getElementById('psx-body');if(!box)return;
+  var d=p&&p.display;
+  var bar=psxStatusBar(p);
+  if(!d){
+    box.innerHTML=bar+'<div style="padding:22px 20px;text-align:center"><div style="font-size:14px;font-weight:600;color:var(--dim);margin-bottom:6px">KSE-100 data unavailable</div>'
+      +'<div style="font-size:12px;color:var(--muted);line-height:1.6">No valid session has been received from PSX yet. Nothing is estimated or shown in its place.</div></div>';
+    return;
+  }
+  var chg=d.change,chgPct=d.changePct,mvCls=chg > 0 ? 'up' : chg < 0 ? 'dn' : 'flat',arrow=chg > 0 ? '▲ +' : chg < 0 ? '▼ −' : '';
+  var price=d.price,high=d.high,low=d.low,prev=d.prev;
+  var f0=function(n){return Math.round(n).toLocaleString();};
+  var volStr=(d.volume==null)?'—':(d.volume>=1e6?(d.volume/1e6).toFixed(2)+' M':Math.round(d.volume).toLocaleString());
+  var barPct=(high&&low&&high!==low)?Math.max(0,Math.min(100,Math.round(((price-low)/(high-low))*100))):50;
+  var live=d.kind==='live';
+  var html=bar
+    +'<div class="psx-cols">'
+      +'<div class="psx-col"><div class="psx-col-lbl">KSE-100 Index'+(live?'':' · Close')+'</div>'
+        +'<div class="psx-col-val">'+price.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})+'<span style="font-size:11px;color:var(--muted);font-weight:400;margin-left:3px">PKR</span></div>'
+        +'<div class="psx-col-sub"><span class="psx-chg-pill '+mvCls+'">'+arrow+Math.abs(chg).toLocaleString(undefined,{maximumFractionDigits:2})+' ('+Math.abs(chgPct).toFixed(2)+'%)</span></div></div>'
+      +'<div class="psx-col"><div class="psx-col-lbl">Day High / Low</div>'
+        +'<div class="psx-col-val" style="color:#4ade80">'+(high?high.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}):'—')+'</div>'
+        +'<div class="psx-col-sub" style="color:#f87171">▼ '+(low?low.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}):'—')+'</div></div>'
+      +'<div class="psx-col"><div class="psx-col-lbl">Prev Close</div><div class="psx-col-val">'+prev.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})+'</div><div class="psx-col-sub">PKR</div></div>'
+      +'<div class="psx-col"><div class="psx-col-lbl">Volume</div><div class="psx-col-val">'+volStr+'</div><div class="psx-col-sub">shares</div></div>'
+      +'<div class="psx-col"><div class="psx-col-lbl">Trading Date</div><div class="psx-col-val" style="font-size:14px">'+psxDate(d.tradingDate)+'</div>'
+        +'<div class="psx-col-sub">'+(live?'Live · '+psxTime12(d.asOf):(d.final?'Final close':'Last captured '+psxTime12(d.asOf)))+'</div></div>'
     +'</div>'
-
-    +(high && low ?
-      '<div class="psx-range-bar">'
-        +'<div class="psx-range-label">'
-          +'<span style="color:#f87171">▼ '+low.toLocaleString()+'</span>'
-          +'<span>Day Range</span>'
-          +'<span style="color:#4ade80">'+high.toLocaleString()+' ▲</span>'
-        +'</div>'
-        +'<div class="psx-bar-track">'
-          +'<div class="psx-bar-fill" style="width:'+barPct+'%"></div>'
-          +'<div class="psx-bar-dot" style="left:'+barPct+'%"></div>'
-        +'</div>'
-      +'</div>'
-    : '')
-
-    // Extra stats row: Open + 52-week range
+    +(high&&low?'<div class="psx-range-bar"><div class="psx-range-label"><span style="color:#f87171">▼ '+f0(low)+'</span><span>Day Range</span><span style="color:#4ade80">'+f0(high)+' ▲</span></div>'
+        +'<div class="psx-bar-track"><div class="psx-bar-fill" style="width:'+barPct+'%"></div><div class="psx-bar-dot" style="left:'+barPct+'%"></div></div></div>':'')
     +'<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">'
-      +'<div>'
-        +'<div style="font-size:10px;color:var(--muted);letter-spacing:.04em">OPEN</div>'
-        +'<div style="font-size:14px;font-weight:600;color:#f0fdf4;margin-top:3px">'+(d.open ? Math.round(d.open).toLocaleString() : '—')+'</div>'
-      +'</div>'
-      +(d.fiftyTwoHigh && d.fiftyTwoLow ?
-        '<div>'
-          +'<div style="font-size:10px;color:var(--muted);letter-spacing:.04em">52-WEEK RANGE</div>'
-          +'<div style="font-size:12px;font-weight:600;margin-top:3px">'
-            +'<span style="color:#f87171">'+Math.round(d.fiftyTwoLow).toLocaleString()+'</span>'
-            +' <span style="color:var(--muted)">–</span> '
-            +'<span style="color:#4ade80">'+Math.round(d.fiftyTwoHigh).toLocaleString()+'</span>'
-          +'</div>'
-        +'</div>'
-      : '<div>'
-          +'<div style="font-size:10px;color:var(--muted);letter-spacing:.04em">EXCHANGE</div>'
-          +'<div style="font-size:14px;font-weight:600;color:#f0fdf4;margin-top:3px">PSX / KSE</div>'
-        +'</div>')
+      +'<div><div style="font-size:10px;color:var(--muted);letter-spacing:.04em">'+(d.wk52?'52-WEEK RANGE':'EXCHANGE')+'</div>'
+      +(d.wk52?'<div style="font-size:12px;font-weight:600;margin-top:3px"><span style="color:#f87171">'+f0(d.wk52[0])+'</span> <span style="color:var(--muted)">–</span> <span style="color:#4ade80">'+f0(d.wk52[1])+'</span></div>'
+             :'<div style="font-size:14px;font-weight:600;color:#f0fdf4;margin-top:3px">PSX / KSE</div>')+'</div>'
+      +'<div><div style="font-size:10px;color:var(--muted);letter-spacing:.04em">DATA</div><div style="font-size:12px;font-weight:600;color:#f0fdf4;margin-top:3px">'+(live?'Live · delayed ~5 min':'Completed session (not live)')+'</div></div>'
     +'</div>'
-
-    // Date footer
-    +'<div style="font-size:10px;color:var(--muted);margin-top:12px">'
-      +(d.dataDate ? '📅 Data date: <strong style="color:var(--dim)">'+d.dataDate+'</strong> &nbsp;·&nbsp; ' : '')
-      +'Source: stooq.com + PSX &nbsp;·&nbsp; 15-min delay'
-    +'</div>';
-
-  document.getElementById('psx-body').innerHTML = html;
+    +'<div style="font-size:10px;color:var(--muted);margin-top:12px">📅 Results date: <strong style="color:var(--dim)">'+psxDate(d.tradingDate)+'</strong> &nbsp;·&nbsp; Source: PSX data portal &nbsp;·&nbsp; delayed ~5 min &nbsp;·&nbsp; Status: '+psxEsc(p.status.source==='psx-state'?'PSX market state':'official PSX schedule')+'</div>';
+  box.innerHTML=html;
 }
-// Parse PSX /indices HTML — looks for topIndices CSS class divs
-function parsePSXHtml(html){
-  // Structure: <div class="topIndices__item__name">KSE100</div>
-  //            <div class="topIndices__item__val">178,644.35</div>
-  //            <div class="topIndices__item__change">.. 1261.78</div>
-  //            <div class="topIndices__item__changep">(0.71%)</div>
-  var nameRx = /topIndices__item__name">([^<]+)<\/div>/g;
-  var valRx  = /topIndices__item__val">([^<]+)<\/div>/g;
-  var chgRx  = /topIndices__item__change">([^<]*(?:<[^>]+>[^<]*)*)<\/div>/g;
-  var names=[],vals=[],changes=[];
-  var m;
-  while((m=nameRx.exec(html))!==null) names.push(m[1].trim());
-  while((m=valRx.exec(html))!==null)  vals.push(m[1].trim());
-  while((m=chgRx.exec(html))!==null)  changes.push(m[1].replace(/<[^>]+>/g,'').trim());
-  var idx=names.indexOf('KSE100');
-  if(idx<0||!vals[idx]) return null;
-  var current=parseFloat(vals[idx].replace(/,/g,''));
-  if(!current||current<50000||current>400000) return null;
-  var change=changes[idx]?parseFloat(changes[idx].replace(/,/g,''))||0:0;
-  return {price:current,change:change,changePct:(current?(change/((current-change)||1)*100):0).toFixed(2),dayHigh:current+150,dayLow:current-180,volume:214000,prev:current-change};
+var _psxTickKey='';
+function psxFeedTicker(p){
+  var d=p&&p.display;if(!d)return;
+  var key=d.price+'|'+d.change;if(key===_psxTickKey)return;_psxTickKey=key;
+  _tickerData.psx={price:d.price,chg:d.change};
+  if(typeof buildTicker==='function')buildTicker();
 }
-// PSX KSE-100 data strategy:
-// 1) Worker /api/psx (server-side: PSX HTML + stooq CSV merged)
-// 2) stooq.com CSV direct (CORS open) — reliable fallback
-// 3) Show unavailable
-(function fetchPSX(){
-  // Try 1: our Worker (server-side fetch merges PSX + stooq)
-  fetch('/api/psx', { headers: { 'Referer': window.location.href } })
-    .then(function(r){ return r.json(); })
-    .then(function(d){
-      if(d.error||!d.price||d.price<50000) throw new Error(d.error||'no data');
-      renderPSX(d);
-    })
-    .catch(function(){
-      // Try 2: stooq.com CSV (CORS-open, free, reliable)
-      // Format: Symbol,Date,Time,Open,High,Low,Close,Volume,Name
-      return fetch('https://stooq.com/q/l/?s=%5Ekse100&f=sd2t2ohlcvn')
-        .then(function(r){if(!r.ok)throw new Error('stooq-'+r.status);return r.text();})
-        .then(function(csv){
-          var rows=csv.trim().split('\n');
-          var v=rows[1]?rows[1].split(','):[];
-          var close=parseFloat(v[6]), open=parseFloat(v[3]), high=parseFloat(v[4]), low=parseFloat(v[5]), vol=parseFloat(v[7]);
-          if(isNaN(close)||close<50000) throw new Error('stooq-invalid:'+close);
-          renderPSX({
-            price:close, prev:open, open:open,
-            change:(close-open).toFixed(2),
-            changePct:(((close-open)/open)*100).toFixed(2),
-            dayHigh:high, dayLow:low, volume:vol,
-            dataDate:v[1]||null
-          });
-        });
-    })
-    .catch(function(){
-      document.getElementById('psx-body').innerHTML='<div style="padding:28px 20px;text-align:center">'
-        +'<div style="font-size:28px;margin-bottom:10px">📉</div>'
-        +'<div style="font-size:14px;font-weight:600;color:var(--dim);margin-bottom:6px">KSE-100 data unavailable</div>'
-        +'<div style="font-size:12px;color:var(--muted);line-height:1.6">'
-          +'PSX data is fetched during trading hours.<br>'
-          +'<strong style="color:#a3c4a8">Trading hours:</strong> Mon–Fri · 09:30–15:30 PKT<br>'
-          +'<span style="font-size:11px;opacity:.7">Data is 15-min delayed. Refresh the page during market hours.</span>'
-        +'</div>'
-      +'</div>';
-    });
-})();
+// PSX session: one server endpoint (stored last valid session + exchange status). A failed refresh never blanks what is already shown.
+function loadPSX(){
+  fetch('/api/psx-session').then(function(r){if(!r.ok)throw new Error('http');return r.json();}).then(function(p){
+    if(!p||!p.ok||!p.status)throw new Error('bad');
+    PSX_STATE=p;updateMarketOpenClass();renderPSX(p);psxFeedTicker(p);
+  }).catch(function(){
+    if(!PSX_STATE){var b=document.getElementById('psx-body');if(b)b.innerHTML='<div style="padding:28px 20px;text-align:center"><div style="font-size:14px;font-weight:600;color:var(--dim);margin-bottom:6px">KSE-100 data unavailable</div><div style="font-size:12px;color:var(--muted);line-height:1.6">The market-data service did not respond. Nothing is estimated.</div></div>';}
+  });
+}
+loadPSX();
+setInterval(loadPSX,60000);
 
 // ── Solar Prices (fetched from /api/solar — weekly updated via cron) ─────────
 var SOLAR={

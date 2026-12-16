@@ -178,6 +178,10 @@ for (const code of [400, 401, 403, 404]) {
     r = r.replace(/    \/\/ Observed solar irradiation[^\n]*\n    ctx\.waitUntil\(refreshSolarIrr[^\n]*\n/, '');
     r = r.replace(/    \/\/ ── SOLAR_IRR route[\s\S]*?\n    }\n(?=    if \(url\.pathname === "\/api\/lpg-consumer-update")/, '');
     r = r.replace(/message: hist\[0\] \? null : '[^']*' \}\);/, "message: hist[0] ? null : 'No verified OGRA consumer-price notification has been recorded yet.' });");
+    // PSX session persistence block, its cron hook and its GET route (reviewed additions; the legacy /api/psx route itself is untouched)
+    { const a2 = r.indexOf('// ==== PSX_SESSION BEGIN'), b2 = r.indexOf('// ==== PSX_SESSION END ===='); if (a2 >= 0) r = r.slice(0, a2).replace(/\n+$/, '\n') + r.slice(b2 + '// ==== PSX_SESSION END ====\n'.length); }
+    r = r.replace(/    \/\/ PSX KSE-100 session store[^\n]*\n    ctx\.waitUntil\(psxRefresh[^\n]*\n/, '');
+    r = r.replace(/    \/\/ ── PSX_SESSION route[\s\S]*?\n    }\n(?=    if \(url\.pathname === "\/api\/lpg-consumer-update")/, '');
     return r;
   };
   const [b1, b2] = cut(base), [c1, c2] = cut(stripSolar(cur));

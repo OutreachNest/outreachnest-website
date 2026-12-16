@@ -141,7 +141,9 @@ const bodyOf = (s, end) => s.slice(idx(s, '<body'), end);
 const noTicker = h => { const a = h.indexOf('<!-- TICKER'), b = h.indexOf('<!-- HERO -->'); return h.slice(0, a) + h.slice(b); };
 t('page markup from <body> to the Brent card is unchanged apart from the redesigned ticker (header, exchange rates, fuel, LPG card)', noTicker(bodyOf(base, bCardS)) === noTicker(bodyOf(cur, cCardS)));
 const fetches = s => (s.match(/fetch\(['"][^'"]+['"]/g) || []).join('|');
-t('every data endpoint fetched by the page is unchanged (same fetch() URLs, same order, plus none new)', fetches(base) === fetches(cur));
+// Deliberate change: the KSE-100 panel now reads one stored-session endpoint (/api/psx-session) instead of the live /api/psx + client-side stooq fallback.
+const psxSwap = list => list.replace("fetch('/api/psx'|fetch('https://stooq.com/q/l/?s=%5Ekse100&f=sd2t2ohlcvn'", "fetch('/api/psx-session'");
+t('every data endpoint fetched by the page is unchanged except the KSE-100 panel (same fetch() URLs, same order)', psxSwap(fetches(base)) === fetches(cur));
 const bEnd = idx(base, 'loadLpgConsumer();loadBrent();});\n})();\n') + 'loadLpgConsumer();loadBrent();});\n})();\n'.length;
 const cEnd = idx(cur, '// ==== BRENT_UI END ====\n') + '// ==== BRENT_UI END ====\n'.length;
 t('everything after the Brent script (rest of page) is byte-identical', base.slice(bEnd) === cur.slice(cEnd));

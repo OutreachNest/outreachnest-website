@@ -2501,14 +2501,14 @@ window.addEventListener('load', function(){
   function renderHistory(box,v){
     box.textContent='';
     if(v.state!=='ok'){var u=el('div','','Data temporarily unavailable');u.style.cssText='font-size:13px;color:var(--muted);padding:18px 0;text-align:center';box.appendChild(u);return;}
-    var amber='#f59e0b',COLS='minmax(96px,1.2fr) minmax(70px,1fr) minmax(96px,1.3fr) minmax(56px,.8fr)';
+    var amber='#f59e0b',COLS='minmax(80px,1.1fr) minmax(58px,.9fr) minmax(80px,1.2fr) minmax(52px,.7fr)';
     var wrap=el('div','');wrap.style.cssText='overflow-x:auto';
-    var hd=el('div','');hd.style.cssText='display:grid;grid-template-columns:'+COLS+';gap:8px;font-size:10px;color:var(--muted);font-weight:600;padding:4px 0;border-bottom:1px solid var(--border);letter-spacing:.03em';
+    var hd=el('div','');hd.style.cssText='display:grid;grid-template-columns:'+COLS+';gap:6px;font-size:10px;color:var(--muted);font-weight:600;padding:4px 0;border-bottom:1px solid var(--border);letter-spacing:.03em';
     ['Market date','Price (USD/bbl)','Daily movement','Source'].forEach(function(t,k){var c=el('span','',t);if(k===1||k===2)c.style.textAlign='right';hd.appendChild(c);});
     wrap.appendChild(hd);
     v.rows.forEach(function(r,i){
       var first=(i===0);
-      var row=el('div','');row.style.cssText='display:grid;grid-template-columns:'+COLS+';gap:8px;padding:6px 0;border-bottom:1px solid rgba(30,53,35,.4);align-items:start'+(first?';background:rgba(74,222,128,.05);border-radius:4px':'');
+      var row=el('div','');row.style.cssText='display:grid;grid-template-columns:'+COLS+';gap:6px;padding:6px 0;border-bottom:1px solid rgba(30,53,35,.4);align-items:start'+(first?';background:rgba(74,222,128,.05);border-radius:4px':'');
       var dc=el('div','');dc.style.cssText='font-size:11px;color:'+(first?(v.latestStale?amber:'var(--green)'):'var(--dim)')+';padding-top:2px';
       dc.appendChild(el('span','',fmtDate(r.marketDate)));
       if(first){var tag=el('div','',v.latestStale?'STALE · latest published':'latest published');

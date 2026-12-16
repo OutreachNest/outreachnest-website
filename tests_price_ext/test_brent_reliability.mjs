@@ -171,7 +171,16 @@ for (const code of [400, 401, 403, 404]) {
 {
   const base = fs.readFileSync(process.env.BASE_WORKER, 'utf8'), cur = fs.readFileSync(process.env.PATCHED_WORKER, 'utf8');
   const cut = s => { const a = s.indexOf('// ==== PRICE_EXT BEGIN'), b = s.indexOf('// ==== PRICE_EXT END ===='); return [s.slice(0, a), s.slice(b)]; };
-  const [b1, b2] = cut(base), [c1, c2] = cut(cur);
+  // Deliberate, reviewed additions outside PRICE_EXT (energy dashboard): the SOLAR_IRR block, its cron hook, its GET route and the LPG-unavailable explanation.
+  const stripSolar = s => {
+    const a = s.indexOf('// ==== SOLAR_IRR BEGIN'), b = s.indexOf('// ==== SOLAR_IRR END ====');
+    let r = a >= 0 ? s.slice(0, a).replace(/\n+$/, '\n') + s.slice(b + '// ==== SOLAR_IRR END ====\n'.length) : s;
+    r = r.replace(/    \/\/ Observed solar irradiation[^\n]*\n    ctx\.waitUntil\(refreshSolarIrr[^\n]*\n/, '');
+    r = r.replace(/    \/\/ ── SOLAR_IRR route[\s\S]*?\n    }\n(?=    if \(url\.pathname === "\/api\/lpg-consumer-update")/, '');
+    r = r.replace(/message: hist\[0\] \? null : '[^']*' \}\);/, "message: hist[0] ? null : 'No verified OGRA consumer-price notification has been recorded yet.' });");
+    return r;
+  };
+  const [b1, b2] = cut(base), [c1, c2] = cut(stripSolar(cur));
   t('outside PRICE_EXT: file is byte-identical to production main (fuel, solar, PSO parser untouched)', b1 === c1 && b2 === c2 && b1.length > 100000);
   const region = s => { const a = s.indexOf('function parsePsoHtml'), b = s.indexOf('fetchAndSaveFuelRates', a); return a >= 0 ? s.slice(a, b > a ? b : a + 20000) : null; };
   t('PSO parser region present and identical to production', region(base) !== null && region(base) === region(cur));

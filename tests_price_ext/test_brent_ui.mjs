@@ -137,12 +137,16 @@ const bIife = idx(base, '// ── LPG consumer'), cIife = idx(cur, '// ── L
 // Colour/layout work (market-layout-and-colors) intentionally touches CSS and the movement colouring code, so the old whole-page
 // byte-identity checks are narrowed to what must NEVER change: the page markup before the Brent card, and all data loaders.
 const bodyOf = (s, end) => s.slice(idx(s, '<body'), end);
-t('page markup from <body> to the Brent card is unchanged (header, exchange rates, fuel, LPG card)', bodyOf(base, bCardS) === bodyOf(cur, cCardS));
+// The ticker block (<div class="ticker-wrap"> … </div> before <!-- HERO -->) is redesigned on purpose (two-row energy ticker): compare everything else.
+const noTicker = h => { const a = h.indexOf('<!-- TICKER'), b = h.indexOf('<!-- HERO -->'); return h.slice(0, a) + h.slice(b); };
+t('page markup from <body> to the Brent card is unchanged apart from the redesigned ticker (header, exchange rates, fuel, LPG card)', noTicker(bodyOf(base, bCardS)) === noTicker(bodyOf(cur, cCardS)));
 const fetches = s => (s.match(/fetch\(['"][^'"]+['"]/g) || []).join('|');
 t('every data endpoint fetched by the page is unchanged (same fetch() URLs, same order, plus none new)', fetches(base) === fetches(cur));
 const bEnd = idx(base, 'loadLpgConsumer();loadBrent();});\n})();\n') + 'loadLpgConsumer();loadBrent();});\n})();\n'.length;
 const cEnd = idx(cur, '// ==== BRENT_UI END ====\n') + '// ==== BRENT_UI END ====\n'.length;
 t('everything after the Brent script (rest of page) is byte-identical', base.slice(bEnd) === cur.slice(cEnd));
 const lpgFn = (s, end) => s.slice(idx(s, '  function loadLpgConsumer(){'), idx(s, end));
-t('LPG consumer loader is byte-identical', lpgFn(base, '  function loadBrent(){') === lpgFn(cur, "  window.addEventListener('load',function(){loadLpgConsumer();});"));
+// Only deliberate difference: the empty-state shows the server's explanation (d.message) instead of a fixed sentence.
+const lpgBase = lpgFn(base, '  function loadBrent(){').replace("fail(box,'Consumer price not yet verified for this month. Last verified value will appear here once the OGRA notification is confirmed.')", "fail(box,(d&&d.message)||'No verified LPG consumer price is currently available.')");
+t('LPG consumer loader is byte-identical except the empty-state message', lpgBase === lpgFn(cur, "  window.addEventListener('load',function(){loadLpgConsumer();});"));
 summary('brent-ui');

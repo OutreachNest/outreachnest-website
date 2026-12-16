@@ -2504,7 +2504,15 @@ export default {
         return pxJson({ ok: true, commodity: 'LPG consumer price (OGRA maximum consumer price)', unit: 'Rs./kg',
           notice: 'Consumer price. Separate from the OGRA producer price (Rs./MT) — the two are never mixed.',
           latest: hist[0] || null, history: hist.slice(0, 12),
-          message: hist[0] ? null : 'No verified OGRA consumer-price notification has been recorded yet.' });
+          message: hist[0] ? null : 'No official LPG consumer price is currently published. Since 1 December 2026 OGRA notifies only the LPG producer price; under the revised policy PSO and SSGC LPG announce their own selling prices (city-wise, excluding freight). No consumer price is shown unless a verified, dated notification is recorded.' });
+      } catch (e) { return pxJson({ ok: false, error: 'read failed' }, 500); }
+    }
+    // ── SOLAR_IRR route: observed daily GHI per city (GET, same-origin). Reads KV only — never calls NASA from a visitor request. ──
+    if (url.pathname === "/api/solar-irradiation" && request.method === "GET") {
+      if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
+      try {
+        const st = JSON.parse((await env.LICENSE_KV.get('solar_irr')) || '{}');
+        return pxJson(solarIrrApiPayload(st, Date.now()));
       } catch (e) { return pxJson({ ok: false, error: 'read failed' }, 500); }
     }
     if (url.pathname === "/api/lpg-consumer-update" && request.method === "POST") {
@@ -3580,6 +3588,8 @@ export default {
     ctx.waitUntil(fetchAndSaveSolarPrices(env));
     // Brent crude (USD/bbl): independent of the fuel pipeline; failures are logged and never affect fuel.
     ctx.waitUntil(refreshBrent(env).catch(e => console.error('[brent] cron error:', e && e.message)));
+    // Observed solar irradiation (NASA POWER, no key): independent of every other pipeline; failures only log.
+    ctx.waitUntil(refreshSolarIrr(env).catch(e => console.error('[solar-irr] cron error:', e && e.message)));
   },
 };
 
@@ -4774,3 +4784,119 @@ async function fetchAndSaveSolarPrices(env) {
     await env.LICENSE_KV.put('solar_prices', JSON.stringify(toSave), { expirationTtl: 86400 * 8 });
   } catch(e) {}
 }
+
+// ==== SOLAR_IRR BEGIN — observed daily Global Horizontal Irradiation (NASA POWER). Separate from fuel, Brent and LPG. ====
+// Data is OBSERVED (satellite-derived, ~5-7 days behind real time). It is never a forecast and never solar-panel output.
+// NASA POWER needs no API key. Request: one call per city per refresh (4 calls / 6h). Visitors only ever read KV.
+const SOLAR_IRR_CITIES = [
+  { id: 'lahore',    name: 'Lahore',    lat: 31.5204, lon: 74.3587 },
+  { id: 'karachi',   name: 'Karachi',   lat: 24.8607, lon: 67.0011 },
+  { id: 'islamabad', name: 'Islamabad', lat: 33.6844, lon: 73.0479 },
+  { id: 'multan',    name: 'Multan',    lat: 30.1575, lon: 71.5249 },
+];
+const SOLAR_IRR_PARAM = 'ALLSKY_SFC_SW_DWN';
+const SOLAR_IRR_BASE = 'https://power.larc.nasa.gov/api/temporal/daily/point';
+const SOLAR_IRR_WINDOW_DAYS = 21;                 // request window; NASA fills the newest ~5-7 days with -999
+const SOLAR_IRR_KEEP = 14;                        // valid daily observations kept per city
+const SOLAR_IRR_STALE_AFTER_DAYS = 10;            // normal latency is 5-7 days; beyond 10 the data is flagged stale
+const SOLAR_IRR_THROTTLE_MS = 6 * 3600 * 1000;    // after success: one refresh per 6h (data changes once a day)
+const SOLAR_IRR_RETRY_MS = 50 * 60 * 1000;        // after a failure (any city): retry on the next hourly cron
+const SOLAR_IRR_TIMEOUT_MS = 12000;
+const SOLAR_IRR_MAX_KWH = 12;                     // physical sanity ceiling for daily GHI at Pakistan latitudes (kWh/m2/day)
+function solarIrrYmd(ms) { return new Date(ms).toISOString().slice(0, 10).replace(/-/g, ''); }
+function solarIrrUrl(city, nowMs) {
+  const q = new URLSearchParams({ parameters: SOLAR_IRR_PARAM, community: 'RE', longitude: String(city.lon), latitude: String(city.lat),
+    start: solarIrrYmd(nowMs - SOLAR_IRR_WINDOW_DAYS * 86400000), end: solarIrrYmd(nowMs), format: 'JSON' });
+  return SOLAR_IRR_BASE + '?' + q.toString();
+}
+// Parse + validate one NASA POWER daily response. Returns { ok, obs:[{date,ghi}] newest first } or { ok:false, error }.
+// Rejects: wrong parameter/units, fill values (-999), non-numeric, negative, implausibly large, malformed or future dates.
+function parseSolarIrrResponse(json, nowMs) {
+  try {
+    const series = json && json.properties && json.properties.parameter && json.properties.parameter[SOLAR_IRR_PARAM];
+    if (!series || typeof series !== 'object') return { ok: false, error: 'missing ' + SOLAR_IRR_PARAM + ' series' };
+    const units = json.parameters && json.parameters[SOLAR_IRR_PARAM] && json.parameters[SOLAR_IRR_PARAM].units;
+    if (typeof units !== 'string' || !/^kw-?hr\s*\/\s*m\^?2\s*\/\s*day$/i.test(units.trim())) return { ok: false, error: 'unexpected units: ' + String(units).slice(0, 30) };
+    const fill = json.header && typeof json.header.fill_value === 'number' ? json.header.fill_value : -999;
+    const todayYmd = solarIrrYmd(nowMs);
+    const obs = [];
+    for (const [k, v] of Object.entries(series)) {
+      if (!/^\d{8}$/.test(k) || k > todayYmd) continue;
+      const iso = k.slice(0, 4) + '-' + k.slice(4, 6) + '-' + k.slice(6, 8);
+      if (!pxIsoDate(iso)) continue;
+      if (typeof v !== 'number' || !isFinite(v) || v === fill || v <= -900) continue;    // missing day: never invented
+      if (v < 0 || v > SOLAR_IRR_MAX_KWH) continue;
+      obs.push({ date: iso, ghi: Math.round(v * 1000) / 1000 });
+    }
+    obs.sort((a, b) => (a.date < b.date ? 1 : -1));
+    if (!obs.length) return { ok: false, error: 'no valid observations in window' };
+    return { ok: true, obs };
+  } catch (e) { return { ok: false, error: 'unparseable response' }; }
+}
+function solarIrrFreshness(dateIso, nowMs) {
+  if (!pxIsoDate(dateIso)) return { ageDays: null, stale: true };
+  const age = Math.floor((nowMs - Date.parse(dateIso + 'T00:00:00Z')) / 86400000);
+  return { ageDays: age, stale: age > SOLAR_IRR_STALE_AFTER_DAYS };
+}
+async function solarIrrFetchCity(fetchFn, city, nowMs, sleepFn) {
+  const sleep = sleepFn || (ms => new Promise(r => setTimeout(r, ms)));
+  let lastErr = 'unknown';
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const r = await fetchFn(solarIrrUrl(city, nowMs), { headers: { 'Accept': 'application/json', 'User-Agent': 'OutreachNest-Market/1.0 (getoutreachnest.com)' }, signal: AbortSignal.timeout(SOLAR_IRR_TIMEOUT_MS) });
+      if (!r.ok) { lastErr = 'HTTP ' + r.status; if (brentIsTransientStatus(r.status) && attempt === 1) { await sleep(1500); continue; } return { ok: false, error: lastErr }; }
+      const parsed = parseSolarIrrResponse(await r.json(), nowMs);
+      return parsed;                                              // a parsed-but-empty/invalid body is not retried
+    } catch (e) { lastErr = String(e && e.message || e).slice(0, 100); if (attempt === 1) { await sleep(1500); continue; } }
+  }
+  return { ok: false, error: lastErr };
+}
+// Merge newly fetched observations into the stored ones: one record per date, new value wins only for the same date
+// (NASA may revise FLASHFlux -> CERES values), newest first, capped. Stored valid data is never dropped on failure.
+function mergeSolarIrrObs(stored, fresh) {
+  const m = new Map((stored || []).map(o => [o.date, o]));
+  for (const o of (fresh || [])) m.set(o.date, o);
+  return [...m.values()].sort((a, b) => (a.date < b.date ? 1 : -1)).slice(0, SOLAR_IRR_KEEP);
+}
+async function refreshSolarIrr(env, opts) {
+  const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now(), kv = env.LICENSE_KV;
+  const state = JSON.parse((await kv.get('solar_irr')) || '{}');
+  state.cities = state.cities || {}; state.status = state.status || {};
+  const st = state.status;
+  const minGap = st.error ? SOLAR_IRR_RETRY_MS : SOLAR_IRR_THROTTLE_MS;
+  if (!o.force && st.lastAttempt && nowMs - st.lastAttempt < minGap) return { skipped: 'throttled' };
+  st.lastAttempt = nowMs;
+  let okCount = 0; const errors = [];
+  for (const c of SOLAR_IRR_CITIES) {
+    const rec = state.cities[c.id] || { obs: [] };
+    const res = await solarIrrFetchCity(fetchFn, c, nowMs, o.sleepFn);
+    if (res.ok) {
+      rec.obs = mergeSolarIrrObs(rec.obs, res.obs); rec.fetchedAt = new Date(nowMs).toISOString(); rec.lastSuccess = nowMs; rec.error = null; okCount++;
+    } else { rec.error = res.error; errors.push(c.id + ': ' + res.error); }      // previous valid observations are preserved
+    state.cities[c.id] = rec;
+  }
+  if (okCount === SOLAR_IRR_CITIES.length) { st.lastSuccess = nowMs; st.error = null; }
+  else { st.error = errors.join('; ').slice(0, 300); if (okCount) st.lastPartial = nowMs; console.error('[solar-irr] refresh problems:', st.error); }
+  await kv.put('solar_irr', JSON.stringify(state), { expirationTtl: 86400 * 60 });
+  return { ok: okCount === SOLAR_IRR_CITIES.length, okCount, errors };
+}
+function solarIrrApiPayload(state, nowMs) {
+  const cities = (state && state.cities) || {}, st = (state && state.status) || {};
+  return {
+    ok: true,
+    metric: 'Observed daily Global Horizontal Irradiation (GHI)', unit: 'kWh/m²/day',
+    kind: 'observed',
+    notice: 'Observed historical satellite-derived irradiation for each city (NASA POWER), usually 5–7 days behind real time. It is not a forecast, not a national figure and not solar-panel electricity output.',
+    source: 'NASA POWER (ALLSKY_SFC_SW_DWN)',
+    cities: SOLAR_IRR_CITIES.map(c => {
+      const rec = cities[c.id], obs = rec && Array.isArray(rec.obs) ? rec.obs : [];
+      const l = obs[0] || null, fr = l ? solarIrrFreshness(l.date, nowMs) : null;
+      return { id: c.id, name: c.name, lat: c.lat, lon: c.lon,
+        latest: l ? { date: l.date, ghi: l.ghi, unit: 'kWh/m²/day', ageDays: fr.ageDays, stale: fr.stale, fetchedAt: rec.fetchedAt || null } : null,
+        recent: obs.slice(0, 7).map(x => ({ date: x.date, ghi: x.ghi })) };
+    }),
+    // generic public status; per-city error text stays in protected KV
+    status: { lastSuccess: st.lastSuccess || null, lastAttempt: st.lastAttempt || null, sourceError: st.error ? 'source temporarily unavailable' : null }
+  };
+}
+// ==== SOLAR_IRR END ====

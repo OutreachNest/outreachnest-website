@@ -59,7 +59,7 @@ t('every movement text carries an arrow AND an explicit sign in Brent code', (bl
 t('container max-width is within 1200-1400px', (() => { const m = cur.match(/\.wrap\{max-width:(\d+)px/); return m && +m[1] >= 1200 && +m[1] <= 1400; })());
 t('desktop grid: explicit 3 columns >=1100px with dense flow (no auto-fit orphan rows)', /@media\(min-width:1100px\)\{[^@]*repeat\(3,minmax\(0,1fr\)\)[^@]*grid-auto-flow:row dense/.test(cur));
 t('Brent spans 2 columns on desktop; Gold back-fills beside it', /#brent-card\{grid-column:span 2\}/.test(cur));
-t('tablet (761-1099): 2 columns, Gold & Silver full row', /@media\(min-width:761px\) and \(max-width:1099px\)\{[^@]*repeat\(2,minmax\(0,1fr\)\)[^@]*#brent-history-card \+ \.card\{grid-column:1\/-1\}/.test(cur));
+t('tablet (761-1099): 2 columns, Gold & Silver full row', /@media\(min-width:761px\) and \(max-width:1099px\)\{[^@]*repeat\(2,minmax\(0,1fr\)\)[^@]*#solar-card \+ \.card\{grid-column:1\/-1\}/.test(cur));
 t('grid children can shrink (min-width:0) -> no overflow', /\.grid>\*\{min-width:0\}/.test(cur));
 t('Brent Price History stays full width', /id="brent-history-card" style="grid-column:1\/-1"/.test(cur));
 t('<=760px grid is one minmax(0,1fr) column (no 340px minimum track)', /@media\(max-width:760px\)\{ \.grid\{grid-template-columns:minmax\(0,1fr\)\} \}/.test(cur));

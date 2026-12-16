@@ -37,7 +37,7 @@ t('headers shown', ['Market date', 'Price (USD/bbl)', 'Daily movement', 'Source'
 t('three rows rendered with dates, prices, source EIA', /11 Dec 2026/.test(r.text) && /10 Dec 2026/.test(r.text) && /9 Dec 2026/.test(r.text) && /\$73\.55/.test(r.text) && /\$72\.10/.test(r.text) && /\$74\.00/.test(r.text) && (r.text.match(/U\.S\. EIA/g) || []).length === 3);
 t('newest row labelled "latest published", not "live"/"current"', /latest published/.test(r.text) && !/\blive\b|\bcurrent\b/i.test(r.text));
 t('daily movement up vs previous obs: ▲ +$1.45 (+2.01%)', /▲ \+\$1\.45 \(\+2\.01%\)/.test(r.text));
-t('daily movement down: ▼ −$1.90 (−2.57%) styled dn', /▼ −\$1\.90 \(−2\.57%\)/.test(r.text) && r.nodes.some(n => n.className === 'row-change dn'));
+t('daily movement down: ▼ −$1.90 (−2.57%) styled dn', /▼ −\$1\.90 \(−2\.57%\)/.test(r.text) && r.nodes.some(n => n.className === 'row-change cost-dn'));
 t('oldest row has no previous observation -> dash, no invented change', (() => { const rows = r.nodes.filter(n => n.style.cssText && /grid-template-columns/.test(n.style.cssText) && n.children.length === 4); return rows.length === 4 && rows[3].children[2].textContent === '—'; })());
 t('no stale warning for fresh data', !/STALE|Stale/.test(r.text));
 

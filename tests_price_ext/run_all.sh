@@ -25,4 +25,5 @@ node test_worker_integration.mjs
 node test_brent_reliability.mjs
 node test_brent_ui.mjs
 node test_brent_history.mjs
+node test_market_colors.mjs
 echo "ALL SUITES PASSED"

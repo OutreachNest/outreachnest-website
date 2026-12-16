@@ -28,7 +28,7 @@
   --rad:14px;
 }
 body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-size:15px;line-height:1.6;min-height:100vh}
-.wrap{max-width:1200px;margin:0 auto;padding:0 24px}
+.wrap{max-width:1320px;margin:0 auto;padding:0 24px}
 
 /* NAV */
 nav{background:#0d1a10;border-bottom:1px solid var(--border);position:sticky;top:0;z-index:99}
@@ -100,6 +100,10 @@ nav{background:#0d1a10;border-bottom:1px solid var(--border);position:sticky;top
 .row-change{font-size:12px;font-weight:600;margin-left:8px}
 .row-change.up{color:var(--green)}
 .row-change.dn{color:var(--red)}
+/* Consumer-cost semantics (fuel, Brent): price UP = red (cost increased), price DOWN = green (relief), unchanged = neutral. */
+.row-change.cost-up{color:var(--red)}
+.row-change.cost-dn{color:var(--green)}
+.row-change.cost-flat{color:var(--muted)}
 
 /* PSX CARD — 5-column stat strip */
 .psx-cols{display:flex;gap:0;margin-top:8px;border:1px solid var(--border);border-radius:10px;overflow:hidden;width:100%}
@@ -111,6 +115,8 @@ nav{background:#0d1a10;border-bottom:1px solid var(--border);position:sticky;top
 .psx-chg-pill{display:inline-flex;align-items:center;gap:3px;padding:3px 9px;border-radius:10px;font-size:12px;font-weight:700;margin-top:4px}
 .psx-chg-pill.up{background:var(--green);color:#0a1a0f}
 .psx-chg-pill.dn{background:#ef4444;color:#fff}
+.psx-chg-pill.flat,.st-chg.flat{background:rgba(148,163,184,.18);color:var(--dim)}
+.tval.flat{color:var(--dim)}
 /* mobile: 2×2+1 wrap */
 @media(max-width:700px){
   .psx-cols{flex-wrap:wrap}
@@ -156,6 +162,18 @@ nav{background:#0d1a10;border-bottom:1px solid var(--border);position:sticky;top
 footer{border-top:1px solid var(--border);padding:28px 0;text-align:center;font-size:12px;color:var(--muted)}
 footer a{color:#4a7a6a;text-decoration:none}
 
+/* MARKET GRID LAYOUT — explicit column counts (auto-fit changed the column count with width, which left orphan cards and uneven rows).
+   >=1100px: 3 columns; Brent spans 2 and Gold & Silver (the card after the full-width Brent history) back-fills the 3rd column of that row via dense flow.
+   761-1099px: 2 columns; Gold & Silver spans the full row. <=760px: 1 column. min-width:0 lets cards shrink instead of overflowing. */
+.grid>*{min-width:0}
+@media(min-width:1100px){
+  .grid{grid-template-columns:repeat(3,minmax(0,1fr));grid-auto-flow:row dense}
+  #brent-card{grid-column:span 2}
+}
+@media(min-width:761px) and (max-width:1099px){
+  .grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #brent-history-card + .card{grid-column:1/-1}
+}
 /* TABLET */
 @media(min-width:761px) and (max-width:1024px){
   .wrap{padding:0 20px}
@@ -567,19 +585,19 @@ function buildTicker(){
   if(g.goldPKR){
     var g24t = Math.round(g.goldPKR * TOZ_PER_TOLA);
     var g22t = Math.round(g24t * 22/24);
-    market.push('🥇 Gold 24K <span class="tval up">'+g24t.toLocaleString()+'</span><span style="font-size:10px;opacity:.65"> (Rs./Tola)</span>');
-    market.push('🥇 Gold 22K <span class="tval up">'+g22t.toLocaleString()+'</span><span style="font-size:10px;opacity:.65"> (Rs./Tola)</span>');
+    market.push('🥇 Gold 24K <span class="tval neu">'+g24t.toLocaleString()+'</span><span style="font-size:10px;opacity:.65"> (Rs./Tola)</span>');
+    market.push('🥇 Gold 22K <span class="tval neu">'+g22t.toLocaleString()+'</span><span style="font-size:10px;opacity:.65"> (Rs./Tola)</span>');
   }
   if(g.silverPKR){
     var sT = Math.round(g.silverPKR * TOZ_PER_TOLA);
-    market.push('🥈 Silver <span class="tval up">'+sT.toLocaleString()+'</span><span style="font-size:10px;opacity:.65"> (Rs./Tola)</span>');
+    market.push('🥈 Silver <span class="tval neu">'+sT.toLocaleString()+'</span><span style="font-size:10px;opacity:.65"> (Rs./Tola)</span>');
   }
-  if(p.price) market.push('📊 KSE-100 <span class="tval '+(p.chg>=0?'up':'dn')+'">'+Math.round(p.price).toLocaleString()+' '+(p.chg>=0?'▲':'▼')+Math.abs(p.chg).toFixed(0)+'</span>');
+  if(p.price) market.push('📊 KSE-100 <span class="tval '+(p.chg>0?'up':p.chg<0?'dn':'flat')+'">'+Math.round(p.price).toLocaleString()+' '+(p.chg>0?'▲+':p.chg<0?'▼−':'')+Math.abs(p.chg).toFixed(0)+'</span>');
   // KSE stocks — use active group (kse30 or kse100)
   var st = (typeof getActiveStocks === 'function') ? getActiveStocks() : (_tickerData.stocks||[]);
   for(var i=0;i<st.length;i++){
     var s=st[i];
-    var clr=s.chg>=0?'up':'dn', arr=s.chg>=0?'▲':'▼';
+    var clr=s.chg>0?'up':s.chg<0?'dn':'flat', arr=s.chg>0?'▲+':s.chg<0?'▼−':'';
     market.push('📈 '+s.sym+' <span class="tval '+clr+'">'+Math.round(s.price).toLocaleString()+' '+arr+Math.abs(s.chg).toFixed(1)+'%</span>');
   }
   fillTrack('ticker-market', market);
@@ -598,8 +616,8 @@ function buildTicker(){
     if(h0&&h1&&h0.petrol&&h1.petrol){
       var pd=h0.petrol-h1.petrol, dd=h0.diesel-h1.diesel;
       fuel.push('📅 '+h0.date
-        +' — Petrol <span class="tval '+(pd<=0?'up':'dn')+'">'+(pd<=0?'▼':'▲')+Math.abs(pd).toFixed(0)+'</span>'
-        +' · Diesel <span class="tval '+(dd<=0?'up':'dn')+'">'+(dd<=0?'▼':'▲')+Math.abs(dd).toFixed(0)+'</span>');
+        +' — Petrol '+fuelMove(pd)
+        +' · Diesel '+fuelMove(dd));
     }
   }
   fillTrack('ticker-fuel', fuel);
@@ -608,6 +626,12 @@ function buildTicker(){
   renderSolarTicker();
 }
 
+// Consumer-cost movement for the fuel ticker: increase = red (dn class), decrease = green (up class), none = neutral; sign + arrow always shown.
+function fuelMove(d){
+  if(!isFinite(d)||Math.abs(d)<0.005)return '<span class="tval flat">— 0</span>';
+  var up=d>0;
+  return '<span class="tval '+(up?'dn':'up')+'">'+(up?'▲+':'▼−')+Math.abs(d).toFixed(0)+'</span>';
+}
 function renderSolarTicker(){
   var solar = [];
   (SOLAR.panels||[]).forEach(function(p){
@@ -924,9 +948,10 @@ function chgBadge(cur, prv){
   if(prv == null || cur == null) return '';
   var diff = cur - prv;
   if(Math.abs(diff) < 0.005) return '<span style="font-size:9px;color:var(--muted)">—</span>';
-  var clr = diff > 0 ? '#f87171' : '#4ade80';
-  var arr = diff > 0 ? '▲' : '▼';
-  return '<span style="font-size:9px;color:'+clr+'">'+arr+Math.abs(diff).toFixed(0)+'</span>';
+  var clr = diff > 0 ? '#f87171' : '#4ade80';   // consumer cost: increase = red, decrease = green
+  var arr = diff > 0 ? '▲+' : '▼−';
+  var ad = Math.abs(diff), txt = Math.abs(ad - Math.round(ad)) < 0.005 ? String(Math.round(ad)) : ad.toFixed(2);
+  return '<span style="font-size:9px;color:'+clr+'">'+arr+txt+'</span>';
 }
 function cellVal(val, badge){
   // value on top line, change badge below — stacked in a small div
@@ -1335,7 +1360,8 @@ function renderStocksCard(stocks, isFallback){
   for(var i=0;i<active.length;i++){
     var s = active[i];
     var up = s.chg >= 0;
-    var arr = up ? '▲' : '▼';
+    var mv = s.chg > 0 ? 'up' : s.chg < 0 ? 'dn' : 'flat';
+    var arr = s.chg > 0 ? '▲ +' : s.chg < 0 ? '▼ −' : '';
     var name = _stockNames[s.sym]||s.name||'';
     var isFav = _favs[s.sym] ? 1 : 0;
     var volStr = s.vol>0 ? (s.vol>=1e6?(s.vol/1e6).toFixed(2)+'M':(s.vol/1e3).toFixed(0)+'K') : '—';
@@ -1352,8 +1378,8 @@ function renderStocksCard(stocks, isFallback){
           + '<td class="st-sticky"><span class="st-sym" data-sym="'+s.sym+'">'+s.sym+'</span><span class="st-name">'+shariaBadge+name+'<span class="st-vol-inline">· '+volStr+'</span></span></td>'
           + '<td class="r col-prev" style="color:var(--muted);font-size:12px">'+Number(prevPrice).toLocaleString(undefined,{minimumFractionDigits:0,maximumFractionDigits:1})+'</td>'
           + '<td class="r"><span class="st-price">'+Number(s.price).toLocaleString(undefined,{minimumFractionDigits:0,maximumFractionDigits:2})+'</span></td>'
-          + '<td class="r col-chgabs"><span class="st-chg '+(up?'up':'dn')+'" style="font-size:12px">'+chgAbsStr+'</span></td>'
-          + '<td class="r"><span class="st-chg '+(up?'up':'dn')+'">'+arr+' '+Math.abs(s.chg).toFixed(2)+'%</span></td>'
+          + '<td class="r col-chgabs"><span class="st-chg '+mv+'" style="font-size:12px">'+chgAbsStr+'</span></td>'
+          + '<td class="r"><span class="st-chg '+mv+'">'+arr+Math.abs(s.chg).toFixed(2)+'%</span></td>'
           + '<td class="r st-vol">'+volStr+'</td>'
           + '<td class="r col-turnover" style="font-size:11px;color:var(--muted)">'+turnoverStr+'</td>'
           + '</tr>';
@@ -1500,7 +1526,8 @@ function renderPSX(d){
   var chgPct  = d.changePct ? parseFloat(d.changePct) : 0;
   var up      = chg >= 0;
   var clr     = up ? 'var(--green)' : '#ef4444';
-  var arrow   = up ? '▲' : '▼';
+  var arrow   = chg > 0 ? '▲ +' : chg < 0 ? '▼ −' : '';
+  var mvCls   = chg > 0 ? 'up' : chg < 0 ? 'dn' : 'flat';
   var price   = Math.round(d.price || 0);
   var high    = d.dayHigh ? Math.round(d.dayHigh) : null;
   var low     = d.dayLow  ? Math.round(d.dayLow)  : null;
@@ -1524,7 +1551,7 @@ function renderPSX(d){
       +'<div class="psx-col">'
         +'<div class="psx-col-lbl">KSE-100 Index</div>'
         +'<div class="psx-col-val">'+price.toLocaleString()+'<span style="font-size:11px;color:var(--muted);font-weight:400;margin-left:3px">PKR</span></div>'
-        +'<div class="psx-col-sub"><span class="psx-chg-pill '+(up?'up':'dn')+'">'+arrow+' '+Math.abs(chg).toLocaleString(undefined,{maximumFractionDigits:2})+' ('+Math.abs(chgPct).toFixed(2)+'%)</span></div>'
+        +'<div class="psx-col-sub"><span class="psx-chg-pill '+mvCls+'">'+arrow+Math.abs(chg).toLocaleString(undefined,{maximumFractionDigits:2})+' ('+Math.abs(chgPct).toFixed(2)+'%)</span></div>'
       +'</div>'
       // col 2: Day High + Day Low
       +'<div class="psx-col">'
@@ -2516,9 +2543,9 @@ window.addEventListener('load', function(){
         dc.appendChild(el('br',''));dc.appendChild(tag);}
       var pc=el('div','','$'+usd(r.price));pc.style.cssText='font-size:13px;font-weight:700;text-align:right;color:'+(first&&v.latestStale?'var(--muted)':'var(--text)');
       var mv=el('div','');mv.style.cssText='font-size:12px;text-align:right';
-      if(r.change){var rd=Math.round(r.change.diff*100)/100,dir=rd>0?'up':rd<0?'dn':'',sg=rd>0?'+':rd<0?'−':'';
-        var m=el('span','row-change'+(dir?' '+dir:''),(rd>0?'▲ ':rd<0?'▼ ':'')+sg+'$'+usd(Math.abs(r.change.diff))+' ('+sg+Math.abs(r.change.pct).toFixed(2)+'%)');
-        m.style.marginLeft='0';if(!dir)m.style.color='var(--muted)';mv.appendChild(m);}
+      if(r.change){var rd=Math.round(r.change.diff*100)/100,dir=rd>0?'cost-up':rd<0?'cost-dn':'cost-flat',sg=rd>0?'+':rd<0?'−':'';
+        var m=el('span','row-change '+dir,(rd>0?'▲ ':rd<0?'▼ ':'')+sg+'$'+usd(Math.abs(r.change.diff))+' ('+sg+Math.abs(r.change.pct).toFixed(2)+'%)');
+        m.style.marginLeft='0';mv.appendChild(m);}
       else{var na=el('span','','—');na.style.color='var(--muted)';mv.appendChild(na);}
       var sc=el('div','',r.source||'—');sc.style.cssText='font-size:11px;color:var(--dim);padding-top:2px';
       row.appendChild(dc);row.appendChild(pc);row.appendChild(mv);row.appendChild(sc);wrap.appendChild(row);});
@@ -2550,11 +2577,11 @@ window.addEventListener('load', function(){
     if(v.stale)box.appendChild(note('Last available price — not current','var(--muted)'));
     // daily change
     if(v.change){
-      var rd=Math.round(v.change.diff*100)/100, dir=rd>0?'up':rd<0?'dn':'';
+      var rd=Math.round(v.change.diff*100)/100, dir=rd>0?'cost-up':rd<0?'cost-dn':'cost-flat';
       var sign=rd>0?'+':rd<0?'−':'';
       var line=el('div','');line.style.cssText='margin-top:6px;font-size:13px';
-      var chg=el('span','row-change'+(dir?' '+dir:''),(rd>0?'▲ ':rd<0?'▼ ':'')+sign+'$'+usd(Math.abs(v.change.diff))+' ('+sign+Math.abs(v.change.pct).toFixed(2)+'%)');
-      chg.style.marginLeft='0';if(!dir)chg.style.color='var(--muted)';
+      var chg=el('span','row-change '+dir,(rd>0?'▲ ':rd<0?'▼ ':'')+sign+'$'+usd(Math.abs(v.change.diff))+' ('+sign+Math.abs(v.change.pct).toFixed(2)+'%)');
+      chg.style.marginLeft='0';
       line.appendChild(chg);var vs=el('span','',' vs '+fmtDate(v.change.prevDate));vs.style.cssText='font-size:11px;color:var(--muted)';line.appendChild(vs);
       box.appendChild(line);
     }else if(!v.stale){box.appendChild(note('Daily change not available (no valid previous observation)','var(--muted)'));}

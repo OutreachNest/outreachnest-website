@@ -54,11 +54,11 @@ t('EIA source mapped to "U.S. EIA"', /U\.S\. EIA/.test((await show(api({ latest:
 t('never labelled ICE Brent in the rendered card', !/\bICE\b/.test(r.text));
 
 // ── 2. daily change from valid previous observation only
-t('up move: ▲ +$1.45 (+2.01%) vs 10 Dec 2026', /▲ \+\$1\.45 \(\+2\.01%\)/.test(r.text) && /vs .*10 Dec 2026/.test(r.text) && r.nodes.some(n => n.className === 'row-change up'));
+t('up move: ▲ +$1.45 (+2.01%) vs 10 Dec 2026', /▲ \+\$1\.45 \(\+2\.01%\)/.test(r.text) && /vs .*10 Dec 2026/.test(r.text) && r.nodes.some(n => n.className === 'row-change cost-up'));
 let d = await show(api({ history: [row('2026-12-11', 73.55), row('2026-12-10', 75.00)] }));
-t('down move: ▼ −$1.45 (−1.93%) styled dn', /▼ −\$1\.45 \(−1\.93%\)/.test(d.text) && d.nodes.some(n => n.className === 'row-change dn'));
+t('down move: ▼ −$1.45 (−1.93%) styled dn', /▼ −\$1\.45 \(−1\.93%\)/.test(d.text) && d.nodes.some(n => n.className === 'row-change cost-dn'));
 d = await show(api({ history: [row('2026-12-11', 73.55), row('2026-12-10', 73.55)] }));
-t('unchanged: no arrow, neutral, $0.00 (0.00%)', /\$0\.00 \(0\.00%\)/.test(d.text) && !/[▲▼]/.test(d.text) && d.nodes.some(n => n.className === 'row-change'));
+t('unchanged: no arrow, neutral, $0.00 (0.00%)', /\$0\.00 \(0\.00%\)/.test(d.text) && !/[▲▼]/.test(d.text) && d.nodes.some(n => n.className === 'row-change cost-flat'));
 d = await show(api({ latest: latest({ marketDate: '2026-12-14', ageDays: 1 }), history: [row('2026-12-14', 73.55), row('2026-12-11', 71.00)] }));
 t('Friday -> Monday (3-day gap) is a valid previous observation', /▲ \+\$2\.55 \(\+3\.59%\)/.test(d.text) && /vs .*11 Dec 2026/.test(d.text));
 d = await show(api({ history: [row('2026-12-11', 73.55), row('2026-12-04', 70)] }));
@@ -134,8 +134,12 @@ const idx = (s, x) => { const i = s.indexOf(x); if (i < 0) throw new Error('miss
 const bCardS = idx(base, '    <!-- Brent crude'), bGold = idx(base, '    <!-- Gold & Silver -->');
 const cCardS = idx(cur, '    <!-- Brent crude'), cGold = idx(cur, '    <!-- Gold & Silver -->');
 const bIife = idx(base, '// ── LPG consumer'), cIife = idx(cur, '// ── LPG consumer');
-t('everything before the Brent card is unchanged (header, exchange rates, fuel, LPG card)', base.slice(0, bCardS) === cur.slice(0, cCardS));
-t('Gold & Silver card, PSX, and ALL page scripts up to the LPG script are byte-identical', base.slice(bGold, bIife) === cur.slice(cGold, cIife));
+// Colour/layout work (market-layout-and-colors) intentionally touches CSS and the movement colouring code, so the old whole-page
+// byte-identity checks are narrowed to what must NEVER change: the page markup before the Brent card, and all data loaders.
+const bodyOf = (s, end) => s.slice(idx(s, '<body'), end);
+t('page markup from <body> to the Brent card is unchanged (header, exchange rates, fuel, LPG card)', bodyOf(base, bCardS) === bodyOf(cur, cCardS));
+const fetches = s => (s.match(/fetch\(['"][^'"]+['"]/g) || []).join('|');
+t('every data endpoint fetched by the page is unchanged (same fetch() URLs, same order, plus none new)', fetches(base) === fetches(cur));
 const bEnd = idx(base, 'loadLpgConsumer();loadBrent();});\n})();\n') + 'loadLpgConsumer();loadBrent();});\n})();\n'.length;
 const cEnd = idx(cur, '// ==== BRENT_UI END ====\n') + '// ==== BRENT_UI END ====\n'.length;
 t('everything after the Brent script (rest of page) is byte-identical', base.slice(bEnd) === cur.slice(cEnd));

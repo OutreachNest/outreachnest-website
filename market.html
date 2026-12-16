@@ -59,6 +59,18 @@ nav{background:#0d1a10;border-bottom:1px solid var(--border);position:sticky;top
 .ticker-wrap{border-bottom:2px solid var(--border)}
 .ticker-bar{background:#0d1a10;border-bottom:1px solid rgba(30,53,35,.6);overflow:hidden;white-space:nowrap;display:flex;align-items:stretch;height:36px}
 .ticker-bar:last-child{border-bottom:none}
+.ticker-bar.two{height:54px}
+.ix{display:inline-flex;flex-direction:column;justify-content:center;line-height:1.3;vertical-align:middle}
+.ix .l1{font-size:15.5px;font-weight:800;color:#e6f2e9;letter-spacing:.01em}
+.ix .l1 .nm{font-size:12px;font-weight:700;color:#9fc4a8;margin-right:7px;letter-spacing:.06em}
+.ix .l1 .tval{margin-left:3px}
+.ix .l1 .pt{font-size:10.5px;font-weight:600;opacity:.65;margin-left:5px}
+.ix .l2{font-size:12px;font-weight:600;color:#9fb8a5}
+.ix .l2 b{font-weight:800;font-size:12.5px}
+.ix .l2 .dt{color:#7f9a87;margin-left:7px}
+.ix .up{color:var(--green)}
+.ix .dn{color:var(--red)}
+.ix .flat{color:var(--dim)}
 .ticker-label{flex-shrink:0;display:flex;align-items:center;padding:0 10px;font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;border-right:1px solid var(--border);min-width:96px;max-width:132px;line-height:1.15;text-align:center;white-space:normal;justify-content:center}
 .ticker-label.lbl-solar{color:#f59e0b;background:rgba(245,158,11,.1)}
 .ticker-label.lbl-energy{color:#fbbf24;background:rgba(251,191,36,.1)}
@@ -379,13 +391,13 @@ footer a{color:#4a7a6a;text-decoration:none}
   <span class="clock-pkttag">PKT</span>
 </div>
 <div class="ticker-wrap">
-  <div class="ticker-bar">
+  <div class="ticker-bar two" id="ticker-row-market">
     <div class="ticker-label lbl-market">📈 Market</div>
     <div class="ticker-scroll">
       <div class="ticker-track" id="ticker-market"><span class="ticker-item">⏳ Loading…</span></div>
     </div>
   </div>
-  <div class="ticker-bar" id="ticker-row-fuel">
+  <div class="ticker-bar two" id="ticker-row-fuel">
     <div class="ticker-label lbl-fuel" title="Pakistan fuel prices, PKR per litre">⛽ Fuel<br>PKR/L</div>
     <div class="ticker-scroll">
       <div class="ticker-track" id="ticker-fuel"><span class="ticker-item">⏳ Loading…</span></div>
@@ -625,6 +637,38 @@ function startTickerScroll(id){
   state.rafId = requestAnimationFrame(tick);
 }
 
+// ── Two-line ticker items (Market and Fuel rows): line 1 = name + value, line 2 = previous value, movement, date. Nothing is derived beyond the stored values. ──
+var _IXM=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+function ixNum(n,d){return Number(n).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});}
+function ixDate(iso){var m=/^(\d{4})-(\d{2})-(\d{2})/.exec(iso||'');return m?(+m[3])+' '+_IXM[+m[2]-1]+' '+m[1]:'';}
+function ixEsc(x){return String(x==null?'':x).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function ixIndexItem(name,d){
+  var nm='<span class="nm">'+ixEsc(name)+'</span>';
+  if(!d||typeof d.price!=='number'||!isFinite(d.price))
+    return '<span class="ix"><span class="l1">'+nm+'<span class="tna">unavailable</span></span><span class="l2">index data unavailable</span></span>';
+  var dt=d.tradingDate?'<span class="dt">'+ixDate(d.tradingDate)+'</span>':'';
+  var l1=nm+ixNum(d.price,2)+'<span class="pt">PTS</span>';
+  var l2;
+  if(typeof d.prev!=='number'||!isFinite(d.prev)||typeof d.change!=='number'||!isFinite(d.change)){
+    l2='Previous close unavailable · comparison unavailable'+dt;
+  }else{
+    var c=d.change, pc=typeof d.changePct==='number'&&isFinite(d.changePct)?Math.abs(d.changePct):Math.abs(c)/d.prev*100;
+    var mv=c>0?'<b class="up">▲ +'+ixNum(c,2)+' (+'+ixNum(pc,2)+'%)</b>':c<0?'<b class="dn">▼ −'+ixNum(Math.abs(c),2)+' (−'+ixNum(pc,2)+'%)</b>':'<b class="flat">NO CHANGE</b>';
+    l2='Prev '+ixNum(d.prev,2)+' · '+mv+dt;
+  }
+  return '<span class="ix"><span class="l1">'+l1+'</span><span class="l2">'+l2+'</span></span>';
+}
+// Fuel: consumer-cost semantics — price increase = red, decrease = green, unchanged = neutral NO CHANGE.
+function ixFuelItem(dot,name,cur,prev,dec,date){
+  var l1=dot+' <span class="nm">'+ixEsc(name)+'</span><span class="tval neu">'+fmt(cur,dec)+'</span><span class="tu">PKR/L</span>';
+  var l2='';
+  if(typeof prev==='number'&&isFinite(prev)){
+    var d=cur-prev;
+    l2='Prev '+fmt(prev,dec)+' · '+(Math.abs(d)<0.005?'<b class="flat">NO CHANGE</b>':d>0?'<b class="dn">▲ +'+ixNum(d,dec)+'</b>':'<b class="up">▼ −'+ixNum(Math.abs(d),dec)+'</b>');
+  }else l2='Previous price unavailable';
+  if(date)l2+='<span class="dt">'+ixEsc(date)+'</span>';
+  return '<span class="ix"><span class="l1">'+l1+'</span><span class="l2">'+l2+'</span></span>';
+}
 function buildTicker(){
   var r = _tickerData.rates;
   var f = _tickerData.fuel;
@@ -633,6 +677,8 @@ function buildTicker(){
 
   // ── Row 1: Market — Gold 22K/24K/Silver per tola + KSE-100 index + top stocks ──
   var market = [];
+  market.push(ixIndexItem('KSE-100', p&&p.price?p:null));
+  market.push(ixIndexItem('KSE-30', _tickerData.kse30||null));
   var TOZ_PER_TOLA = 11.6638 / 31.1035;
   if(g.goldPKR){
     var g24t = Math.round(g.goldPKR * TOZ_PER_TOLA);
@@ -644,7 +690,6 @@ function buildTicker(){
     var sT = Math.round(g.silverPKR * TOZ_PER_TOLA);
     market.push('🥈 Silver <span class="tval neu">'+sT.toLocaleString()+'</span><span style="font-size:10px;opacity:.65"> (Rs./Tola)</span>');
   }
-  if(p.price) market.push('📊 KSE-100 <span class="tval '+(p.chg>0?'up':p.chg<0?'dn':'flat')+'">'+Math.round(p.price).toLocaleString()+' '+(p.chg>0?'▲+':p.chg<0?'▼−':'')+Math.abs(p.chg).toFixed(0)+'</span>');
   // KSE stocks — use active group (kse30 or kse100)
   var st = (typeof getActiveStocks === 'function') ? getActiveStocks() : (_tickerData.stocks||[]);
   for(var i=0;i<st.length;i++){
@@ -656,21 +701,14 @@ function buildTicker(){
 
   // ── Row 2: Pakistan Fuel (Petrol, HSD, LDO, Kerosene — PKR/L) ──
   var fuel = [];
-  if(f && f.petrol)   fuel.push('🟡 Petrol <span class="tval neu">'+fmt(f.petrol,0)+'</span><span class="tu">PKR/L</span>');
-  if(f && f.diesel)   fuel.push('🔴 HSD <span class="tval neu">'+fmt(f.diesel,0)+'</span><span class="tu">PKR/L</span>');
-  if(f && f.ldo)      fuel.push('🟤 LDO <span class="tval neu">'+fmt(f.ldo,2)+'</span><span class="tu">PKR/L</span>');
-  if(f && f.kerosene) fuel.push('🔵 Kerosene <span class="tval neu">'+fmt(f.kerosene,2)+'</span><span class="tu">PKR/L</span>');
+  var h0=(FUEL_HISTORY&&FUEL_HISTORY[0])||null, h1=(FUEL_HISTORY&&FUEL_HISTORY[1])||null, fdate=h0&&h0.date?h0.date:'';
+  // The previous price is used only when the newest history row is the current price; otherwise no comparison is shown.
+  function fprev(k,cur){return (h0&&h1&&h0[k]===cur&&typeof h1[k]==='number')?h1[k]:null;}
+  if(f && f.petrol)   fuel.push(ixFuelItem('🟡','Petrol',f.petrol,fprev('petrol',f.petrol),0,fdate));
+  if(f && f.diesel)   fuel.push(ixFuelItem('🔴','HSD',f.diesel,fprev('diesel',f.diesel),0,fdate));
+  if(f && f.ldo)      fuel.push(ixFuelItem('🟤','LDO',f.ldo,fprev('ldo',f.ldo),2,fdate));
+  if(f && f.kerosene) fuel.push(ixFuelItem('🔵','Kerosene',f.kerosene,fprev('kerosene',f.kerosene),2,fdate));
   if(!f || (!f.petrol && !f.diesel)) fuel.push('⛽ Fuel prices unavailable');
-  // History change badge: only show if live data is present and history has ≥2 entries
-  if(f && f.petrol && FUEL_HISTORY.length >= 2){
-    var h0=FUEL_HISTORY[0], h1=FUEL_HISTORY[1];
-    if(h0&&h1&&h0.petrol&&h1.petrol){
-      var pd=h0.petrol-h1.petrol, dd=h0.diesel-h1.diesel;
-      fuel.push('📅 '+h0.date
-        +' — Petrol '+fuelMove(pd)
-        +' · Diesel '+fuelMove(dd));
-    }
-  }
   fillTrack('ticker-fuel', fuel);
 
   // ── Row 3: Energy & Solar (Brent, LPG consumer, observed solar irradiation) ──
@@ -1589,8 +1627,8 @@ function renderPSX(p){
 var _psxTickKey='';
 function psxFeedTicker(p){
   var d=p&&p.display;if(!d)return;
-  var key=d.price+'|'+d.change;if(key===_psxTickKey)return;_psxTickKey=key;
-  _tickerData.psx={price:d.price,chg:d.change};
+  var key=d.price+'|'+d.change+'|'+d.prev+'|'+d.tradingDate;if(key===_psxTickKey)return;_psxTickKey=key;
+  _tickerData.psx={price:d.price,chg:d.change,change:d.change,changePct:d.changePct,prev:d.prev,tradingDate:d.tradingDate};
   if(typeof buildTicker==='function')buildTicker();
 }
 // PSX session: one server endpoint (stored last valid session + exchange status). A failed refresh never blanks what is already shown.
@@ -1604,6 +1642,18 @@ function loadPSX(){
 }
 loadPSX();
 setInterval(loadPSX,60000);
+// KSE-30 for the Market ticker: own endpoint /api/psx-kse30 (stored last valid session). A failed refresh keeps what is shown.
+var _k30Key='';
+function loadKSE30(){
+  fetch('/api/psx-kse30').then(function(r){if(!r.ok)throw new Error('http');return r.json();}).then(function(p){
+    var d=p&&p.ok&&p.symbol==='KSE30'?p.display:null;if(!d)return;
+    var key=d.price+'|'+d.change+'|'+d.prev+'|'+d.tradingDate;if(key===_k30Key)return;_k30Key=key;
+    _tickerData.kse30={price:d.price,change:d.change,changePct:d.changePct,prev:d.prev,tradingDate:d.tradingDate};
+    if(typeof buildTicker==='function')buildTicker();
+  }).catch(function(){});
+}
+loadKSE30();
+setInterval(loadKSE30,60000);
 
 // ── Solar Prices (fetched from /api/solar — weekly updated via cron) ─────────
 var SOLAR={

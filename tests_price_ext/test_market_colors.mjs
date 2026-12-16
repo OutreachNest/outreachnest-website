@@ -43,7 +43,7 @@ t('gold/silver ticker values are neutral, not "up"', !/Gold 2[24]K <span class="
 t('currency rows carry no up/dn movement colouring', (() => { const a = cur.indexOf('PAIRS.forEach'), z = cur.indexOf("document.getElementById('currency-body').innerHTML=html"); const seg = cur.slice(a, z); return !/tval (up|dn)|row-change|▲|▼/.test(seg); })());
 
 // ── Stock market convention (kept): increase green, decrease red, zero neutral, explicit signs
-t('KSE-100 ticker: green on up, red on down, neutral flat, signed', /p\.chg>0\?'up':p\.chg<0\?'dn':'flat'/.test(cur) && /p\.chg>0\?'▲\+':p\.chg<0\?'▼−'/.test(cur));
+t('KSE-100/KSE-30 ticker: green on up (▲ +), red on down (▼ −), neutral flat (NO CHANGE) — behaviour covered in test_kse30_ticker', /<b class="up">▲ \+/.test(cur) && /<b class="dn">▼ −/.test(cur) && /NO CHANGE/.test(cur) && /\.ix \.up\{color:var\(--green\)\}/.test(cur) && /\.ix \.dn\{color:var\(--red\)\}/.test(cur));
 t('stock tickers: same mapping and signs', /s\.chg>0\?'up':s\.chg<0\?'dn':'flat'/.test(cur) && /s\.chg>0\?'▲\+':s\.chg<0\?'▼−'/.test(cur));
 t('PSX card pill: up/dn/flat with signed arrow', /chg > 0 \? 'up' : chg < 0 \? 'dn' : 'flat'/.test(cur) && /chg > 0 \? '▲ \+' : chg < 0 \? '▼ −'/.test(cur));
 t('stocks table: % and Rs. change share one mapping (mv) with signed arrow', /var mv = s\.chg > 0 \? 'up' : s\.chg < 0 \? 'dn' : 'flat'/.test(cur) && (cur.match(/st-chg '\+mv\+'/g) || []).length === 2);

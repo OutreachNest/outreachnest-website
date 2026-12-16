@@ -28,4 +28,5 @@ node test_brent_history.mjs
 node test_market_colors.mjs
 node test_solar_irradiation.mjs
 node test_psx_session.mjs
+node test_kse30_ticker.mjs
 echo "ALL SUITES PASSED"

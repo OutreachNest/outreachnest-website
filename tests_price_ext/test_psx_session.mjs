@@ -226,7 +226,7 @@ t('panel marks previous-session data as "Completed session (not live)" and live 
 t('a failed refresh never blanks displayed data (error branch only when nothing was ever shown)', /if\(!PSX_STATE\)\{/.test(script) && /PSX_STATE=p;updateMarketOpenClass\(\);renderPSX\(p\)/.test(script));
 t('refreshes every 60 s so open/close edges appear within a minute', /setInterval\(loadPSX,60000\)/.test(script));
 t('status pill styles for open (green, blinking) and closed (red) exist', /\.psx-pill\.open\{/.test(H) && /\.psx-pill\.closed\{/.test(H));
-t('ticker KSE-100 item is fed from the stored session (price + change)', /_tickerData\.psx=\{price:d\.price,chg:d\.change\}/.test(script));
+t('ticker KSE-100 item is fed from the stored session (price + change)', /_tickerData\.psx=\{price:d\.price,chg:d\.change,change:d\.change,changePct:d\.changePct,prev:d\.prev,tradingDate:d\.tradingDate\}/.test(script));
 t('existing five-column KSE-100 panel structure kept', (script.match(/class="psx-col"/g) || []).length === 5 && /psx-range-bar/.test(script));
 t('API text is escaped before insertion (no raw API strings in innerHTML)', /psxEsc\(sub\.join/.test(script) && /psxEsc\(p\.status\.source/.test(script));
 summary('psx-session');

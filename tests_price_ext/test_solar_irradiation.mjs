@@ -108,10 +108,10 @@ const Worker = (await import(process.env.PATCHED_WORKER)).default;
 }
 // ── Page: two-row ticker markup, units, layout CSS, no duplicates
 const tick = H.slice(H.indexOf('<!-- TICKER'), H.indexOf('<!-- HERO -->'));
-t('ticker: Market row kept, plus Fuel row and Energy & Solar row (3 bars), old solar-equipment row removed', (tick.match(/class="ticker-bar"/g) || []).length === 3 && /id="ticker-market"/.test(tick) && /id="ticker-fuel"/.test(tick) && /id="ticker-energy"/.test(tick) && !/ticker-solar/.test(tick));
+t('ticker: Market row kept, plus Fuel row and Energy & Solar row (3 bars), old solar-equipment row removed', (tick.match(/class="ticker-bar( two)?"/g) || []).length === 3 && /id="ticker-market"/.test(tick) && /id="ticker-fuel"/.test(tick) && /id="ticker-energy"/.test(tick) && !/ticker-solar/.test(tick));
 t('row labels carry units / purpose', /Fuel<br>PKR\/L/.test(tick) && /Energy<br>&amp; Solar/.test(tick));
 const bt = H.slice(H.indexOf('function buildTicker()'), H.indexOf('// ── Currency'));
-t('fuel row has exactly Petrol, HSD, LDO, Kerosene in PKR/L; LPG not in the fuel row', ['Petrol', 'HSD', 'LDO', 'Kerosene'].every(n => new RegExp(n + ' <span class="tval neu">').test(bt)) && !/fuel\.push\([^\n]*LPG/.test(bt) && (bt.match(/class="tu">PKR\/L/g) || []).length === 4);
+t('fuel row has exactly Petrol, HSD, LDO, Kerosene in PKR/L; LPG not in the fuel row', ['Petrol', 'HSD', 'LDO', 'Kerosene'].every(n => new RegExp("ixFuelItem\\('[^']*','" + n + "'").test(bt)) && !/fuel\.push\([^\n]*LPG/.test(bt) && (bt.match(/fuel\.push\(ixFuelItem/g) || []).length === 4 && (H.match(/class="tu">PKR\/L/g) || []).length >= 1);
 t('solar equipment prices no longer rendered in the ticker', /function renderSolarTicker\(\)\{\}/.test(H));
 const et = H.slice(H.indexOf('// ==== ENERGY_TICKER BEGIN'), H.indexOf('// ==== ENERGY_TICKER END'));
 t('energy row: Brent USD/bbl + EIA RBRTE + market date + STALE flag', /USD\/bbl/.test(et) && /EIA RBRTE/.test(et) && /market date/.test(et) && /bl\.stale\?/.test(et));

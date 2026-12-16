@@ -2521,6 +2521,21 @@ export default {
         return pxJson(psxSessionPayload(st, nowMs, ov));
       } catch (e) { return pxJson({ ok: false, error: 'read failed' }, 500); }
     }
+    // ── KSE30_SESSION route: last valid KSE-30 session (GET, same-origin). Market state is read from the KSE-100 store, never written. ──
+    if (url.pathname === "/api/psx-kse30" && request.method === "GET") {
+      if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
+      try {
+        const nowMs = Date.now(), ov = await psxLoadOverrides(env);
+        let main = {}; try { main = JSON.parse((await env.LICENSE_KV.get('psx_session')) || '{}'); } catch (e) { main = {}; }
+        let st = JSON.parse((await env.LICENSE_KV.get('psx_kse30')) || '{}');
+        const eff = psxEffectiveStatus(nowMs, ov, main.pstate);
+        const gap = eff.state === 'OPEN' ? PSX_REFRESH_OPEN_MS : PSX_REFRESH_CLOSED_MS;
+        if (!st.status || !st.status.lastAttempt || nowMs - st.status.lastAttempt >= gap) {
+          try { await kse30Refresh(env, { nowMs, overrides: ov }); st = JSON.parse((await env.LICENSE_KV.get('psx_kse30')) || '{}'); } catch (e) { /* stored data is served as-is */ }
+        }
+        return pxJson(kse30SessionPayload(st, nowMs, ov, main.pstate));
+      } catch (e) { return pxJson({ ok: false, error: 'read failed' }, 500); }
+    }
     // ── SOLAR_IRR route: observed daily GHI per city (GET, same-origin). Reads KV only — never calls NASA from a visitor request. ──
     if (url.pathname === "/api/solar-irradiation" && request.method === "GET") {
       if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
@@ -3606,6 +3621,8 @@ export default {
     ctx.waitUntil(refreshSolarIrr(env).catch(e => console.error('[solar-irr] cron error:', e && e.message)));
     // PSX KSE-100 session store (final results of each trading day) — independent of every other pipeline.
     ctx.waitUntil(psxRefresh(env).catch(e => console.error('[psx] cron error:', e && e.message)));
+    // KSE-30 session store — own key, own parser; failures only log.
+    ctx.waitUntil(kse30Refresh(env).catch(e => console.error('[kse30] cron error:', e && e.message)));
   },
 };
 
@@ -5180,3 +5197,81 @@ function psxSessionPayload(st, nowMs, ov) {
   };
 }
 // ==== PSX_SESSION END ====
+
+// ==== KSE30_SESSION BEGIN — KSE-30 session persistence. Reuses the KSE-100 merge/status helpers read-only; own KV key, own parser, own range check. ====
+// Source: the same PSX /indices table row (KSE30 | High | Low | Current | Change | % Change). The table prints no volume and no previous close, so
+// previous close = current - signed change (the direction must be explicit; it is never guessed). KSE-100 values are never substituted.
+const KSE30_INDEX_MIN = 10000, KSE30_INDEX_MAX = 120000;   // well below the KSE-100 level, so a KSE-100 value can never pass as KSE-30
+function kse30DirFromHtml(html) {
+  const h = String(html || ''), i = h.indexOf('topIndices__item__name">KSE30<');
+  if (i < 0) return null;
+  let seg = h.slice(i, i + 600); const e = seg.indexOf('topIndices__item__name', 40); if (e > 0) seg = seg.slice(0, e);
+  if (/down/i.test(seg)) return -1;
+  if (/\bup\b|up-dir/i.test(seg)) return 1;
+  return null;
+}
+function kse30ParsePage(html) {
+  const t = psxHtmlToText(html);
+  const out = { ok: false, error: null, snapshot: null };
+  const hdr = /Index\s+High\s+Low\s+Current\s+Change\s+%\s*Change/.exec(t);
+  if (!hdr) { out.error = 'index-not-found'; return out; }
+  const ao = psxAsOf(t.slice(Math.max(0, hdr.index - 400), hdr.index + 80));
+  if (!ao) { out.error = 'asof-not-found'; return out; }
+  const row = /(?:^|\s)KSE30\s+([\d,]+\.\d+)\s+([\d,]+\.\d+)\s+([\d,]+\.\d+)\s+([-+−▲▼]?)\s*([\d,]+\.\d+)\s+([-+−▲▼]?)\s*([\d.]+)%/.exec(t.slice(hdr.index));
+  if (!row) { out.error = 'row-not-found'; return out; }
+  const price = psxNum(row[3]), mag = psxNum(row[5]), pct = psxNum(row[7]);
+  const neg = /^[-−▼]$/.test(row[4]) || /^[-−▼]$/.test(row[6]), pos = /^[+▲]$/.test(row[4]) || /^[+▲]$/.test(row[6]);
+  let dir = neg ? -1 : pos ? 1 : (mag === 0 ? 0 : kse30DirFromHtml(html));
+  if (dir === null) { out.error = 'direction-unknown'; return out; }
+  out.snapshot = { date: ao.date, asOfMin: ao.asOfMin, price, prev: Math.round((price - dir * mag) * 100) / 100, printedChange: mag, printedPct: pct, high: psxNum(row[1]), low: psxNum(row[2]), volume: null, wk52: null };
+  out.ok = true; return out;
+}
+function kse30ValidateSnapshot(s, nowMs) {
+  if (!s || typeof s !== 'object') return { ok: false, error: 'no-snapshot' };
+  const inr = v => typeof v === 'number' && isFinite(v) && v >= KSE30_INDEX_MIN && v <= KSE30_INDEX_MAX;
+  if (!inr(s.price) || !inr(s.prev)) return { ok: false, error: 'index-out-of-range' };
+  if (Math.abs(s.price / s.prev - 1) > PSX_MAX_DAILY_MOVE) return { ok: false, error: 'implausible-move' };
+  if (Math.abs(Math.abs(s.price - s.prev) - s.printedChange) > 0.06) return { ok: false, error: 'change-inconsistent' };
+  if (typeof s.printedPct === 'number' && Math.abs(Math.abs(s.price - s.prev) / s.prev * 100 - s.printedPct) > 0.02) return { ok: false, error: 'pct-inconsistent' };
+  if (!(typeof s.high === 'number' && typeof s.low === 'number' && s.high >= s.low && inr(s.high) && inr(s.low))) return { ok: false, error: 'bad-high-low' };
+  if (s.price > s.high + 0.5 || s.price < s.low - 0.5) return { ok: false, error: 'price-outside-range' };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s.date || '') || !(s.asOfMin >= 0 && s.asOfMin < 1440)) return { ok: false, error: 'bad-date' };
+  const today = psxPkt(nowMs).date;
+  if (s.date > today) return { ok: false, error: 'future-date' };
+  if (s.date < psxAddDays(today, -400)) return { ok: false, error: 'ancient-date' };
+  return { ok: true };
+}
+async function kse30Refresh(env, opts) {
+  const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now(), kv = env.LICENSE_KV;
+  const ov = o.overrides || await psxLoadOverrides(env);
+  let main = {}; try { main = JSON.parse((await kv.get('psx_session')) || '{}'); } catch (e) { main = {}; }       // read-only: market state only
+  let st = JSON.parse((await kv.get('psx_kse30')) || '{}'); st.status = st.status || {};
+  const eff0 = psxEffectiveStatus(nowMs, ov, main.pstate), gap = eff0.state === 'OPEN' ? PSX_REFRESH_OPEN_MS : PSX_REFRESH_CLOSED_MS;
+  if (!o.force && st.status.lastAttempt && nowMs - st.status.lastAttempt < gap) return { skipped: 'throttled' };
+  st.status.lastAttempt = nowMs;
+  let page = { ok: false, error: 'fetch' };
+  try {
+    const r = await fetchFn('https://dps.psx.com.pk/indices', { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', 'Accept': 'text/html,application/xhtml+xml', 'Accept-Language': 'en-US,en;q=0.5', 'Referer': 'https://dps.psx.com.pk/', 'Cache-Control': 'no-cache' }, signal: AbortSignal.timeout(8000) });
+    page = r.ok ? kse30ParsePage(await r.text()) : { ok: false, error: 'http-' + r.status };
+  } catch (e) { page = { ok: false, error: 'network' }; }
+  let result = { ok: false, action: null };
+  if (page.ok) {
+    const v = kse30ValidateSnapshot(page.snapshot, nowMs);
+    if (v.ok) {
+      const m = psxMergeSnapshot(st, page.snapshot, nowMs, ov, main.pstate);
+      st.latest = m.state.latest; st.history = m.state.history; st.status.lastSuccess = nowMs; st.status.error = null; st.status.failures = 0; st.status.lastAction = m.action;
+      result = { ok: true, action: m.action };
+    } else { st.status.error = 'invalid:' + v.error; st.status.failures = (st.status.failures || 0) + 1; result = { ok: false, error: v.error }; }
+  } else { st.status.error = page.error || 'fetch'; st.status.failures = (st.status.failures || 0) + 1; result = { ok: false, error: st.status.error }; }
+  await kv.put('psx_kse30', JSON.stringify(st), { expirationTtl: 86400 * 400 });   // failures never clear stored sessions
+  return result;
+}
+function kse30SessionPayload(st, nowMs, ov, pstate) {
+  const p = psxSessionPayload(Object.assign({}, st || {}, { pstate: pstate }), nowMs, ov);
+  p.symbol = 'KSE30';
+  if (p.display) p.display.volume = null;
+  p.history = (p.history || []).map(h => Object.assign({}, h, { volume: null }));
+  p.notice = 'KSE-30 results come from the same PSX indices table as KSE-100, keyed by the exchange trading date. Previous close = current index minus the printed signed change. The table publishes no volume. Market OPEN/CLOSED status is reported separately.';
+  return p;
+}
+// ==== KSE30_SESSION END ====

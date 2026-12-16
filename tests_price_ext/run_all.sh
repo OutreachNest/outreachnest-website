@@ -15,9 +15,10 @@ git -C "$ROOT" show "$BASE_COMMIT:_worker.js" > "$TMP/base_worker.mjs"
 cp "$ROOT/_worker.js" "$TMP/patched_worker.mjs"
 git -C "$ROOT" show "$BASE_COMMIT:market.html" > "$TMP/base_market.html"
 cp "$ROOT/market.html" "$TMP/patched_market.html"
+git -C "$ROOT" show HEAD:market.html > "$TMP/head_market.html"
 echo "base   : $BASE_COMMIT  _worker.js sha256 $(sha256sum "$TMP/base_worker.mjs" | cut -c1-16)..."
 echo "patched: working tree _worker.js sha256 $(sha256sum "$TMP/patched_worker.mjs" | cut -c1-16)..."
-export BASE_WORKER="$TMP/base_worker.mjs" PATCHED_WORKER="$TMP/patched_worker.mjs" BASE_MARKET="$TMP/base_market.html" PATCHED_MARKET="$TMP/patched_market.html"
+export BASE_WORKER="$TMP/base_worker.mjs" PATCHED_WORKER="$TMP/patched_worker.mjs" BASE_MARKET="$TMP/base_market.html" PATCHED_MARKET="$TMP/patched_market.html" HEAD_MARKET="$TMP/head_market.html"
 cd "$HERE"
 node test_unit.mjs
 node test_appsscript.mjs
@@ -29,4 +30,5 @@ node test_market_colors.mjs
 node test_solar_irradiation.mjs
 node test_psx_session.mjs
 node test_kse30_ticker.mjs
+node test_solar_equipment.mjs
 echo "ALL SUITES PASSED"

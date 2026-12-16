@@ -112,7 +112,7 @@ t('ticker: Market row kept, plus Fuel row and Energy & Solar row (3 bars), old s
 t('row labels carry units / purpose', /Fuel<br>PKR\/L/.test(tick) && /Energy<br>&amp; Solar/.test(tick));
 const bt = H.slice(H.indexOf('function buildTicker()'), H.indexOf('// ── Currency'));
 t('fuel row has exactly Petrol, HSD, LDO, Kerosene in PKR/L; LPG not in the fuel row', ['Petrol', 'HSD', 'LDO', 'Kerosene'].every(n => new RegExp("ixFuelItem\\('[^']*','" + n + "'").test(bt)) && !/fuel\.push\([^\n]*LPG/.test(bt) && (bt.match(/fuel\.push\(ixFuelItem/g) || []).length === 4 && (H.match(/class="tu">PKR\/L/g) || []).length >= 1);
-t('solar equipment prices no longer rendered in the ticker', /function renderSolarTicker\(\)\{\}/.test(H));
+t('solar equipment prices not rendered in the ticker (renderSolarTicker only delegates to the separate price board)', /function renderSolarTicker\(\)\{ if\(typeof renderSolarEquipment==='function'\) renderSolarEquipment\(\); \}/.test(H) && !H.includes('id="ticker-solar"'));
 const et = H.slice(H.indexOf('// ==== ENERGY_TICKER BEGIN'), H.indexOf('// ==== ENERGY_TICKER END'));
 t('energy row: Brent USD/bbl + EIA RBRTE + market date + STALE flag', /USD\/bbl/.test(et) && /EIA RBRTE/.test(et) && /market date/.test(et) && /bl\.stale\?/.test(et));
 t('energy row: LPG PKR/kg with effective date + source, N/A when unavailable', /PKR\/kg · effective/.test(et) && /no official consumer price published/.test(et));

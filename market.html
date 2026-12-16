@@ -173,6 +173,58 @@ nav{background:#0d1a10;border-bottom:1px solid var(--border);position:sticky;top
 .solar-price{font-size:14px;font-weight:700;color:var(--yellow)}
 .solar-unit{font-size:10px;color:var(--muted);margin-left:4px}
 
+/* SOLAR EQUIPMENT PRICE BOARD (Phase 1A) — verified records only; se- prefix keeps it isolated from the older .solar-* rules */
+.se-board{padding:18px 0 2px}
+.se-card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px 18px 14px;min-width:0}
+.se-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 16px;margin-bottom:12px}
+.se-title{font-size:16px;font-weight:800;color:var(--text)}
+.se-note{font-size:12px;color:var(--muted)}
+.se-tabs{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.se-tab{font:inherit;font-size:13px;font-weight:700;color:var(--dim);background:rgba(30,53,35,.35);border:1px solid var(--border);border-radius:9px;padding:7px 16px;cursor:pointer}
+.se-tab.on{color:var(--green);border-color:var(--green);background:rgba(74,222,128,.08)}
+.se-tbl{width:100%;table-layout:fixed;border-collapse:collapse}
+.se-tbl th{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);text-align:left;padding:8px 8px;border-bottom:1px solid var(--border)}
+.se-tbl td{font-size:13.5px;color:var(--dim);padding:11px 8px;border-bottom:1px solid rgba(30,53,35,.5);vertical-align:top;overflow-wrap:anywhere}
+.se-tbl tr:last-child td{border-bottom:none}
+.se-tbl .se-b{font-weight:800;color:var(--text)}
+.se-tbl .se-p{font-size:16px;font-weight:800;color:var(--text);white-space:nowrap}
+.se-tbl .se-sub{display:block;font-size:11.5px;color:var(--muted);margin-top:2px}
+.se-tbl .se-h{color:var(--muted);background:rgba(30,53,35,.25);font-size:12.5px}
+.se-tbl .se-hh{background:rgba(30,53,35,.25)}
+.se-r.stale{opacity:.66}
+.se-pill{display:inline-block;font-size:10.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;padding:3px 9px;border-radius:999px;border:1px solid;white-space:nowrap;margin:0 6px 4px 0}
+.se-pill.v{color:var(--green);border-color:rgba(74,222,128,.55)}
+.se-pill.s{color:var(--yellow);border-color:rgba(251,191,36,.55)}
+.se-pill.x{color:var(--red);border-color:rgba(248,113,113,.55)}
+.se-na{border:1px dashed var(--border);border-radius:10px;padding:22px 16px;text-align:center;color:var(--muted);font-size:13px}
+.se-na b{display:block;font-size:14px;color:var(--dim);margin-bottom:4px}
+.se-foot{font-size:11.5px;color:var(--muted);margin-top:12px;line-height:1.5}
+.se-cards{display:none}
+.se-c{background:rgba(10,26,15,.55);border:1px solid var(--border);border-radius:12px;padding:13px 14px;margin-bottom:10px}
+.se-c.stale{opacity:.68}
+.se-c-top{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.se-c-l{min-width:0}
+.se-c-brand{font-size:12px;font-weight:600;color:var(--muted)}
+.se-c-model{font-size:17px;font-weight:800;color:var(--text);line-height:1.25;overflow-wrap:anywhere}
+.se-c-r{text-align:right;flex:0 0 auto}
+.se-c-price{font-size:20px;font-weight:800;color:var(--text);line-height:1.2;white-space:nowrap}
+.se-c-unit{font-size:12px;color:var(--muted)}
+.se-c-spec{font-size:13px;color:var(--dim);margin-top:8px;overflow-wrap:anywhere}
+.se-c-src{font-size:12px;color:var(--muted);margin-top:3px;overflow-wrap:anywhere}
+.se-c-badges{margin-top:10px}
+.se-c .se-pill{font-size:11px;padding:5px 11px}
+@media(max-width:760px){
+  .se-card{padding:14px 12px 10px}
+  .se-tbl{display:none}
+  .se-cards{display:block}
+  .se-tabs{flex-wrap:nowrap}
+  .se-tab{flex:1 1 0;padding:8px 4px;text-align:center}
+}
+@media(max-width:340px){
+  .se-c-model{font-size:15.5px}
+  .se-c-price{font-size:17px}
+}
+
 /* SOURCE */
 .source-line{font-size:10px;color:var(--muted);margin-top:14px;padding-top:12px;border-top:1px solid var(--border)}
 .source-line a{color:#4a7a6a;text-decoration:none}
@@ -424,6 +476,19 @@ footer a{color:#4a7a6a;text-decoration:none}
     </div>
   </div>
 </div>
+
+<!-- SOLAR EQUIPMENT PRICE BOARD (verified records only; Unverified prices are never drawn) -->
+<section class="se-board" id="se-board" aria-label="Solar equipment price board">
+  <div class="wrap">
+    <div class="se-card">
+      <div class="se-head">
+        <div class="se-title">☀️ Solar Equipment Price Board</div>
+        <div class="se-note">Current = re-verified within 14 days · older prices are marked STALE · history is kept</div>
+      </div>
+      <div id="se-body"><div class="loading">Loading solar equipment prices…</div></div>
+    </div>
+  </div>
+</section>
 
 <!-- HERO -->
 <div class="hero">
@@ -743,8 +808,8 @@ function fuelMove(d){
   var up=d>0;
   return '<span class="tval '+(up?'dn':'up')+'">'+(up?'▲+':'▼−')+Math.abs(d).toFixed(0)+'</span>';
 }
-// Solar EQUIPMENT prices (panels/inverters/batteries) are no longer shown in the ticker; SOLAR data and the admin editor are unchanged.
-function renderSolarTicker(){}
+// Solar EQUIPMENT prices are not in the ticker. This long-standing integration point (called after /api/solar loads and after admin edits) now redraws the Solar Equipment Price Board below the ticker.
+function renderSolarTicker(){ if(typeof renderSolarEquipment==='function') renderSolarEquipment(); }
 
 // ── Currency ─────────────────────────────────────────────────────────
 var PAIRS = [
@@ -1677,39 +1742,106 @@ function loadKSE30(){
 loadKSE30();
 setInterval(loadKSE30,60000);
 
+// ==== SOLAR_EQ BEGIN ====
+// Solar Equipment Price Board — pure helpers. A price is drawn ONLY if its record is complete and verified; everything else is hidden (never shown as a current price).
+var SE_STALE_DAYS=14;            // current if re-verified within this many PKT calendar days; older = STALE (kept, greyed, dated)
+var SE_PANEL_RS_PER_W=null;      // owner-set sanity band {min:..,max:..} for panel Rs per watt; null = not enforced (no value invented)
+var SE_CATS=[{k:'panels',label:'Panels',one:'panel',noun:'panel'},{k:'inverters',label:'Inverters',one:'inverter'},{k:'batteries',label:'Batteries',one:'battery'}];
+var SE_ALIAS={brand:['brand'],model:['model'],category:['category'],specs:['specs','specifications','specification'],price:['price'],unit:['unit'],source:['source'],count:['sourcecount','sources'],date:['lastverified','verifiedon','verifieddate'],status:['verificationstatus','status'],verifier:['verifiedby','verifier']};
+function seStr(v){return (typeof v==='string'||typeof v==='number')?String(v).trim():'';}
+function seMap(it){var m={};if(it&&typeof it==='object')Object.keys(it).forEach(function(k){m[String(k).toLowerCase().replace(/[^a-z0-9]/g,'')]=it[k];});return m;}
+function seGet(m,f){var a=SE_ALIAS[f];for(var i=0;i<a.length;i++){if(m[a[i]]!==undefined&&m[a[i]]!==null){var s=seStr(m[a[i]]);if(s)return s;}}return '';}
+function seCat(v){var s=String(v||'').toLowerCase().trim();if(/^panel/.test(s))return 'panels';if(/^inverter/.test(s))return 'inverters';if(/^batter/.test(s))return 'batteries';return null;}
+function sePriceNum(v){var s=seStr(v);if(!s||!/^(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$/.test(s))return null;var n=parseFloat(s.replace(/,/g,''));return(isFinite(n)&&n>0&&n<1e9)?n:null;}
+function seDay(iso){var m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso||''));if(!m)return null;var t=Date.UTC(+m[1],+m[2]-1,+m[3]);var d=new Date(t);if(d.getUTCFullYear()!==+m[1]||d.getUTCMonth()!==+m[2]-1||d.getUTCDate()!==+m[3])return null;return Math.round(t/86400000);}
+function seToday(nowMs){return Math.floor((nowMs+5*3600000)/86400000);} // PKT (UTC+5) calendar day
+// -> {state:'verified'|'stale'|'unverified', reason, rec}. 'unverified' is never drawn.
+// AUTHORIZATION NOTE: the verifier field is only checked for being NON-EMPTY. That does NOT prove the named person is an authorized verifier, and a non-empty
+// VerifiedBy must never be read as proof of authorized verification. Authorization (who may verify, and that a record really came from them) is not enforced here;
+// it must be enforced by the Phase 1B authorization system (verifier list in Config + the write path). Until then the page trusts whatever /api/solar returns.
+function seClassify(it,nowMs){
+  var m=seMap(it),r={};
+  var cat=seCat(seGet(m,'category'));if(!cat)return{state:'unverified',reason:'category'};
+  var f=['brand','model','specs','unit','source','verifier'];
+  for(var i=0;i<f.length;i++){r[f[i]]=seGet(m,f[i]);if(!r[f[i]])return{state:'unverified',reason:'missing-'+f[i]};}
+  r.cat=cat;
+  r.price=sePriceNum(m.price);if(r.price===null)return{state:'unverified',reason:'price'};
+  var c=seGet(m,'count');if(!/^\d+$/.test(c)||+c<1)return{state:'unverified',reason:'source-count'};r.count=+c;
+  var d=seDay(seGet(m,'date'));if(d===null)return{state:'unverified',reason:'date'};r.day=d;
+  if(seGet(m,'status').toLowerCase()!=='verified')return{state:'unverified',reason:'status'};
+  var age=seToday(nowMs)-d;if(age<0)return{state:'unverified',reason:'future-date'};
+  if(cat==='panels'&&SE_PANEL_RS_PER_W){var w=/(\d{2,4})\s*W\b/i.exec(r.specs);if(!w)return{state:'unverified',reason:'no-wattage'};var pw=r.price/+w[1];if(pw<SE_PANEL_RS_PER_W.min||pw>SE_PANEL_RS_PER_W.max)return{state:'unverified',reason:'price-band'};}
+  r.age=age;r.single=r.count===1;
+  return{state:age>SE_STALE_DAYS?'stale':'verified',reason:'ok',rec:r};
+}
+// items -> {panels:[],inverters:[],batteries:[]} of drawable records. One row per exact brand+model+specs+unit (latest verification wins; same-day conflicting prices are dropped, never averaged).
+function seBoard(items,nowMs){
+  var out={panels:[],inverters:[],batteries:[]},best={},bad={};
+  (Array.isArray(items)?items:[]).forEach(function(it){
+    var c=seClassify(it,nowMs);if(c.state==='unverified')return;
+    var r=c.rec;r.state=c.state;
+    var k=[r.cat,r.brand,r.model,r.specs,r.unit].join('|').toLowerCase();
+    var o=best[k];
+    if(!o||r.day>o.day){best[k]=r;delete bad[k];}
+    else if(r.day===o.day&&r.price!==o.price){bad[k]=1;}
+  });
+  Object.keys(best).forEach(function(k){if(!bad[k])out[best[k].cat].push(best[k]);});
+  Object.keys(out).forEach(function(c){out[c].sort(function(a,b){return(a.state===b.state?0:a.state==='verified'?-1:1)||a.brand.localeCompare(b.brand)||a.model.localeCompare(b.model);});});
+  return out;
+}
+function seEsc(s){return String(s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+var _SEM=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+function seDate(day){var d=new Date(day*86400000);return d.getUTCDate()+' '+_SEM[d.getUTCMonth()]+' '+d.getUTCFullYear();}
+function seAgo(n){return n===0?'today':n===1?'1 day ago':n+' days ago';}
+function seMoney(n){return 'Rs '+(Math.round(n)===n?n.toLocaleString('en-US'):n.toFixed(2));}
+function sePills(r){var h='';if(r.state==='stale')h+='<span class="se-pill x">Stale · '+r.age+' days</span>';else h+='<span class="se-pill v">Verified</span>';if(r.single)h+='<span class="se-pill s">Single source</span>';return h;}
+function seRows(list){
+  var t='<table class="se-tbl"><colgroup><col style="width:9%"><col style="width:12%"><col style="width:15%"><col style="width:11%"><col style="width:8%"><col style="width:15%"><col style="width:10%"><col style="width:12%"><col style="width:8%"></colgroup><thead><tr><th>Brand</th><th>Model</th><th>Specifications</th><th>Price</th><th>Unit</th><th>Source</th><th>Last verified</th><th>Status</th><th class="se-hh">History</th></tr></thead><tbody>';
+  var c='<div class="se-cards">';
+  list.forEach(function(r){
+    var cls=r.state==='stale'?' stale':'',n=r.count+(r.count===1?' source':' sources');
+    t+='<tr class="se-r'+cls+'"><td class="se-b">'+seEsc(r.brand)+'</td><td>'+seEsc(r.model)+'</td><td>'+seEsc(r.specs)+'</td><td class="se-p">'+seMoney(r.price)+'</td><td>'+seEsc(r.unit)+'</td><td>'+seEsc(r.source)+'<span class="se-sub">'+n+'</span></td><td>'+seDate(r.day)+'<span class="se-sub">'+seAgo(r.age)+'</span></td><td>'+sePills(r)+'</td><td class="se-h">Not yet</td></tr>';
+    c+='<div class="se-c'+cls+'"><div class="se-c-top"><div class="se-c-l"><div class="se-c-brand">'+seEsc(r.brand)+'</div><div class="se-c-model">'+seEsc(r.model)+'</div></div><div class="se-c-r"><div class="se-c-price">'+seMoney(r.price)+'</div><div class="se-c-unit">'+seEsc(r.unit)+'</div></div></div><div class="se-c-spec">'+seEsc(r.specs)+'</div><div class="se-c-src">'+seEsc(r.source)+' · '+n+' · verified '+seDate(r.day)+'</div><div class="se-c-badges">'+sePills(r)+'</div></div>';
+  });
+  return t+'</tbody></table>'+c+'</div>';
+}
+function seNone(cat,failed){
+  var msg=failed?'Solar equipment prices could not be loaded right now.':'No verified '+cat.one+' prices at the moment. A price appears only when brand, exact model, specifications, unit, source and verification date are all recorded.';
+  return '<div class="se-na"><b>Unavailable</b>'+msg+'</div>';
+}
+function seHtml(board,tab,failed){
+  var h='<div class="se-tabs" role="tablist">';
+  SE_CATS.forEach(function(c){h+='<button type="button" class="se-tab'+(c.k===tab?' on':'')+'" role="tab" aria-selected="'+(c.k===tab)+'" onclick="seSetTab(\''+c.k+'\')">'+c.label+'</button>';});
+  h+='</div>';
+  var cat=SE_CATS.filter(function(c){return c.k===tab;})[0]||SE_CATS[0],list=board[cat.k]||[];
+  h+=list.length?seRows(list):seNone(cat,failed);
+  h+='<div class="se-foot">One row = one exact brand, model and capacity; nothing is averaged or merged. A single-source price is not a market average. Prices without a complete, verified record are not shown. Previous price, movement and model history will appear only after verified historical records exist.</div>';
+  return h;
+}
+// ==== SOLAR_EQ END ====
+var _seTab=null,_seLoaded=false,_seFailed=false;
+function seSetTab(k){_seTab=k;renderSolarEquipment();}
+function renderSolarEquipment(){
+  var el=document.getElementById('se-body');if(!el||!_seLoaded)return;
+  var board=seBoard((typeof SOLAR!=='undefined'&&SOLAR&&SOLAR.allItems)?SOLAR.allItems:[],Date.now());
+  var tab=_seTab;
+  if(!tab||!board[tab]){tab='panels';for(var i=0;i<SE_CATS.length;i++){if(board[SE_CATS[i].k].length){tab=SE_CATS[i].k;break;}}}
+  el.innerHTML=seHtml(board,tab,_seFailed);
+}
+
 // ── Solar Prices (fetched from /api/solar — weekly updated via cron) ─────────
-var SOLAR={
-  panels:[
-    {name:'Longi 550W Mono PERC',        price:38500,  unit:'per panel'},
-    {name:'Jinko 540W Bifacial',          price:41000,  unit:'per panel'},
-    {name:'Canadian Solar 580W',          price:44500,  unit:'per panel'},
-    {name:'Local Brand 400W',             price:18000,  unit:'per panel'},
-  ],
-  inverters:[
-    {name:'Growatt 5kW Hybrid',           price:145000, unit:'per unit'},
-    {name:'Solis 8kW Hybrid',             price:185000, unit:'per unit'},
-    {name:'Fronius Primo 6kW',            price:260000, unit:'per unit'},
-    {name:'Tesla/NOYA 5kW (local)',       price:95000,  unit:'per unit'},
-    {name:'PV Star 3kW PCU',             price:55000,  unit:'per unit'},
-  ],
-  batteries:[
-    {name:'AGS 200Ah Tubular',            price:72000,  unit:'per battery'},
-    {name:'Phoenix 150Ah Tubular',        price:58000,  unit:'per battery'},
-    {name:'BYD LiFePO4 5kWh',            price:380000, unit:'per unit'},
-    {name:'Pylontech US3000C 3.5kWh',    price:275000, unit:'per unit'},
-    {name:'Pylontech US5000 4.8kWh',     price:340000, unit:'per unit'},
-    {name:'Local Lithium 100Ah 48V',      price:120000, unit:'per unit'},
-  ],
-  source:'fallback', updatedAt:'2026-11-28'
-};
+// No placeholder prices: the board is drawn only from verified records returned by /api/solar (allItems).
+var SOLAR={panels:[],inverters:[],batteries:[],others:[],allItems:[],source:'none',updatedAt:null};
 // Fetch live solar prices from /api/solar (populated weekly by Cloudflare cron)
 (function(){
   var dot = document.getElementById('solar-live-dot');
   fetch('/api/solar',{headers:{'Referer':location.origin+'/'}})
     .then(function(r){return r.ok?r.json():null;})
     .then(function(d){
-      if(!d||!d.panels||d.panels.length===0){
+      _seLoaded=true; _seFailed=!d;
+      if(!d||!((d.panels&&d.panels.length>0)||(d.allItems&&d.allItems.length>0))){
         if(dot){dot.className='offline';dot.title='Solar data unavailable';}
+        if(typeof renderSolarTicker==='function') renderSolarTicker();
         return;
       }
       SOLAR=d;
@@ -1722,10 +1854,12 @@ var SOLAR={
       if(typeof renderSolarTicker==='function') renderSolarTicker();
     })
     .catch(function(){
+      _seLoaded=true; _seFailed=true;
       if(dot){dot.className='offline';dot.title='Solar fetch failed';}
+      if(typeof renderSolarTicker==='function') renderSolarTicker();
     });
 })();
-// solar-body card removed; SOLAR data used in ticker only
+// Solar Equipment Price Board: see renderSolarEquipment() above
 </script>
 <script>
 (function(){

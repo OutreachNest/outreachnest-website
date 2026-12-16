@@ -64,4 +64,5 @@ t('grid children can shrink (min-width:0) -> no overflow', /\.grid>\*\{min-width
 t('Brent Price History stays full width', /id="brent-history-card" style="grid-column:1\/-1"/.test(cur));
 t('<=760px grid is one minmax(0,1fr) column (no 340px minimum track)', /@media\(max-width:760px\)\{ \.grid\{grid-template-columns:minmax\(0,1fr\)\} \}/.test(cur));
 t('761-1100px: nav links collapse into the existing hamburger (no sideways overflow)', /@media\(min-width:761px\) and \(max-width:1100px\)\{[^@]*\.nav-links\{display:none!important\}[^@]*\.menu-btn\{display:flex\}/.test(cur));
+t('<=400px: fuel history scrolls inside its box and the nav CTA moves into the hamburger', /#fuel-history-box\{overflow-x:auto\}/.test(cur) && /@media\(max-width:400px\)\{ \.nav-cta\{display:none\} \}/.test(cur) && /class="m-cta">Get in touch/.test(cur));
 summary('market-colors');

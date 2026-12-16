@@ -97,10 +97,22 @@ h = U.ixFuelItem('🟤', 'LDO', 193.61, 193.61, 2, '16 Dec 2026');
 t('fuel item: unchanged is neutral NO CHANGE', /<b class="flat">NO CHANGE<\/b>/.test(h));
 h = U.ixFuelItem('🔵', 'Kerosene', 241.41, null, 2, '16 Dec 2026');
 t('fuel item: no previous price -> "Previous price unavailable", no movement', /Previous price unavailable/.test(h) && !/[▲▼]/.test(h));
+// ── companies in the Market row
+const U2 = new Function('KSE30_STOCKS', 'KSE100_STOCKS', '_liveStocks', ['ixEsc', 'ixStockItem', 'ixStocksOf'].map(fnSrc).join('\n') + '; return {ixStockItem,ixStocksOf,KSE30_STOCKS,KSE100_STOCKS};');
+const base30 = [{ sym: 'OGDC', price: 280, chg: 0.1 }, { sym: 'PPL', price: 200, chg: -0.2 }], base100 = base30.concat([{ sym: 'BOP', price: 29, chg: 0 }, { sym: 'BAD', price: NaN, chg: 1 }]);
+const U3 = U2(base30, base100, { OGDC: { price: 284.73, chg: 0.31 } });
+const s100 = U3.ixStocksOf(base100), s30 = U3.ixStocksOf(base30);
+t('KSE-100 list: all valid companies, live data overrides the static fallback, invalid price dropped (never invented)', s100.length === 3 && s100[0].price === 284.73 && !s100.some(x => x.sym === 'BAD'));
+t('KSE-30 list contains only KSE-30 companies', s30.length === 2 && s30.every(x => ['OGDC', 'PPL'].includes(x.sym)));
+t('stock item: green ▲+ on up, red ▼− on down, neutral on flat', /tval up">285 ▲\+0\.3%/.test(U3.ixStockItem(s100[0])) && /tval dn">200 ▼−0\.2%/.test(U3.ixStockItem(s100[1])) && /tval flat">29 0\.0%/.test(U3.ixStockItem(s100[2])));
+t('static lists hold 30 KSE-30 and 100 KSE-100 companies', (() => { const a = H.indexOf('var KSE30_STOCKS = ['), b = H.indexOf('];', a), c = H.indexOf('var KSE100_EXTRA'), d = H.indexOf('];', c); return (H.slice(a, b).match(/\{sym:'/g) || []).length === 30 && (H.slice(c, d).match(/\{sym:'/g) || []).length === 70; })());
+t('inline index variant keeps all fields in one line (class ix inl)', /class="ix inl"/.test(U.ixIndexItem('KSE-30', { price: 49495.06, prev: 49238.43, change: 256.63, changePct: 0.52, tradingDate: '2026-12-16' }, true)));
 // layout / wiring
 t('Market and Fuel rows use the two-line bar height; Energy row unchanged', /\.ticker-bar\.two\{height:54px\}/.test(H) && /id="ticker-row-market"/.test(H) && /class="ticker-bar two" id="ticker-row-market"/.test(H) && /class="ticker-bar two" id="ticker-row-fuel"/.test(H) && /class="ticker-bar" id="ticker-row-energy"/.test(H));
-t('Market row starts with KSE-100 then KSE-30', H.indexOf("market.push(ixIndexItem('KSE-100'") > 0 && H.indexOf("market.push(ixIndexItem('KSE-100'") < H.indexOf("market.push(ixIndexItem('KSE-30'") && H.indexOf("market.push(ixIndexItem('KSE-30'") < H.indexOf("var TOZ_PER_TOLA"));
-t('KSE-30 ticker is fed only from /api/psx-kse30 (never from KSE-100 data)', /_tickerData\.kse30=\{price:d\.price/.test(H) && /ixIndexItem\('KSE-30', _tickerData\.kse30\|\|null\)/.test(H));
+t('Market row = two stacked scrolling lines: upper #ticker-market (KSE-100), lower #ticker-market30 (KSE-30)', /class="mkt-stack"/.test(H) && /id="ticker-market"/.test(H) && /id="ticker-market30"/.test(H) && H.indexOf('id="ticker-market"') < H.indexOf('id="ticker-market30"'));
+t('upper line: KSE-100 index first, then its companies; lower line: KSE-30 index first, then its companies', H.indexOf("market.push(ixIndexItem('KSE-100'") > 0 && H.indexOf("market.push(ixIndexItem('KSE-100'") < H.indexOf('market.push(ixStockItem(st100[i]))') && H.indexOf("var market30 = [ixIndexItem('KSE-30'") > 0 && H.indexOf("var market30 = [ixIndexItem('KSE-30'") < H.indexOf('market30.push(ixStockItem(st30[j]))') && /fillTrack\('ticker-market30', market30\)/.test(H));
+t('upper line companies come from KSE100_STOCKS, lower line companies from KSE30_STOCKS (not from the table filters)', /ixStocksOf\(KSE100_STOCKS\)/.test(H) && /ixStocksOf\(KSE30_STOCKS\)/.test(H) && !/getActiveStocks/.test(H.slice(H.indexOf('function buildTicker()'), H.indexOf('// ── Currency'))));
+t('KSE-30 ticker is fed only from /api/psx-kse30 (never from KSE-100 data)', /_tickerData\.kse30=\{price:d\.price/.test(H) && /ixIndexItem\('KSE-30', _tickerData\.kse30\|\|null, true\)/.test(H));
 t('KSE-100 ticker item carries previous close and trading date from the stored session', /_tickerData\.psx=\{price:d\.price,chg:d\.change,change:d\.change,changePct:d\.changePct,prev:d\.prev,tradingDate:d\.tradingDate\}/.test(H));
 t('ticker font sizes stay readable (line 1 >= 15px, line 2 >= 12px)', /\.ix \.l1\{font-size:15\.5px/.test(H) && /\.ix \.l2\{font-size:12px/.test(H));
 summary('kse30-ticker');

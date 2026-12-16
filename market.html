@@ -71,6 +71,15 @@ nav{background:#0d1a10;border-bottom:1px solid var(--border);position:sticky;top
 .ix .up{color:var(--green)}
 .ix .dn{color:var(--red)}
 .ix .flat{color:var(--dim)}
+/* Market row = two stacked scrolling lines: upper = KSE-100 index + its companies, lower = KSE-30 index + its companies */
+.mkt-stack{flex:1;min-width:0;display:flex;flex-direction:column}
+.mkt-line{flex:1 1 0;min-height:0;border-bottom:1px solid rgba(30,53,35,.45)}
+.mkt-line:last-child{border-bottom:none}
+.mkt-line .ticker-item{font-size:13px;padding:0 16px}
+.mkt-line .ticker-item .tval{font-size:14px}
+.ix.inl{flex-direction:row;align-items:baseline;gap:10px}
+.ix.inl .l1{font-size:14px}
+.ix.inl .l2{font-size:12px}
 .ticker-label{flex-shrink:0;display:flex;align-items:center;padding:0 10px;font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;border-right:1px solid var(--border);min-width:96px;max-width:132px;line-height:1.15;text-align:center;white-space:normal;justify-content:center}
 .ticker-label.lbl-solar{color:#f59e0b;background:rgba(245,158,11,.1)}
 .ticker-label.lbl-energy{color:#fbbf24;background:rgba(251,191,36,.1)}
@@ -393,8 +402,13 @@ footer a{color:#4a7a6a;text-decoration:none}
 <div class="ticker-wrap">
   <div class="ticker-bar two" id="ticker-row-market">
     <div class="ticker-label lbl-market">📈 Market</div>
-    <div class="ticker-scroll">
-      <div class="ticker-track" id="ticker-market"><span class="ticker-item">⏳ Loading…</span></div>
+    <div class="mkt-stack">
+      <div class="ticker-scroll mkt-line" id="ticker-line-100">
+        <div class="ticker-track" id="ticker-market"><span class="ticker-item">⏳ Loading…</span></div>
+      </div>
+      <div class="ticker-scroll mkt-line" id="ticker-line-30">
+        <div class="ticker-track" id="ticker-market30"><span class="ticker-item">⏳ Loading…</span></div>
+      </div>
     </div>
   </div>
   <div class="ticker-bar two" id="ticker-row-fuel">
@@ -609,7 +623,7 @@ function startTickerScroll(id){
   var halfW = el.scrollWidth / 2;
   if(halfW < 1){ setTimeout(function(){ startTickerScroll(id); }, 200); return; }
   // px per second — same speed on mobile and desktop
-  var speedMap = { 'ticker-fuel': 55, 'ticker-energy': 50, 'ticker-market': 60 };
+  var speedMap = { 'ticker-fuel': 55, 'ticker-energy': 50, 'ticker-market': 60, 'ticker-market30': 60 };
   var speed = speedMap[id] || 70;
   var state = { pos: 0, speed: speed, halfW: halfW, paused: false, rafId: null, lastT: null };
   _tickerScrollers[id] = state;
@@ -642,10 +656,10 @@ var _IXM=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec
 function ixNum(n,d){return Number(n).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});}
 function ixDate(iso){var m=/^(\d{4})-(\d{2})-(\d{2})/.exec(iso||'');return m?(+m[3])+' '+_IXM[+m[2]-1]+' '+m[1]:'';}
 function ixEsc(x){return String(x==null?'':x).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
-function ixIndexItem(name,d){
+function ixIndexItem(name,d,inline){
   var nm='<span class="nm">'+ixEsc(name)+'</span>';
   if(!d||typeof d.price!=='number'||!isFinite(d.price))
-    return '<span class="ix"><span class="l1">'+nm+'<span class="tna">unavailable</span></span><span class="l2">index data unavailable</span></span>';
+    return '<span class="ix'+(inline?' inl':'')+'"><span class="l1">'+nm+'<span class="tna">unavailable</span></span><span class="l2">index data unavailable</span></span>';
   var dt=d.tradingDate?'<span class="dt">'+ixDate(d.tradingDate)+'</span>':'';
   var l1=nm+ixNum(d.price,2)+'<span class="pt">PTS</span>';
   var l2;
@@ -656,7 +670,16 @@ function ixIndexItem(name,d){
     var mv=c>0?'<b class="up">▲ +'+ixNum(c,2)+' (+'+ixNum(pc,2)+'%)</b>':c<0?'<b class="dn">▼ −'+ixNum(Math.abs(c),2)+' (−'+ixNum(pc,2)+'%)</b>':'<b class="flat">NO CHANGE</b>';
     l2='Prev '+ixNum(d.prev,2)+' · '+mv+dt;
   }
-  return '<span class="ix"><span class="l1">'+l1+'</span><span class="l2">'+l2+'</span></span>';
+  return '<span class="ix'+(inline?' inl':'')+'"><span class="l1">'+l1+'</span><span class="l2">'+l2+'</span></span>';
+}
+// One stock for the ticker: live price/change when available (same merge as the stocks card), no table filters applied.
+function ixStockItem(s){
+  var clr=s.chg>0?'up':s.chg<0?'dn':'flat', arr=s.chg>0?'▲+':s.chg<0?'▼−':'';
+  return '📈 '+ixEsc(s.sym)+' <span class="tval '+clr+'">'+Math.round(s.price).toLocaleString()+' '+arr+Math.abs(s.chg).toFixed(1)+'%</span>';
+}
+function ixStocksOf(list){
+  var L=(typeof _liveStocks!=='undefined'&&_liveStocks)||{};
+  return list.map(function(s){return L[s.sym]?Object.assign({},s,L[s.sym]):s;}).filter(function(s){return typeof s.price==='number'&&isFinite(s.price)&&typeof s.chg==='number'&&isFinite(s.chg);});
 }
 // Fuel: consumer-cost semantics — price increase = red, decrease = green, unchanged = neutral NO CHANGE.
 function ixFuelItem(dot,name,cur,prev,dec,date){
@@ -677,8 +700,8 @@ function buildTicker(){
 
   // ── Row 1: Market — Gold 22K/24K/Silver per tola + KSE-100 index + top stocks ──
   var market = [];
-  market.push(ixIndexItem('KSE-100', p&&p.price?p:null));
-  market.push(ixIndexItem('KSE-30', _tickerData.kse30||null));
+  market.push(ixIndexItem('KSE-100', p&&p.price?p:null, true));
+  var market30 = [ixIndexItem('KSE-30', _tickerData.kse30||null, true)];
   var TOZ_PER_TOLA = 11.6638 / 31.1035;
   if(g.goldPKR){
     var g24t = Math.round(g.goldPKR * TOZ_PER_TOLA);
@@ -690,14 +713,13 @@ function buildTicker(){
     var sT = Math.round(g.silverPKR * TOZ_PER_TOLA);
     market.push('🥈 Silver <span class="tval neu">'+sT.toLocaleString()+'</span><span style="font-size:10px;opacity:.65"> (Rs./Tola)</span>');
   }
-  // KSE stocks — use active group (kse30 or kse100)
-  var st = (typeof getActiveStocks === 'function') ? getActiveStocks() : (_tickerData.stocks||[]);
-  for(var i=0;i<st.length;i++){
-    var s=st[i];
-    var clr=s.chg>0?'up':s.chg<0?'dn':'flat', arr=s.chg>0?'▲+':s.chg<0?'▼−':'';
-    market.push('📈 '+s.sym+' <span class="tval '+clr+'">'+Math.round(s.price).toLocaleString()+' '+arr+Math.abs(s.chg).toFixed(1)+'%</span>');
-  }
+  // Companies: upper line = KSE-100 constituents, lower line = KSE-30 constituents (independent of the stocks-table filters)
+  var st100 = (typeof KSE100_STOCKS !== 'undefined') ? ixStocksOf(KSE100_STOCKS) : [];
+  var st30  = (typeof KSE30_STOCKS  !== 'undefined') ? ixStocksOf(KSE30_STOCKS)  : [];
+  for(var i=0;i<st100.length;i++) market.push(ixStockItem(st100[i]));
+  for(var j=0;j<st30.length;j++)  market30.push(ixStockItem(st30[j]));
   fillTrack('ticker-market', market);
+  fillTrack('ticker-market30', market30);
 
   // ── Row 2: Pakistan Fuel (Petrol, HSD, LDO, Kerosene — PKR/L) ──
   var fuel = [];

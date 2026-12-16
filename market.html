@@ -1569,7 +1569,7 @@ function renderPSX(p){
         +'<div class="psx-col-val" style="color:#4ade80">'+(high?high.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}):'—')+'</div>'
         +'<div class="psx-col-sub" style="color:#f87171">▼ '+(low?low.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}):'—')+'</div></div>'
       +'<div class="psx-col"><div class="psx-col-lbl">Prev Close</div><div class="psx-col-val">'+prev.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})+'</div><div class="psx-col-sub">PKR</div></div>'
-      +'<div class="psx-col"><div class="psx-col-lbl">Volume</div><div class="psx-col-val">'+volStr+'</div><div class="psx-col-sub">shares</div></div>'
+      +'<div class="psx-col"><div class="psx-col-lbl">Volume</div><div class="psx-col-val">'+volStr+'</div><div class="psx-col-sub">'+(d.volume==null?'not in source feed':'shares')+'</div></div>'
       +'<div class="psx-col"><div class="psx-col-lbl">Trading Date</div><div class="psx-col-val" style="font-size:14px">'+psxDate(d.tradingDate)+'</div>'
         +'<div class="psx-col-sub">'+(live?'Live · '+psxTime12(d.asOf):(d.final?'Final close':'Last captured '+psxTime12(d.asOf)))+'</div></div>'
     +'</div>'

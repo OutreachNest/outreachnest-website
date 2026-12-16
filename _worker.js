@@ -5026,26 +5026,55 @@ function psxHtmlToText(html) {
 }
 const psxNum = x => { const n = Number(String(x).replace(/,/g, '')); return isFinite(n) ? n : null; };
 const PSX_MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+// Direction of the KSE100 move from the page's own header ticker markup (icon class), used only when the table text carries no sign.
+function psxDirFromHtml(html) {
+  const h = String(html || ''), i = h.indexOf('topIndices__item__name">KSE100<');
+  if (i < 0) return null;
+  let seg = h.slice(i, i + 600); const e = seg.indexOf('topIndices__item__name', 40); if (e > 0) seg = seg.slice(0, e);
+  if (/down/i.test(seg)) return -1;
+  if (/\bup\b|up-dir/i.test(seg)) return 1;
+  return null;
+}
+function psxAsOf(txt) {
+  const m = /As of\s+([A-Za-z]{3,9})\s+(\d{1,2}),\s+(\d{4})\s+(\d{1,2}):(\d{2})\s*(AM|PM)/.exec(txt);
+  if (!m) return null;
+  const mon = PSX_MONTHS[m[1].slice(0, 3).toLowerCase()]; if (!mon) return null;
+  return { date: m[3] + '-' + String(mon).padStart(2, '0') + '-' + String(+m[2]).padStart(2, '0'), asOfMin: ((+m[4]) % 12 + (m[6].toUpperCase() === 'PM' ? 12 : 0)) * 60 + (+m[5]) };
+}
+// Two page layouts are understood; the first that yields a complete, KSE100-specific snapshot wins:
+//  (a) home-page detail block: price, change, "As of", HIGH, LOW, VOLUME, PREVIOUS CLOSE (richer, has volume)
+//  (b) /indices table row:     KSE100 | High | Low | Current | Change | % Change, with "As of" printed above the table (no volume; previous close = current - change)
 function psxParsePage(html) {
   const t = psxHtmlToText(html);
-  const out = { ok: false, error: null, state: null, snapshot: null };
+  const out = { ok: false, error: null, state: null, snapshot: null, mode: null };
   const sm = /REGULAR\s+STATE\s+([A-Za-z][A-Za-z -]{1,14}?)\s+TRADES/.exec(t);
   if (sm) out.state = sm[1].trim().toUpperCase();
   const top = /KSE100\s+([\d,]+\.\d+)\s+[-+−▲▼]?\s*([\d,]+\.\d+)\s+\(\s*[-+−]?[\d.]+%\s*\)/.exec(t);
   const d = /([\d,]+\.\d+)\s+[-+−▲▼]?\s*([\d,]+\.\d+)\s+\(\s*[-+−]?([\d.]+)%\s*\)\s+As of\s+([A-Za-z]{3,9})\s+(\d{1,2}),\s+(\d{4})\s+(\d{1,2}):(\d{2})\s*(AM|PM)\s+HIGH\s+([\d,]+\.\d+)\s+LOW\s+([\d,]+\.\d+)\s+VOLUME\s+([\d,]+)\s+(?:1-YEAR CHANGE\s+[-+−]?[\d.]+%\s+YTD CHANGE\s+[-+−]?[\d.]+%\s+)?PREVIOUS CLOSE\s+([\d,]+\.\d+)/.exec(t);
-  if (!top) { out.error = 'index-not-found'; return out; }
-  if (!d) { out.error = 'detail-not-found'; return out; }
-  const price = psxNum(d[1]);
-  if (Math.abs(price - psxNum(top[1])) > 0.011) { out.error = 'detail-is-not-kse100'; return out; }   // the detail block must belong to KSE100
-  const mon = PSX_MONTHS[d[4].slice(0, 3).toLowerCase()];
-  if (!mon) { out.error = 'bad-date'; return out; }
-  let hh = (+d[7]) % 12 + (d[9].toUpperCase() === 'PM' ? 12 : 0);
-  const date = d[6] + '-' + String(mon).padStart(2, '0') + '-' + String(+d[5]).padStart(2, '0');
-  const wk = /52-WEEK RANGE\s+([\d,]+\.\d+)\s*[—–-]\s*([\d,]+\.\d+)/.exec(t);
-  const prev = psxNum(d[13]);
-  out.snapshot = { date, asOfMin: hh * 60 + (+d[8]), price, prev, printedChange: psxNum(d[2]), high: psxNum(d[10]), low: psxNum(d[11]), volume: psxNum(d[12]),
-    wk52: wk ? [psxNum(wk[1]), psxNum(wk[2])] : null };
-  out.ok = true; return out;
+  if (d && top) {
+    const price = psxNum(d[1]);
+    if (Math.abs(price - psxNum(top[1])) > 0.011) { out.error = 'detail-is-not-kse100'; return out; }   // the detail block must belong to KSE100
+    const ao = psxAsOf('As of ' + d[4] + ' ' + d[5] + ', ' + d[6] + ' ' + d[7] + ':' + d[8] + ' ' + d[9]);
+    if (!ao) { out.error = 'bad-date'; return out; }
+    const wk = /52-WEEK RANGE\s+([\d,]+\.\d+)\s*[—–-]\s*([\d,]+\.\d+)/.exec(t);
+    out.snapshot = { date: ao.date, asOfMin: ao.asOfMin, price, prev: psxNum(d[13]), printedChange: psxNum(d[2]), high: psxNum(d[10]), low: psxNum(d[11]), volume: psxNum(d[12]), wk52: wk ? [psxNum(wk[1]), psxNum(wk[2])] : null };
+    out.ok = true; out.mode = 'detail'; return out;
+  }
+  const hdr = /Index\s+High\s+Low\s+Current\s+Change\s+%\s*Change/.exec(t);
+  if (hdr) {
+    const around = t.slice(Math.max(0, hdr.index - 400), hdr.index + 80);
+    const ao = psxAsOf(around);
+    const row = /KSE100\s+([\d,]+\.\d+)\s+([\d,]+\.\d+)\s+([\d,]+\.\d+)\s+([-+−▲▼]?)\s*([\d,]+\.\d+)\s+[-+−]?[\d.]+%/.exec(t.slice(hdr.index));
+    if (!ao) { out.error = 'asof-not-found'; return out; }
+    if (!row) { out.error = 'row-not-found'; return out; }
+    let dir = /^[-−▼]$/.test(row[4]) ? -1 : /^[+▲]$/.test(row[4]) ? 1 : psxDirFromHtml(html);
+    if (dir === null) { out.error = 'direction-unknown'; return out; }
+    const price = psxNum(row[3]), mag = psxNum(row[5]);
+    out.snapshot = { date: ao.date, asOfMin: ao.asOfMin, price, prev: Math.round((price - dir * mag) * 100) / 100, printedChange: mag, high: psxNum(row[1]), low: psxNum(row[2]), volume: null, wk52: null };
+    out.ok = true; out.mode = 'table'; return out;
+  }
+  out.error = top ? 'detail-not-found' : 'index-not-found';
+  return out;
 }
 // Strict validation: a snapshot that fails is never stored and never replaces valid data.
 function psxValidateSnapshot(s, nowMs) {
@@ -5056,7 +5085,7 @@ function psxValidateSnapshot(s, nowMs) {
   if (Math.abs(Math.abs(s.price - s.prev) - Math.abs(s.printedChange == null ? s.price - s.prev : s.printedChange)) > 0.06) return { ok: false, error: 'change-inconsistent' };
   if (!(typeof s.high === 'number' && typeof s.low === 'number' && s.high >= s.low && inr(s.high) && inr(s.low))) return { ok: false, error: 'bad-high-low' };
   if (s.price > s.high + 0.5 || s.price < s.low - 0.5) return { ok: false, error: 'price-outside-range' };
-  if (!(typeof s.volume === 'number' && isFinite(s.volume) && s.volume >= 0 && s.volume < 1e12)) return { ok: false, error: 'bad-volume' };
+  if (!(s.volume === null || (typeof s.volume === 'number' && isFinite(s.volume) && s.volume >= 0 && s.volume < 1e12))) return { ok: false, error: 'bad-volume' };   // null = this PSX page does not publish volume
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s.date || '') || !(s.asOfMin >= 0 && s.asOfMin < 1440)) return { ok: false, error: 'bad-date' };
   const today = psxPkt(nowMs).date;
   if (s.date > today) return { ok: false, error: 'future-date' };
@@ -5071,17 +5100,18 @@ function psxMergeSnapshot(state, snap, nowMs, ov, pstate) {
   const change = Math.round((snap.price - snap.prev) * 100) / 100;
   const sessionOver = snap.date < k.date || (snap.date === k.date && eff.state !== 'OPEN' && k.min >= psxLastCloseMin(snap.date, ov) && snap.asOfMin >= psxLastCloseMin(snap.date, ov) - 10);
   const rec = { date: snap.date, final: !!sessionOver && !(eff.state === 'OPEN' && snap.date === k.date), asOf: snap.date + 'T' + psxMinToHm(snap.asOfMin) + ':00+05:00',
-    price: snap.price, change, changePct: Math.round(change / snap.prev * 10000) / 100, prev: snap.prev, high: snap.high, low: snap.low, volume: Math.round(snap.volume),
+    price: snap.price, change, changePct: Math.round(change / snap.prev * 10000) / 100, prev: snap.prev, high: snap.high, low: snap.low, volume: snap.volume === null || snap.volume === undefined ? null : Math.round(snap.volume),
     wk52: snap.wk52 || null, fetchedAt: new Date(nowMs).toISOString() };
   if (latest && snap.date < latest.date) return { state: st, action: 'ignored:older-trading-date' };
   if (!latest || snap.date > latest.date) {
-    if (!(snap.volume > 0)) return { state: st, action: 'ignored:no-trading-yet' };      // a new date with zero volume is not a trading session
+    const traded = snap.volume > 0 || (snap.volume == null && (change !== 0 || snap.high !== snap.low));
+    if (!traded) return { state: st, action: 'ignored:no-trading-yet' };      // a new date with no volume/movement is not a trading session
     if (latest) { st.history = [latest].concat(st.history.filter(h => h.date !== latest.date)).slice(0, PSX_HISTORY_MAX); }
     st.latest = rec; return { state: st, action: 'stored:new-trading-date' };
   }
   if (latest.final && !rec.final) return { state: st, action: 'ignored:keep-final' };
   if (rec.asOf < latest.asOf) return { state: st, action: 'ignored:not-newer' };
-  if (rec.volume < latest.volume) return { state: st, action: 'ignored:volume-regressed' };
+  if (rec.volume !== null && latest.volume !== null && rec.volume < latest.volume) return { state: st, action: 'ignored:volume-regressed' };
   if (rec.asOf === latest.asOf && rec.final === latest.final) return { state: st, action: 'unchanged' };
   st.latest = rec; return { state: st, action: rec.final && !latest.final ? 'stored:finalised' : 'stored:updated' };
 }
@@ -5122,6 +5152,14 @@ async function psxRefresh(env, opts) {
   await kv.put('psx_session', JSON.stringify(st), { expirationTtl: 86400 * 400 });   // only valid data was merged; failure never clears stored sessions
   return result;
 }
+// Public, fixed-vocabulary error classification (no URLs, status numbers or exception text).
+function psxErrorKind(e) {
+  e = String(e || '');
+  if (/^http-4/.test(e)) return 'http-4xx'; if (/^http-5/.test(e)) return 'http-5xx'; if (/^http/.test(e)) return 'http';
+  if (e === 'network') return 'network'; if (/^invalid:/.test(e)) return 'invalid-data';
+  if (/^(index-not-found|detail-not-found|detail-is-not-kse100|asof-not-found|row-not-found|direction-unknown|bad-date)$/.test(e)) return 'parse:' + e;
+  return 'other';
+}
 function psxSessionPayload(st, nowMs, ov) {
   st = st || {};
   const eff = psxEffectiveStatus(nowMs, ov, st.pstate), l = st.latest || null, k = psxPkt(nowMs);
@@ -5137,7 +5175,8 @@ function psxSessionPayload(st, nowMs, ov) {
     history: (st.history || []).slice(0, 5).map(h => ({ tradingDate: h.date, final: !!h.final, price: h.price, change: h.change, changePct: h.changePct, high: h.high, low: h.low, volume: h.volume })),
     notice: 'KSE-100 results are keyed by the exchange trading date. When the market is closed the last completed session is shown unchanged; it is never reset at midnight and never labelled live. PSX data is delayed by about 5 minutes.',
     source: 'Pakistan Stock Exchange data portal (dps.psx.com.pk); hours from the PSX Designated Time Schedule',
-    health: { lastSuccess: (st.status && st.status.lastSuccess) || null, lastAttempt: (st.status && st.status.lastAttempt) || null, sourceError: st.status && st.status.error ? 'source temporarily unavailable' : null }
+    health: { lastSuccess: (st.status && st.status.lastSuccess) || null, lastAttempt: (st.status && st.status.lastAttempt) || null, sourceError: st.status && st.status.error ? 'source temporarily unavailable' : null,
+      errorKind: st.status && st.status.error ? psxErrorKind(st.status.error) : null, lastAction: (st.status && st.status.lastAction) || null }
   };
 }
 // ==== PSX_SESSION END ====

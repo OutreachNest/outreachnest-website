@@ -154,6 +154,48 @@ t('throttle: while closed one request per 15 minutes', await (async () => { cons
   t('Monday pre-open after the holiday: still the last real session, volume>0 required', S().latest.date === '2026-12-24');
   t('persistence layer: KV key psx_session holds latest + history, TTL-bound only by a 400-day expiry', typeof e2.LICENSE_KV.m.get('psx_session') === 'string');
 }
+// ── /indices table layout (no volume; previous close derived from current - change)
+const tpage = (o = {}) => {
+  const d = { asof: 'Dec 16, 2026 11:45 AM', high: '170,993.10', low: '170,173.37', cur: '170,839.49', chg: '675.97', cell: '', icon: 'icon-up-dir', ...o };
+  return `<html><body><div class="topIndices"><div class="topIndices__item__name">KSE100</div><div class="topIndices__item__val">${d.cur}</div><div class="topIndices__item__change"><i class="${d.icon}"></i> ${d.chg}</div><div class="topIndices__item__changep">(0.40%)</div></div>` +
+    `<div class="tab"><div>As of ${d.asof}</div></div><table><tr><th>Index</th><th>High</th><th>Low</th><th>Current</th><th>Change</th><th>% Change</th></tr>` +
+    (d.noKse ? '' : `<tr><td><a>KSE100</a></td><td>${d.high}</td><td>${d.low}</td><td>${d.cur}</td><td>${d.cell}${d.chg}</td><td>0.40%</td></tr>`) +
+    `<tr><td><a>KSE100PR</a></td><td>50,524.32</td><td>50,282.11</td><td>50,478.93</td><td>199.73</td><td>0.40%</td></tr></table></body></html>`;
+};
+{
+  const p = X.psxParsePage(tpage());
+  t('table layout: price, high, low, date, time parsed; volume is null (never invented)', p.ok && p.mode === 'table' && p.snapshot.price === 170839.49 && p.snapshot.high === 170993.10 && p.snapshot.low === 170173.37 && p.snapshot.date === '2026-12-16' && p.snapshot.asOfMin === 11 * 60 + 45 && p.snapshot.volume === null);
+  t('table layout: previous close = current - change on an up day (icon class) = 170,163.52', p.snapshot.prev === 170163.52 && X.psxValidateSnapshot(p.snapshot, NOW).ok);
+  const dn = X.psxParsePage(tpage({ icon: 'icon-down-dir', chg: '675.97' }));
+  t('table layout: down day detected from the page icon -> previous close above current', dn.ok && dn.snapshot.prev === 171515.46);
+  t('table layout: an explicit minus sign in the cell wins', X.psxParsePage(tpage({ cell: '-', icon: 'icon-up-dir' })).snapshot.prev === 171515.46);
+  t('table layout: unknown direction is rejected, never guessed', X.psxParsePage(tpage({ icon: 'icon-flat' })).error === 'direction-unknown');
+  t('table layout: missing "As of" -> rejected (a date is mandatory)', X.psxParsePage(tpage({ asof: '' }).replace('As of ', '')).error === 'asof-not-found');
+  t('table layout: KSE100PR / other indices are never mistaken for KSE100', X.psxParsePage(tpage({ noKse: true })).error === 'row-not-found');
+  t('PM time on the table page (3:30 PM = 15:30)', X.psxParsePage(tpage({ asof: 'Dec 16, 2026 3:30 PM' })).snapshot.asOfMin === 930);
+  const hb = X.psxParsePage(page({ topPrice: 170945.69 }) .replace('HIGH', 'HI'));
+  t('home page without the detail block reports detail-not-found (falls through to /indices)', hb.error === 'detail-not-found');
+}
+// fall-through: home page has no detail block, /indices has the table
+{
+  const e4 = { LICENSE_KV: new FakeKV() };
+  const f = net(u => u === 'https://dps.psx.com.pk/' ? ok(page().replace('HIGH', 'HI')) : ok(tpage()));
+  const r4 = await X.psxRefresh(e4, { fetchFn: f, nowMs: at('2026-12-16T11:50'), overrides: OV, force: true });
+  const s4 = JSON.parse(e4.LICENSE_KV.m.get('psx_session')), p4 = X.psxSessionPayload(s4, at('2026-12-16T11:51'), OV);
+  t('fall-through: table page is used; PSX market state from the home page is still honoured', r4.ok && f.calls.length === 2 && s4.pstate.value === 'OPEN' && p4.display.price === 170839.49 && p4.display.volume === null && p4.display.kind === 'live');
+  t('table-mode new trading date with no volume is accepted only with real movement', (() => {
+    const base = { latest: { date: '2026-12-15', final: true, asOf: '2026-12-15T15:30:00+05:00', price: 1e5, volume: 5 }, history: [] };
+    const moved = X.psxMergeSnapshot(base, { date: '2026-12-16', asOfMin: 600, price: 170839.49, prev: 169863.52, high: 170993.1, low: 170173.37, volume: null }, at('2026-12-16T10:05'), OV, null);
+    const flat = X.psxMergeSnapshot(base, { date: '2026-12-16', asOfMin: 560, price: 169863.52, prev: 169863.52, high: 169863.52, low: 169863.52, volume: null }, at('2026-12-16T09:21'), OV, null);
+    return moved.action === 'stored:new-trading-date' && flat.action === 'ignored:no-trading-yet' && flat.state.latest.date === '2026-12-15'; })());
+  const bad2 = { LICENSE_KV: new FakeKV() };
+  await X.psxRefresh(bad2, { fetchFn: net(() => ok('<html>x</html>')), nowMs: at('2026-12-16T11:50'), overrides: OV, force: true });
+  const hh = X.psxSessionPayload(JSON.parse(bad2.LICENSE_KV.m.get('psx_session')), at('2026-12-16T11:51'), OV).health;
+  t('public health exposes only a fixed-vocabulary error kind (no URL / numbers / exception text)', hh.errorKind === 'parse:index-not-found' && !/\d|http|dps/.test(hh.errorKind));
+  const e5 = { LICENSE_KV: new FakeKV() };
+  await X.psxRefresh(e5, { fetchFn: net(() => ({ ok: false, status: 403 })), nowMs: at('2026-12-16T11:50'), overrides: OV, force: true });
+  t('HTTP failures are reported as http-4xx / http-5xx only', X.psxSessionPayload(JSON.parse(e5.LICENSE_KV.m.get('psx_session')), at('2026-12-16T11:51'), OV).health.errorKind === 'http-4xx');
+}
 // ── route (same-origin, KV read; refresh through the injected page fetch)
 {
   const Worker = (await import(process.env.PATCHED_WORKER)).default, O = 'https://getoutreachnest.com';

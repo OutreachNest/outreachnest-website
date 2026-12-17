@@ -41,4 +41,5 @@ node test_solar_editor_browser.mjs   # real headless Chrome; exits non-zero (SKI
 node test_fuel_effective_guard.mjs
 node test_ogra_monitor.mjs
 node test_security_hardening.mjs
+node test_databank_data.mjs
 echo "ALL SUITES PASSED"

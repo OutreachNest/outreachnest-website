@@ -2063,6 +2063,12 @@ const __siteWorker = {
     }
 
     // Databank config API — save/load settings server-side via KV
+    // GET /api/databank-data — Data Bank rows from the "Getoutreachnest Finder" Google Sheet (shared "anyone with the link can view").
+    // Replaces the retired api.getoutreachnest.com endpoint. Only the four niche tabs are served; edge-cached 5 min; read-only.
+    if (url.pathname === "/api/databank-data" && request.method === "GET") {
+      return await databankData(request, ctx);
+    }
+
     // GET /api/databank-config — returns current config JSON
     if (url.pathname === "/api/databank-config" && request.method === "GET") {
       try {
@@ -6201,6 +6207,54 @@ function kse30SessionPayload(st, nowMs, ov, pstate) {
   return p;
 }
 // ==== KSE30_SESSION END ====
+
+// ==== DATABANK_DATA BEGIN ====
+const DB_SHEET_ID = '1K6fgKlTO3gxrc6G1id9OVQv8MCglgbiQ2vIxCnIEYZo';
+const DB_TABS = ['Solar Sites', 'Electrical Contractors', 'Industrial Automation', 'Electronics Repair'];
+function dbParseCsv(t) {
+  const rows = []; let row = [], f = '', q = false;
+  for (let i = 0, n = t.length; i < n; i++) {
+    const c = t.charCodeAt(i);
+    if (q) { if (c === 34) { if (t.charCodeAt(i + 1) === 34) { f += '"'; i++; } else q = false; } else f += t[i]; }
+    else if (c === 34) q = true;
+    else if (c === 44) { row.push(f); f = ''; }
+    else if (c === 10) { row.push(f); rows.push(row); row = []; f = ''; }
+    else if (c !== 13) f += t[i];
+  }
+  if (f !== '' || row.length) { row.push(f); rows.push(row); }
+  return rows;
+}
+function dbRowsToObjects(csv) {
+  const rows = dbParseCsv(csv); if (!rows.length) return [];
+  const head = rows[0].map((h) => String(h).trim()), out = [];
+  for (let r = 1; r < rows.length; r++) {
+    const o = {}; let any = false;
+    for (let c = 0; c < head.length; c++) { if (!head[c]) continue; const v = rows[r][c] === undefined ? '' : rows[r][c]; if (v !== '') any = true; o[head[c]] = v; }
+    if (any) out.push(o);
+  }
+  return out;
+}
+async function databankData(request, ctx) {
+  const H = { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=60', 'Access-Control-Allow-Origin': '*' };
+  const key = new Request('https://getoutreachnest.com/__cache/databank-data-v1');
+  try { const hit = await caches.default.match(key); if (hit) return hit; } catch (e) {}
+  try {
+    const parts = await Promise.all(DB_TABS.map(async (tab) => {
+      const r = await fetch('https://docs.google.com/spreadsheets/d/' + DB_SHEET_ID + '/gviz/tq?tqx=out:csv&sheet=' + encodeURIComponent(tab), { headers: { 'Accept': 'text/csv' } });
+      if (!r.ok) throw new Error(tab + ': HTTP ' + r.status);
+      const t = await r.text();
+      if (/^\s*<(!doctype|html)/i.test(t)) throw new Error(tab + ': not CSV');
+      return [tab, dbRowsToObjects(t)];
+    }));
+    const body = {}; for (const [tab, rows] of parts) body[tab] = rows;
+    const resp = new Response(JSON.stringify(body), { status: 200, headers: Object.assign({}, H, { 'Cache-Control': 'public, max-age=300' }) });
+    try { ctx.waitUntil(caches.default.put(key, resp.clone())); } catch (e) {}
+    return resp;
+  } catch (e) {
+    return new Response(JSON.stringify({ error: 'Data Bank source unavailable', detail: String(e && e.message || e).slice(0, 120) }), { status: 502, headers: Object.assign({}, H, { 'Cache-Control': 'no-store' }) });
+  }
+}
+// ==== DATABANK_DATA END ====
 
 // ==== SECURITY_HEADERS BEGIN ====
 // Conservative response headers added to every response that does not already set them (no CSP: pages rely on inline scripts + third-party widgets).

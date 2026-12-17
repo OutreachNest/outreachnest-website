@@ -159,7 +159,7 @@ input:checked + .slider:before { transform: translateX(18px); }
     <div class="sub">Cloudflare Worker URL that proxies Google Sheets data</div>
     <div class="form-group" style="max-width:500px;">
       <label>Worker API URL</label>
-      <input type="url" id="api-url" value="https://api.getoutreachnest.com">
+      <input type="text" id="api-url" value="/api/databank-data">
     </div>
     <div style="margin-top:14px;display:flex;gap:8px;">
       <button class="btn btn-primary btn-sm" onclick="saveApiUrl()">Save URL</button>
@@ -218,7 +218,7 @@ function checkAdminAuth() {
 
 // ─── INIT ─────────────────────────────────────────────────
 async function initAdmin() {
-  const apiUrl = localStorage.getItem("on_api_url") || "https://api.getoutreachnest.com";
+  const apiUrl = (function(v){return (!v||/api\.getoutreachnest\.com/.test(v))?"/api/databank-data":v;})(localStorage.getItem("on_api_url"));
   document.getElementById("api-url").value = apiUrl;
   await loadNiches(apiUrl);
   buildColToggles();
@@ -247,7 +247,7 @@ async function doSync() {
   res.textContent = "Connecting to API...";
 
   try {
-    const apiUrl = localStorage.getItem("on_api_url") || "https://api.getoutreachnest.com";
+    const apiUrl = (function(v){return (!v||/api\.getoutreachnest\.com/.test(v))?"/api/databank-data":v;})(localStorage.getItem("on_api_url"));
     const resp = await fetch(apiUrl + "?t=" + Date.now(), { cache: "no-store" });
     if (!resp.ok) throw new Error("HTTP " + resp.status);
     const json = await resp.json();

@@ -40,4 +40,5 @@ node test_verifier_helper.mjs
 node test_solar_editor_browser.mjs   # real headless Chrome; exits non-zero (SKIPPED) if Playwright/Chrome/openssl are missing, unless ALLOW_BROWSER_SKIP=1
 node test_fuel_effective_guard.mjs
 node test_ogra_monitor.mjs
+node test_security_hardening.mjs
 echo "ALL SUITES PASSED"

@@ -12,3 +12,7 @@ node_modules
 backups
 functions
 tests_price_ext
+.git
+.gitignore
+.assetsignore
+make_verifier_record.mjs

@@ -1956,7 +1956,7 @@ export class SvLimiter {
 }
 // ==== SOLAR_VERIFIER END ====
 
-export default {
+const __siteWorker = {
   async fetch(request, env, ctx) {
     // ── Load secrets from Cloudflare Secrets bindings ──────────────────────
     // These are never hard-coded here; set them in the Cloudflare dashboard
@@ -2104,8 +2104,12 @@ export default {
         // Default hash = SHA256("password")
         const DEFAULT_ADMIN_HASH = "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8";
         const token = request.headers.get("X-Admin-Token") || "";
-        let storedHash = DEFAULT_ADMIN_HASH;
-        try { storedHash = await env.LICENSE_KV.get("databank_admin_hash") || DEFAULT_ADMIN_HASH; } catch(e) {}
+        let storedHash = null;
+        try { storedHash = await env.LICENSE_KV.get("databank_admin_hash"); } catch(e) {}
+        // SECURITY: the former built-in default password is gone. With no stored hash (or the old default hash) writes are refused.
+        if (!storedHash || storedHash === DEFAULT_ADMIN_HASH) {
+          return new Response('{"error":"Data Bank admin password is not set. Sign in at /admin, then set it with POST /api/databank-change-password."}', { status: 403, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+        }
         const enc = new TextEncoder().encode(token);
         const buf = await crypto.subtle.digest("SHA-256", enc);
         const hash = Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("");
@@ -2125,13 +2129,19 @@ export default {
         const body = await request.json();
         const DEFAULT_ADMIN_HASH = "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8";
         const currentToken = request.headers.get("X-Admin-Token") || "";
-        let storedHash = DEFAULT_ADMIN_HASH;
-        try { storedHash = await env.LICENSE_KV.get("databank_admin_hash") || DEFAULT_ADMIN_HASH; } catch(e) {}
-        const enc = new TextEncoder().encode(currentToken);
-        const buf = await crypto.subtle.digest("SHA-256", enc);
-        const hash = Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("");
-        if (hash !== storedHash) {
-          return new Response('{"error":"Current password is incorrect"}', { status: 401, headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } });
+        let storedHash = null;
+        try { storedHash = await env.LICENSE_KV.get("databank_admin_hash"); } catch(e) {}
+        if (!storedHash || storedHash === DEFAULT_ADMIN_HASH) {
+          // No real password yet: only the signed-in site admin (existing /admin session) may set the first one.
+          const denied = await requireFuelAdmin(request, url);
+          if (denied) return denied;
+        } else {
+          const enc = new TextEncoder().encode(currentToken);
+          const buf = await crypto.subtle.digest("SHA-256", enc);
+          const hash = Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("");
+          if (hash !== storedHash) {
+            return new Response('{"error":"Current password is incorrect"}', { status: 401, headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } });
+          }
         }
         const newPass = (body.newPassword || "").trim();
         if (newPass.length < 6) {
@@ -2140,6 +2150,9 @@ export default {
         const newEnc = new TextEncoder().encode(newPass);
         const newBuf = await crypto.subtle.digest("SHA-256", newEnc);
         const newHash = Array.from(new Uint8Array(newBuf)).map(b=>b.toString(16).padStart(2,"0")).join("");
+        if (newHash === DEFAULT_ADMIN_HASH) {
+          return new Response('{"error":"Choose a different password."}', { status: 400, headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } });
+        }
         await env.LICENSE_KV.put("databank_admin_hash", newHash);
         return new Response('{"ok":true}', { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } });
       } catch(e) {
@@ -6188,3 +6201,26 @@ function kse30SessionPayload(st, nowMs, ov, pstate) {
   return p;
 }
 // ==== KSE30_SESSION END ====
+
+// ==== SECURITY_HEADERS BEGIN ====
+// Conservative response headers added to every response that does not already set them (no CSP: pages rely on inline scripts + third-party widgets).
+const SEC_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Strict-Transport-Security': 'max-age=15552000',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()'
+};
+function withSecurityHeaders(resp) {
+  try {
+    if (!resp || resp.status === 101 || resp.webSocket) return resp;
+    const r = new Response(resp.body, resp);
+    for (const k in SEC_HEADERS) if (!r.headers.has(k)) r.headers.set(k, SEC_HEADERS[k]);
+    return r;
+  } catch (e) { return resp; }
+}
+export default {
+  async fetch(request, env, ctx) { return withSecurityHeaders(await __siteWorker.fetch(request, env, ctx)); },
+  scheduled(event, env, ctx) { return __siteWorker.scheduled(event, env, ctx); }
+};
+// ==== SECURITY_HEADERS END ====

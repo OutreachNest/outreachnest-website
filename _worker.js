@@ -1550,6 +1550,10 @@ const SV_SESSION_MS = 2 * 60 * 60 * 1000;               // 2 h absolute, no slid
 const SV_ROLES = { solar_admin: ['solar:update', 'solar:delete'], solar_editor: ['solar:update'] };
 const SV_CATEGORIES = ['Panels', 'Inverters', 'Batteries'];
 const SV_UNITS = ['per panel', 'per unit'];
+// Phase 1B: full evidence-record mode (optional extension of solar-upsert; legacy 4-field mode unchanged)
+const SV_GST = ['inclusive', 'exclusive', 'unknown'];
+const SV_REC_FIELDS = ['brand', 'model', 'specs', 'source', 'sourceCount', 'lastVerified', 'status', 'gstTreatment'];
+const SV_MAX_AGE_DAYS = 14;                              // a record entered as verified must be re-verified within the board's 14-day window
 const SV_PBKDF2_MIN = 10000, SV_PBKDF2_MAX = 100000;     // 100,000 = Workers PBKDF2 ceiling (Not yet verified live)
 const SV_LOGIN_LIMIT_ID = 5, SV_LOGIN_LIMIT_IP = 10, SV_LOGIN_TTL = 900;   // login attempts per 15 min, reserved BEFORE the password is checked
 const SV_WRITE_LIMIT_ID = 30, SV_WRITE_LIMIT_IP = 60, SV_WRITE_TTL = 60;   // write requests per fixed 60 s window
@@ -1726,9 +1730,30 @@ function svNormName(raw) {
   if (/^[=+\-@]/.test(n)) return null;                      // spreadsheet formula injection
   return n;
 }
+function svText(raw, max) {
+  if (typeof raw !== 'string') return null;
+  if (SV_CTRL.test(raw) || SV_INVISIBLE.test(raw)) return null;
+  const n = raw.normalize('NFC').trim().replace(/\s+/g, ' ');
+  const len = [...n].length;
+  if (len < 1 || len > max) return null;
+  if (!SV_NAME_OK.test(n)) return null;
+  if (/^[=+\-@]/.test(n)) return null;
+  return n;
+}
+function svPktDay(ms) { return Math.floor((ms + 5 * 3600000) / 86400000); }
+function svIsoDay(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(typeof iso === 'string' ? iso : '');
+  if (!m) return null;
+  const t = Date.UTC(+m[1], +m[2] - 1, +m[3]), d = new Date(t);
+  if (d.getUTCFullYear() !== +m[1] || d.getUTCMonth() !== +m[2] - 1 || d.getUTCDate() !== +m[3]) return null;
+  return Math.floor(t / 86400000);
+}
 function svValidate(op, body) {
-  const allowed = op === 'solar-upsert' ? ['category', 'name', 'price', 'unit'] : ['category', 'name'];
-  for (const k of allowed) if (!Object.prototype.hasOwnProperty.call(body, k)) return { err: ['missing_field', 400] };
+  const base = op === 'solar-upsert' ? ['category', 'name', 'price', 'unit'] : ['category', 'name'];
+  const full = op === 'solar-upsert' && Object.prototype.hasOwnProperty.call(body, 'brand');
+  const allowed = full ? base.concat(SV_REC_FIELDS) : base;
+  const need = allowed;
+  for (const k of need) if (!Object.prototype.hasOwnProperty.call(body, k)) return { err: ['missing_field', 400] };
   for (const k of Object.keys(body)) if (allowed.indexOf(k) < 0) return { err: ['unexpected_field', 400] };
   if (typeof body.category !== 'string' || SV_CATEGORIES.indexOf(body.category) < 0) return { err: ['bad_category', 400] };
   const name = svNormName(body.name);
@@ -1739,6 +1764,23 @@ function svValidate(op, body) {
     if (typeof p !== 'number' || !isFinite(p) || p < 1 || p > 10000000 || Math.round(p * 100) / 100 !== p) return { err: ['bad_price', 400] };
     if (typeof body.unit !== 'string' || SV_UNITS.indexOf(body.unit) < 0) return { err: ['bad_unit', 400] };
     v.price = p; v.unit = body.unit;
+    if (full) {
+      const brand = svText(body.brand, 50), model = svText(body.model, 80), specs = svText(body.specs, 120), source = svText(body.source, 160);
+      if (brand === null) return { err: ['bad_brand', 400] };
+      if (model === null) return { err: ['bad_model', 400] };
+      if (specs === null) return { err: ['bad_specs', 400] };
+      if (source === null) return { err: ['bad_source', 400] };
+      const sc = body.sourceCount;
+      if (typeof sc !== 'number' || !Number.isInteger(sc) || sc < 1 || sc > 5) return { err: ['bad_source_count', 400] };
+      const day = svIsoDay(body.lastVerified);
+      if (day === null) return { err: ['bad_last_verified', 400] };
+      const age = svPktDay(Date.now()) - day;
+      if (age < 0) return { err: ['future_last_verified', 400] };
+      if (age > SV_MAX_AGE_DAYS) return { err: ['stale_last_verified', 400] };
+      if (body.status !== 'verified') return { err: ['bad_status', 400] };           // incomplete/unverified records are never written through this route
+      if (typeof body.gstTreatment !== 'string' || SV_GST.indexOf(body.gstTreatment) < 0) return { err: ['bad_gst_treatment', 400] };
+      Object.assign(v, { brand, model, specs, source, sourceCount: sc, lastVerified: body.lastVerified, status: 'verified', gstTreatment: body.gstTreatment });
+    }
   }
   return { value: v };
 }
@@ -1797,7 +1839,7 @@ async function svHandleWrite(op, request, url, env) {
 
   const keyHash = await svSha256Hex(hd.key);
   const idemRef = keyHash.slice(0, 12);
-  const payloadHash = await svSha256Hex(JSON.stringify({ op, category: v.category, name: v.name, price: op === 'solar-upsert' ? v.price : null, unit: op === 'solar-upsert' ? v.unit : null }));
+  const payloadHash = await svSha256Hex(JSON.stringify({ op, category: v.category, name: v.name, price: op === 'solar-upsert' ? v.price : null, unit: op === 'solar-upsert' ? v.unit : null, rec: v.brand ? [v.brand, v.model, v.specs, v.source, v.sourceCount, v.lastVerified, v.status, v.gstTreatment] : null }));
   const idemKey = `solar_idem:${verifier.id}:${keyHash}`;
 
   // Idempotency reservation: best-effort (KV has no compare-and-set); real safety is the idempotent Apps Script upsert.
@@ -1818,6 +1860,7 @@ async function svHandleWrite(op, request, url, env) {
   const rec = { ts: nowIso, verifierId: verifier.id, verifierName: verifier.name, op, category: v.category, name: v.name,
     prevPrice: null, prevLookup: 'pending', newPrice: op === 'solar-upsert' ? v.price : null, unit: op === 'solar-upsert' ? v.unit : null,
     idemRef, payloadHash, outcome: 'pending', upstreamStatus: null };
+  if (v.brand) Object.assign(rec, { brand: v.brand, model: v.model, specs: v.specs, source: v.source, sourceCount: v.sourceCount, lastVerified: v.lastVerified, status: v.status, gstTreatment: v.gstTreatment });
   try { await svAuditPut(env, auditKey, rec); }
   catch (e) { try { await env.LICENSE_KV.delete(idemKey); } catch (e2) {} return svErr(503, 'audit_unavailable'); }
   // Previous price (read-only GET, bounded); recorded in the final audit record. Failure never blocks the edit.
@@ -1827,6 +1870,7 @@ async function svHandleWrite(op, request, url, env) {
   // Upstream call (shape unchanged: {secret, action, category, name, price, unit}).
   const payload = { secret: env.FUEL_API_SECRET, action: op, category: v.category, name: v.name };
   if (op === 'solar-upsert') { payload.price = v.price; payload.unit = v.unit; }
+  if (op === 'solar-upsert' && v.brand) Object.assign(payload, { brand: v.brand, model: v.model, specs: v.specs, source: v.source, sourceCount: v.sourceCount, lastVerified: v.lastVerified, status: v.status, gstTreatment: v.gstTreatment, verifiedBy: verifier.name });   // verifiedBy is always the logged-in account, never client-supplied
   let shData;
   try {
     const shResp = await fetch(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(SV_UPSTREAM_TIMEOUT_MS) });

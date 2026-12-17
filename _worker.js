@@ -1495,7 +1495,7 @@ function finalizeFuelMeta(t) {
       ...(f === 'lpg' ? { reference: rm.reference || t.lpgRef || null } : {}),
     };
     if ((f === 'petrol' || f === 'diesel') && meta[f].source === FUEL_OGRA_SOURCE) {
-      const n = FUEL_OGRA_NOTICES.find((x) => x.effective === meta[f].effective && x[f] === t[f]);
+      const n = FUEL_OGRA_NOTICES.concat(FUEL_DYNAMIC_NOTICES).find((x) => x.effective === meta[f].effective && x[f] === t[f]);
       if (n) { meta[f].reference = n.ref; meta[f].sourceUrl = n.url; }
     }
   }
@@ -2985,7 +2985,9 @@ export default {
       } catch (e) { return pxJson({ ok: false, error: 'Invalid request' }, 400); }
     }
 
+    { const _ogm = await ogmRoute(request, url, env, ctx); if (_ogm) return _ogm; }   // OGRA monitor routes (/ogra-monitor, /api/ogra-monitor*)
     if (url.pathname === "/api/fuel" && request.method === "GET") {
+      await ogmLoadNotices(env);
       const fuelRef = request.headers.get('Referer') || '';
       if (!fuelRef.startsWith(url.origin)) {
         return new Response('{"error":"forbidden"}', { status:403, headers:{'Content-Type':'application/json'} });
@@ -3967,6 +3969,8 @@ export default {
     ctx.waitUntil(psxRefresh(env).catch(e => console.error('[psx] cron error:', e && e.message)));
     // KSE-30 session store — own key, own parser; failures only log.
     ctx.waitUntil(kse30Refresh(env).catch(e => console.error('[kse30] cron error:', e && e.message)));
+    // OGRA notification monitor: detects/validates official notices and alerts the owner; never publishes a price by itself.
+    ctx.waitUntil(ogmRun(env).catch(e => console.error('[ogm] cron error:', e && e.message)));
   },
 };
 
@@ -4281,7 +4285,7 @@ const FUEL_OGRA_SOURCE = 'ogra.org.pk';
 function fuelPktToday(nowMs) { return new Date((nowMs === undefined ? Date.now() : nowMs) + 5 * 3600000).toISOString().slice(0, 10); }
 function fuelOgraNotice(todayIso) {
   let best = null;
-  for (const n of FUEL_OGRA_NOTICES) if (n.effective <= todayIso && (!best || n.effective > best.effective)) best = n;
+  for (const n of FUEL_OGRA_NOTICES.concat(FUEL_DYNAMIC_NOTICES)) if (n.effective <= todayIso && (!best || n.effective > best.effective)) best = n;
   return best;
 }
 function fuelNormEffective(v) {            // any ISO date or Date.toString() -> YYYY-MM-DD (PKT) or ''
@@ -4318,6 +4322,7 @@ async function fuelFlag(env, o) {
 }
 // Returns the (possibly corrected) record to publish, or null = do not write anything this run.
 async function fuelApplyEffectiveGuard(result, env, nowMs) {
+  await ogmLoadNotices(env);
   const today = fuelPktToday(nowMs);
   const stored = await fuelStoredLatest(env);
   const eq = (a, b) => typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) < 0.005;
@@ -4348,6 +4353,481 @@ async function fuelApplyEffectiveGuard(result, env, nowMs) {
   return result;
 }
 // ==== FUEL_EFFECTIVE_GUARD END ====
+
+// ==== OGRA_MONITOR BEGIN — automated detection of official OGRA petrol/HSD notifications (added 17 Dec 2026) ====
+// Purpose: remove the manual code-ledger dependency. Hourly (existing cron) the Worker reads OGRA's own press-release listing, downloads
+// NEW "Fuel Prices" PDFs from www.ogra.org.pk only, extracts the notice text (never executes PDF content), validates it and raises a
+// PENDING OWNER APPROVAL alert. NOTHING reaches production prices without an owner approval; an approved notice joins the code ledger
+// (FUEL_OGRA_NOTICES) as a dynamic ledger entry and is published by the existing, incident-proven fuel path on its EFFECTIVE date.
+// Dates are kept apart: issued (dateline) / effective (table header "New (dd-Mon-yy)") / detectedAt (this Worker's clock). The current date
+// is never used as an effective date. Aggregators are never consulted here.
+// KV keys (all under ogm:): state, doc:<id>, notices, log. Nothing here touches Phase A, the Durable Object limiter or verifier auth.
+let FUEL_DYNAMIC_NOTICES = [];
+let _ogmNoticesAt = 0, _ogmNoticesKv = null;
+const OGM_LISTING_URL = 'https://www.ogra.org.pk/press-releases-2';
+const OGM_HOST = 'www.ogra.org.pk';
+const OGM_UA = 'OutreachNest-OGRA-Monitor/1.0 (+https://getoutreachnest.com)';
+const OGM_MAX_PDF = 3000000;
+const OGM_LOG_MAX = 300;
+const OGM_REVIEW_URL = 'https://getoutreachnest.com/ogra-monitor';
+const OGM_MON = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+
+// ── PDF text extraction (pure; Flate + ToUnicode only; anything unexpected => uncertain=true => manual review) ──
+async function ogInflate(u8) {
+  let e = u8.length; while (e > 0 && (u8[e - 1] === 10 || u8[e - 1] === 13)) e--;
+  const ds = new DecompressionStream('deflate');
+  const ab = await new Response(new Blob([u8.subarray(0, e)]).stream().pipeThrough(ds)).arrayBuffer();
+  return new TextDecoder('latin1').decode(new Uint8Array(ab));
+}
+function ogHexToStr(h) {
+  h = h.replace(/\s+/g, ''); if (h.length % 2) h += '0';
+  let o = ''; for (let i = 0; i < h.length; i += 4) o += String.fromCharCode(parseInt(h.substr(i, 4).padEnd(4, '0'), 16));
+  return o;
+}
+function ogParseCMap(t) {
+  const map = new Map(); let m, wide = false;
+  const bc = /beginbfchar([\s\S]*?)endbfchar/g;
+  while ((m = bc.exec(t))) { const p = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g; let q; while ((q = p.exec(m[1]))) { const k = parseInt(q[1], 16); if (k > 255) wide = true; map.set(k, ogHexToStr(q[2])); } }
+  const br = /beginbfrange([\s\S]*?)endbfrange/g;
+  while ((m = br.exec(t))) {
+    const p = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(\[[^\]]*\]|<[0-9A-Fa-f]+>)/g; let q;
+    while ((q = p.exec(m[1]))) {
+      const lo = parseInt(q[1], 16), hi = parseInt(q[2], 16); if (hi - lo > 65535) continue; if (hi > 255) wide = true;
+      if (q[3][0] === '[') { const it = [...q[3].matchAll(/<([0-9A-Fa-f]+)>/g)]; for (let i = 0; i <= hi - lo && i < it.length; i++) map.set(lo + i, ogHexToStr(it[i][1])); }
+      else { const b = ogHexToStr(q[3].slice(1, -1)); for (let c = lo; c <= hi; c++) map.set(c, b.slice(0, -1) + String.fromCharCode(b.charCodeAt(b.length - 1) + (c - lo))); }
+    }
+  }
+  map.wide = wide || /<0000>\s*<FFFF>/i.test(t);
+  return map;
+}
+// Returns { lines:[string], uncertain:boolean, reason:string }. Lines are rebuilt from text positions (top to bottom, left to right).
+// CPU-lean by design (Workers Free plan = 10 ms): the file is scanned as BYTES (never decoded whole), only the page content streams and the
+// ToUnicode CMaps they need are inflated, and reading stops at the first page that yields a complete notice table.
+const OG_B = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
+const OG_STREAM = OG_B('stream'), OG_ENDSTREAM = OG_B('endstream');
+function ogFind(buf, pat, from, to) {
+  let i = from; const f = pat[0], end = to === undefined ? buf.length : to;
+  while ((i = buf.indexOf(f, i)) >= 0 && i < end) { let k = 1; while (k < pat.length && buf[i + k] === pat[k]) k++; if (k === pat.length) return i; i++; }
+  return -1;
+}
+async function ogPdfLines(buf, limits) {
+  const L = Object.assign({ maxBytes: OGM_MAX_PDF, maxStream: 400000, maxStreams: 600 }, limits || {});
+  if (!buf || buf.length < 8 || buf.length > L.maxBytes) return { lines: [], uncertain: true, reason: 'size' };
+  const dec = (a, b) => new TextDecoder('latin1').decode(buf.subarray(Math.max(0, a), b));
+  if (dec(0, 5) !== '%PDF-') return { lines: [], uncertain: true, reason: 'not_pdf' };
+  if (/\/Encrypt\b/.test(dec(buf.length - 3000, buf.length))) return { lines: [], uncertain: true, reason: 'encrypted' };
+  // 1. every stream: object number, dict, data range (fonts/images are recognised by their dict and never touched)
+  const streams = new Map(); let p = 0, guard = 0, uncertain = false, reason = '';
+  while ((p = ogFind(buf, OG_STREAM, p)) >= 0 && guard++ < L.maxStreams) {
+    if (p >= 3 && buf[p - 3] === 101 && buf[p - 2] === 110 && buf[p - 1] === 100) { p += 6; continue; }   // "endstream"
+    const head = dec(p - 600, p), oi = head.lastIndexOf(' obj'); if (oi < 0) { p += 6; continue; }
+    const nm = /(\d+) \d+$/.exec(head.slice(0, oi)); const dict = head.slice(oi + 4);
+    let ds = p + 6; if (buf[ds] === 13) ds++; if (buf[ds] === 10) ds++;
+    const lm = /\/Length\s+(\d+)(?!\s+\d+\s+R)/.exec(dict);
+    let de = lm ? ds + (+lm[1]) : -1;
+    if (de < 0 || ogFind(buf, OG_ENDSTREAM, de, de + 12) < 0) de = ogFind(buf, OG_ENDSTREAM, ds);
+    if (de < 0) break;
+    p = de;
+    if (!nm || /\/Length1\b|\/Subtype\s*\/Image|\/Type\s*\/XObject|\/FontFile/.test(dict) || de - ds > L.maxStream) continue;
+    streams.set(+nm[1], { ds, de, flate: /\/FlateDecode/.test(dict), other: /\/Filter/.test(dict) && !/\/FlateDecode/.test(dict) });
+  }
+  // 2. page content order, font resources and font -> ToUnicode links (small windows around the keywords)
+  const KW = (word, fn) => { const w = OG_B(word); let q = 0, g = 0; while ((q = ogFind(buf, w, q)) >= 0 && g++ < 400) { fn(q); q += w.length; } };
+  const contents = [], fontNames = new Map(), fontToU = new Map();
+  KW('/Contents', (q) => { const m = /^\/Contents\s*(?:(\d+)\s+\d+\s+R|\[([^\]]*)\])/.exec(dec(q, q + 120)); if (m) { if (m[1]) contents.push(+m[1]); else for (const x of m[2].matchAll(/(\d+)\s+\d+\s+R/g)) contents.push(+x[1]); } });
+  KW('/Font', (q) => { const m = /^\/Font\s*<<([^>]*)>>/.exec(dec(q, q + 300)); if (m) for (const x of m[1].matchAll(/\/(\w+)\s+(\d+)\s+\d+\s+R/g)) fontNames.set(x[1], +x[2]); });
+  KW('/ToUnicode', (q) => {
+    const m = /^\/ToUnicode\s+(\d+)\s+\d+\s+R/.exec(dec(q, q + 40)); if (!m) return;
+    const back = dec(q - 1500, q), oi = back.lastIndexOf(' obj'); const nm = oi >= 0 ? /(\d+) \d+$/.exec(back.slice(0, oi)) : null; if (nm) fontToU.set(+nm[1], +m[1]);
+  });
+  // 3. inflate only the CMaps the text fonts reference, then the content streams in page order until a notice table is complete
+  const cmaps = new Map();
+  const inflate = async (n) => { const st = streams.get(n); if (!st) return null; if (st.other) { uncertain = true; reason = 'unsupported_filter'; return null; } try { return st.flate ? await ogInflate(buf.subarray(st.ds, st.de)) : dec(st.ds, st.de); } catch (e) { uncertain = true; reason = 'inflate_failed'; return null; } };
+  for (const n of new Set(fontToU.values())) { const t = await inflate(n); if (t && t.indexOf('beginbf') >= 0) cmaps.set(n, ogParseCMap(t)); }
+  const order = contents.length ? contents : [...streams.keys()].filter((n) => !cmaps.has(n));
+  const runs = []; let pageNo = 0, lastLines = [];
+  const tok = /\/(\w+)\s+[-\d.]+\s+Tf|([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+Tm|([-\d.]+)\s+([-\d.]+)\s+T[dD]|\[((?:[^\]\\]|\\.)*)\]\s*TJ|<([0-9A-Fa-f\s]*)>\s*Tj|\(((?:[^)\\]|\\.)*)\)\s*Tj/g;
+  for (const n of order) {
+    const c = await inflate(n); if (!c || c.indexOf('BT') < 0) continue;
+    pageNo++; let font = null, x = 0, y = 0, lx = 0, ly = 0;
+    const cmM = c.slice(0, 600).match(/(?:^|\s)(-?[\d.]+) (-?[\d.]+) (-?[\d.]+) (-?[\d.]+) (-?[\d.]+) (-?[\d.]+) cm\b/);
+    const sa = cmM ? Math.sign(+cmM[1]) || 1 : 1, sd = cmM ? Math.sign(+cmM[4]) || 1 : 1;
+    let bp = 0;
+    while ((bp = c.indexOf('BT', bp)) >= 0) {
+      const ep = c.indexOf('ET', bp + 2); if (ep < 0) break;
+      const seg = c.slice(bp + 2, ep); bp = ep + 2; x = lx = 0; y = ly = 0; tok.lastIndex = 0; let k;
+      while ((k = tok.exec(seg))) {
+        if (k[1] !== undefined) { font = k[1]; continue; }
+        if (k[7] !== undefined) { x = lx = +k[6]; y = ly = +k[7]; continue; }
+        if (k[8] !== undefined) { lx += +k[8]; ly += +k[9]; x = lx; y = ly; continue; }
+        const cm = cmaps.get(fontToU.get(fontNames.get(font))); const w = cm && cm.wide ? 4 : 2;
+        const hex = (h) => {
+          h = h.replace(/\s+/g, ''); let o = '';
+          for (let i = 0; i + w <= h.length; i += w) {
+            const code = parseInt(h.substr(i, w), 16);
+            if (cm) { const g = cm.get(code); if (g === undefined) { if (code !== 0) { uncertain = true; reason = 'unmapped_glyph'; } o += ' '; } else o += g; }
+            else o += String.fromCharCode(code);
+          }
+          return o;
+        };
+        let t = '';
+        if (k[10] !== undefined) { for (const q of k[10].matchAll(/<([0-9A-Fa-f\s]*)>|\(((?:[^)\\]|\\.)*)\)|(-?\d+(?:\.\d+)?)/g)) { if (q[1] !== undefined) t += hex(q[1]); else if (q[2] !== undefined) t += q[2]; else if (+q[3] < -250) t += ' '; } }
+        else if (k[11] !== undefined) t = hex(k[11]);
+        else if (k[12] !== undefined) t = k[12];
+        if (t) runs.push({ p: pageNo, x: x * sa, y: y * sd, t });
+      }
+    }
+    if (runs.length) {
+      const sorted = runs.slice().sort((a, b) => a.p - b.p || b.y - a.y || a.x - b.x), lines = []; let cur = null;
+      for (const r of sorted) { if (cur && cur.p === r.p && Math.abs(cur.y - r.y) < 2.5) cur.parts.push(r); else { cur = { p: r.p, y: r.y, parts: [r] }; lines.push(cur); } }
+      lastLines = lines.map((l) => l.parts.sort((a, b) => a.x - b.x).map((q) => q.t.trim()).filter(Boolean).join(' ')).filter(Boolean);
+      if (!uncertain && ogmParseNotice(lastLines).ok) break;   // complete table found: the remaining pages (e.g. the Urdu translation) are not read
+    }
+  }
+  if (!lastLines.length) return { lines: [], uncertain: true, reason: reason || 'no_text_streams' };
+  return { lines: lastLines, uncertain, reason };
+}
+
+// ── Notice parser: dates and prices come ONLY from the document text ──
+function ogmIso(d, mon, y) {
+  const m = OGM_MON[String(mon).slice(0, 3).toLowerCase()]; let yy = +y; if (yy < 100) yy += 2000; const dd = +d;
+  if (!m || !(dd >= 1 && dd <= 31) || !(yy >= 2020 && yy <= 2100)) return null;
+  const iso = yy + '-' + String(m).padStart(2, '0') + '-' + String(dd).padStart(2, '0');
+  const t = new Date(iso + 'T00:00:00Z'); return (isNaN(t.getTime()) || t.getUTCDate() !== dd) ? null : iso;
+}
+function ogmNum(s) { const v = parseFloat(String(s).replace(/,/g, '')); return isFinite(v) ? v : null; }
+function ogmParseNotice(lines) {
+  const out = { ok: false, flags: [], issued: null, existingEffective: null, effective: null, existing: {}, next: {}, delta: {} };
+  const text = lines.join('\n').replace(/[ \t]+/g, ' ').replace(/ ?- ?/g, '-').replace(/\( /g, '(').replace(/ \)/g, ')');
+  out.hasOgra = /\bOGRA\b/i.test(text) && /ex-?depot/i.test(text);
+  const dl = /Islamabad,?\s*(?:the\s*)?([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s*(\d{4})/i.exec(text);
+  if (dl) out.issued = ogmIso(dl[2], dl[1], dl[3]);
+  const hd = /Existing\s*\(\s*(\d{1,2})-([A-Za-z]{3,9})-(\d{2,4})\s*\)\s*New\s*\(\s*(\d{1,2})-([A-Za-z]{3,9})-(\d{2,4})\s*\)/i.exec(text);
+  if (hd) { out.existingEffective = ogmIso(hd[1], hd[2], hd[3]); out.effective = ogmIso(hd[4], hd[5], hd[6]); }
+  const num = '(\\d[\\d,]*(?:\\.\\d+)?)';
+  const rowRe = (name) => new RegExp(name + '\\s+' + num + '\\s+' + num + '(?:\\s+(\\(?-?\\d[\\d,]*(?:\\.\\d+)?\\)?))?', 'i');
+  for (const [k, re] of [['petrol', rowRe('Petrol\\s*\\(MS\\)')], ['diesel', rowRe('(?:Diesel\\s*\\(HSD\\)|High\\s*Speed\\s*Diesel(?:\\s*\\(HSD\\))?)')]]) {
+    const m = re.exec(text); if (!m) continue;
+    out.existing[k] = ogmNum(m[1]); out.next[k] = ogmNum(m[2]);
+    if (m[3]) { const neg = /^\(/.test(m[3]); const v = ogmNum(m[3].replace(/[()]/g, '')); if (v !== null) out.delta[k] = neg ? -Math.abs(v) : Math.abs(v); }
+  }
+  out.ok = !!(out.effective && out.existingEffective && out.existing.petrol > 0 && out.next.petrol > 0 && out.existing.diesel > 0 && out.next.diesel > 0);
+  for (const k of ['petrol', 'diesel']) if (out.delta[k] !== undefined && out.ok && Math.abs((out.next[k] - out.existing[k]) - out.delta[k]) > 0.011) out.flags.push('delta_mismatch');
+  return out;
+}
+function ogmParseListing(html) {
+  const out = []; let p = 0, g = 0;
+  while (out.length < 60 && g++ < 400) {
+    const i = html.indexOf('dowload-title', p); if (i < 0) break;
+    const j = html.indexOf('dowload-title', i + 13); const seg = html.slice(i, j > 0 ? Math.min(j, i + 1400) : i + 1400); p = i + 13;
+    const tm = /<p>\s*([^<]{3,220}?)\s*<\/p>/.exec(seg), lm = /href="(https:\/\/www\.ogra\.org\.pk\/download\/(\d{1,8})\?lang=en)"/.exec(seg);
+    if (tm && lm) out.push({ id: lm[2], title: tm[1].replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim(), url: lm[1] });
+  }
+  return out;
+}
+const ogmRelevant = (title) => /fuel prices|ex-?depot prices/i.test(title || '');
+function ogmTitleDate(title) {
+  const m = /([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})/.exec(title || ''); return m ? ogmIso(m[2], m[1], m[3]) : null;
+}
+const ogmEsc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+async function ogmSha256(u8) { return [...new Uint8Array(await crypto.subtle.digest('SHA-256', u8))].map((b) => b.toString(16).padStart(2, '0')).join(''); }
+async function ogmGet(env, key) { try { const r = await env.LICENSE_KV.get(key); return r ? JSON.parse(r) : null; } catch (e) { return null; } }
+async function ogmPut(env, key, v) { await env.LICENSE_KV.put(key, JSON.stringify(v)); }
+function ogmNoticeOk(n) {
+  return !!n && /^\d{4}-\d{2}-\d{2}$/.test(n.effective) && n.petrol >= 50 && n.petrol <= 2000 && n.diesel >= 50 && n.diesel <= 2000 && typeof n.ref === 'string';
+}
+async function ogmLoadNotices(env) {
+  try {
+    if (_ogmNoticesKv === env.LICENSE_KV && Date.now() - _ogmNoticesAt < 30000) return FUEL_DYNAMIC_NOTICES;
+    const arr = await ogmGet(env, 'ogm:notices');
+    FUEL_DYNAMIC_NOTICES = Array.isArray(arr) ? arr.filter(ogmNoticeOk) : [];
+    _ogmNoticesAt = Date.now(); _ogmNoticesKv = env.LICENSE_KV;
+  } catch (e) { /* keep what we had */ }
+  return FUEL_DYNAMIC_NOTICES;
+}
+// Production history (Sheet first, KV fallback) as [{effective, petrol, diesel}] newest first.
+async function ogmHistory(env) {
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const norm = (h) => {
+    if (!h || !(h.petrol > 0)) return null;
+    let eff = fuelNormEffective(h.effective);
+    if (!eff) { const d = String(h.date || '').split(' '), mo = MON.indexOf(d[1]); if (d.length === 3 && mo >= 0) eff = d[2] + '-' + String(mo + 1).padStart(2, '0') + '-' + String(parseInt(d[0], 10)).padStart(2, '0'); }
+    return eff ? { effective: eff, petrol: +h.petrol, diesel: +h.diesel } : null;
+  };
+  try {
+    if (env.APPS_SCRIPT_URL) {
+      const r = await fetch(env.APPS_SCRIPT_URL, { method: 'GET', signal: AbortSignal.timeout(8000) });
+      const d = JSON.parse(await r.text());
+      if (d && d.ok && Array.isArray(d.history) && d.history.length) { const rows = d.history.map(norm).filter(Boolean); if (rows.length) return rows; }
+    }
+  } catch (e) { /* fall through */ }
+  try { const h = JSON.parse((await env.LICENSE_KV.get('fuel_history')) || '[]'); return Array.isArray(h) ? h.map(norm).filter(Boolean) : []; } catch (e) { return []; }
+}
+const ogmEq = (a, b) => typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) < 0.005;
+
+// Classify a parsed notice. Returns { status, flags[] }. Statuses: awaiting_approval | needs_review | rejected_auto | matches_production | historical | duplicate | conflict
+function ogmClassify(doc, parsed, ex, hist, others, nowMs) {
+  const flags = [...(parsed.flags || [])];
+  const today = fuelPktToday(nowMs);
+  if (ex.uncertain) flags.push('extraction_uncertain:' + (ex.reason || '?'));
+  if (!parsed.ok) { flags.push('unparseable_notice'); return { status: 'needs_review', flags }; }
+  if (!parsed.hasOgra) flags.push('ogra_text_not_found');
+  if (!(parsed.effective > parsed.existingEffective)) return { status: 'rejected_auto', flags: flags.concat('effective_not_after_existing') };
+  for (const k of ['petrol', 'diesel']) if (!(parsed.next[k] >= 50 && parsed.next[k] <= 2000 && parsed.existing[k] >= 50 && parsed.existing[k] <= 2000)) return { status: 'rejected_auto', flags: flags.concat('price_out_of_range') };
+  const td = ogmTitleDate(doc.title);
+  if (td && td !== parsed.effective && td !== parsed.issued) flags.push('title_date_mismatch');
+  if (!parsed.issued) flags.push('issue_date_missing');
+  else {
+    if (parsed.effective < parsed.issued) flags.push('effective_before_issue');
+    if (Date.parse(parsed.effective) - Date.parse(parsed.issued) > 10 * 86400000) flags.push('effective_far_after_issue');
+  }
+  for (const k of ['petrol', 'diesel']) if (Math.abs(parsed.next[k] - parsed.existing[k]) / parsed.existing[k] > 0.15) flags.push('change_over_15pct');
+  // Comparison with production
+  const byEff = (iso) => hist.find((h) => h.effective === iso);
+  const inForce = hist.find((h) => h.effective <= parsed.existingEffective);
+  if (inForce && (!ogmEq(inForce.petrol, parsed.existing.petrol) || !ogmEq(inForce.diesel, parsed.existing.diesel))) flags.push('existing_differs_from_production');
+  const latest = hist[0];
+  const same = byEff(parsed.effective);
+  const isSameVals = (a) => ogmEq(a.petrol, parsed.next.petrol) && ogmEq(a.diesel, parsed.next.diesel);
+  // duplicates / conflicts among already-seen documents
+  for (const o of others) {
+    if (!o || o.id === doc.id || !o.parsed || !o.parsed.next || o.parsed.effective !== parsed.effective || ['rejected_auto', 'rejected_owner', 'withdrawn'].includes(o.status)) continue;
+    const ov = o.parsed.next;
+    if (ogmEq(ov.petrol, parsed.next.petrol) && ogmEq(ov.diesel, parsed.next.diesel)) return { status: 'duplicate', flags: flags.concat('duplicate_of:' + o.id) };
+    return { status: 'conflict', flags: flags.concat('conflicts_with:' + o.id) };
+  }
+  if (latest && parsed.effective < latest.effective) {   // older than the newest stored record: history is preserved, never rewritten
+    if (same && isSameVals(same)) return { status: 'matches_production', flags };
+    if (same) flags.push('historical_differs_from_production');
+    return { status: same ? 'needs_review' : 'historical', flags };
+  }
+  if (same && isSameVals(same)) return { status: 'matches_production', flags };
+  if (same && !isSameVals(same)) flags.push('production_row_differs_for_effective_date');
+  const soft = flags.filter((f) => f !== 'production_row_differs_for_effective_date');
+  return { status: soft.length ? 'needs_review' : 'awaiting_approval', flags };
+}
+
+async function ogmSendAlert(env, doc, kind) {
+  const key = env.RESEND_API_KEY, to = env.RECOVERY_EMAIL;
+  if (!key || !to) return { sent: false, channel: 'none' };
+  const p = doc.parsed || {}, cur = doc.production || {};
+  const label = kind === 'awaiting_approval' ? 'PENDING OWNER APPROVAL' : kind === 'conflict' ? 'CONFLICTING OGRA NOTIFICATIONS — MANUAL REVIEW' : kind === 'stalled' ? 'PUBLICATION STALLED' : 'NEEDS MANUAL REVIEW';
+  const row = (a, b) => '<tr><td style="padding:4px 10px;border:1px solid #ccc"><b>' + ogmEsc(a) + '</b></td><td style="padding:4px 10px;border:1px solid #ccc">' + ogmEsc(b) + '</td></tr>';
+  const html = '<h2 style="margin:0 0 8px">' + ogmEsc(label) + '</h2><table style="border-collapse:collapse;font-family:Arial,sans-serif;font-size:14px">'
+    + row('Notification', doc.title + ' (OGRA document #' + doc.id + ')')
+    + row('Publication (issue) date', p.issued || 'not stated')
+    + row('Effective date', p.effective || 'not extracted')
+    + row('Current Petrol / HSD (production)', cur.petrol ? cur.petrol + ' / ' + cur.diesel + ' (effective ' + cur.effective + ')' : 'unknown')
+    + row('Proposed Petrol / HSD', p.next && p.next.petrol ? p.next.petrol + ' / ' + p.next.diesel : 'not extracted')
+    + row('Verification status', label + (doc.flags && doc.flags.length ? ' — flags: ' + doc.flags.join(', ') : ' — no validation flags'))
+    + row('Source document', doc.url) + '</table>'
+    + '<p>Review, open the original OGRA document and approve or reject here: <a href="' + OGM_REVIEW_URL + '">' + OGM_REVIEW_URL + '</a></p>'
+    + '<p style="color:#666;font-size:12px">Nothing is published until you approve. Sent by the OGRA notification monitor.</p>';
+  try {
+    const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: 'OutreachNest <noreply@getoutreachnest.com>', to: [to], subject: label + ' — OGRA fuel prices effective ' + (p.effective || doc.title), html }), signal: AbortSignal.timeout(10000) });
+    return { sent: r.ok, channel: 'email', status: r.status };
+  } catch (e) { return { sent: false, channel: 'email', error: String(e && e.message || e).slice(0, 80) }; }
+}
+
+// Fetch + extract + validate ONE new document. Never throws; always returns a doc record.
+async function ogmProcessDoc(env, st, entry, log, hist, nowMs) {
+  const key = 'ogm:doc:' + entry.id, nowIso = new Date(nowMs).toISOString();
+  let doc = (await ogmGet(env, key)) || { id: entry.id, title: entry.title, url: entry.url, discoveredAt: nowIso, attempts: 0 };
+  if (doc.status && doc.status !== 'processing') return doc;
+  doc.attempts = (doc.attempts || 0) + 1;
+  if (doc.attempts > 3) { doc.status = 'needs_review'; doc.flags = ['extraction_crashed_or_repeatedly_failed']; log.push({ type: 'extract_failed', id: doc.id, detail: 'attempts exceeded' }); return doc; }
+  doc.status = 'processing'; await ogmPut(env, key, doc);
+  log.push({ type: 'discovered', id: doc.id, detail: doc.title });
+  try {
+    const res = await fetch(doc.url, { headers: { 'User-Agent': OGM_UA, Accept: 'application/pdf' }, signal: AbortSignal.timeout(20000) });
+    const finalUrl = res.url || doc.url;
+    if (new URL(finalUrl).hostname !== OGM_HOST) { doc.status = 'rejected_auto'; doc.flags = ['redirected_off_ogra']; }
+    else if (!res.ok) { doc.status = 'processing'; doc.flags = ['http_' + res.status]; log.push({ type: 'extract_failed', id: doc.id, detail: 'http ' + res.status }); return doc; }
+    else if (!/application\/pdf/i.test(res.headers.get('content-type') || '')) { doc.status = 'rejected_auto'; doc.flags = ['not_pdf_content_type']; }
+    else if ((+res.headers.get('content-length') || 0) > OGM_MAX_PDF) { doc.status = 'rejected_auto'; doc.flags = ['too_large']; }
+    if (doc.status === 'rejected_auto') { log.push({ type: 'rejected', id: doc.id, detail: doc.flags[0] }); return doc; }
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.length > OGM_MAX_PDF) { doc.status = 'rejected_auto'; doc.flags = ['too_large']; log.push({ type: 'rejected', id: doc.id, detail: 'too_large' }); return doc; }
+    const ex = await ogPdfLines(buf);
+    doc.evidence = { sha256: await ogmSha256(buf), bytes: buf.length, contentType: 'application/pdf', fetchedAt: nowIso, uncertain: !!ex.uncertain, reason: ex.reason || '', lines: ex.lines.slice(0, 14).map((l) => l.slice(0, 160)) };
+    const parsed = ogmParseNotice(ex.lines);
+    doc.parsed = parsed.ok ? parsed : { ok: false, issued: parsed.issued, effective: parsed.effective };
+    doc.production = hist[0] || null;
+    const others = [];
+    for (const id of Object.keys(st.idx || {})) { if (id !== doc.id && st.idx[id].e === parsed.effective && parsed.effective) { const o = await ogmGet(env, 'ogm:doc:' + id); if (o) others.push(o); } }
+    const c = ogmClassify(doc, parsed, ex, hist, others, nowMs);
+    doc.status = c.status; doc.flags = c.flags; doc.classifiedAt = nowIso;
+    log.push({ type: c.status === 'rejected_auto' ? 'rejected' : c.status === 'conflict' ? 'conflict' : c.status === 'awaiting_approval' ? 'awaiting_approval' : c.status === 'needs_review' ? 'needs_review' : 'classified', id: doc.id, detail: c.status + (c.flags.length ? ' [' + c.flags.join(',') + ']' : '') });
+    if (['awaiting_approval', 'needs_review', 'conflict'].includes(c.status) && !doc.alertedAt) {
+      const a = await ogmSendAlert(env, doc, c.status);
+      doc.alert = a; if (a.sent) doc.alertedAt = nowIso;
+      log.push({ type: 'alert', id: doc.id, detail: a.channel + (a.sent ? ' sent' : ' not sent') });
+    }
+  } catch (e) {
+    doc.status = 'processing'; doc.flags = ['fetch_or_extract_error'];
+    log.push({ type: 'extract_failed', id: doc.id, detail: String(e && e.message || e).slice(0, 100) });
+  }
+  return doc;
+}
+
+// One monitoring pass (called from scheduled()). Writes only ogm:* keys. Never publishes a price by itself.
+async function ogmRun(env, opts) {
+  opts = opts || {};
+  const nowMs = Date.now(), nowIso = new Date(nowMs).toISOString(), log = [];
+  let st = (await ogmGet(env, 'ogm:state')) || { v: 1, idx: {}, fails: 0 };
+  const before = JSON.stringify(st);
+  if (!opts.force && st.lastRunAt && nowMs - Date.parse(st.lastRunAt) < 25 * 60000) return { skipped: true };
+  st.lastRunAt = nowIso;
+  try {
+    const res = await fetch(OGM_LISTING_URL, { headers: Object.assign({ 'User-Agent': OGM_UA, Accept: 'text/html' }, st.etag ? { 'If-None-Match': st.etag } : {}), signal: AbortSignal.timeout(15000) });
+    if (res.url && new URL(res.url).hostname !== OGM_HOST) throw new Error('listing_redirected_off_ogra');
+    let entries = null;
+    if (res.status === 304) { st.lastOkAt = nowIso; }
+    else {
+      if (!res.ok) throw new Error('listing_http_' + res.status);
+      const html = await res.text();
+      entries = ogmParseListing(html);
+      if (!entries.length) throw new Error('listing_format_changed');
+      st.etag = res.headers.get('etag') || undefined; st.lastOkAt = nowIso;
+    }
+    if (st.fails) { log.push({ type: 'monitor_recovered', id: '', detail: 'after ' + st.fails + ' failed run(s)' }); }
+    st.fails = 0; st.lastError = undefined;
+    if (entries) {
+      const rel = entries.filter((e) => ogmRelevant(e.title));
+      if (!st.boot) { // first run: only the 3 newest fuel notices are examined; everything older is a recorded baseline
+        const keep = new Set(rel.slice(0, 3).map((e) => e.id));
+        for (const e of entries) if (!keep.has(e.id) && !st.idx[e.id]) st.idx[e.id] = { s: 'baseline', t: e.title.slice(0, 90), at: nowIso };
+        st.boot = nowIso; log.push({ type: 'baseline', id: '', detail: 'listing baseline recorded (' + entries.length + ' entries)' });
+      }
+      for (const e of entries) if (!ogmRelevant(e.title) && !st.idx[e.id]) st.idx[e.id] = { s: 'ignored', t: e.title.slice(0, 90), at: nowIso };
+      const unseen = rel.filter((e) => !st.idx[e.id] || ['processing'].includes(st.idx[e.id].s)).reverse();
+      if (unseen.length > 5) for (const e of unseen.slice(0, unseen.length - 5)) st.idx[e.id] = { s: 'baseline', t: e.title.slice(0, 90), at: nowIso };
+      const todo = unseen.filter((e) => !st.idx[e.id] || st.idx[e.id].s === 'processing');
+      if (todo.length) { // at most ONE document per run: keeps CPU/subrequests small; the rest follow on the next hourly runs
+        const hist = await ogmHistory(env);
+        const doc = await ogmProcessDoc(env, st, todo[0], log, hist, nowMs);
+        await ogmPut(env, 'ogm:doc:' + doc.id, doc);
+        st.idx[doc.id] = { s: doc.status, t: doc.title.slice(0, 90), at: doc.discoveredAt, e: (doc.parsed && doc.parsed.effective) || null };
+      }
+    }
+    await ogmVerifyPublication(env, st, log, nowMs);
+  } catch (e) {
+    st.fails = (st.fails || 0) + 1; st.lastError = String(e && e.message || e).slice(0, 120); st.lastFailAt = nowIso;
+    if (st.fails === 1 || st.fails % 6 === 0) log.push({ type: 'monitor_failure', id: '', detail: st.lastError + ' (consecutive ' + st.fails + '); last verified price kept, retry next hour' });
+    if (st.fails === 6 && env.RESEND_API_KEY && env.RECOVERY_EMAIL) { try { await ogmSendAlert(env, { id: '-', title: 'OGRA monitor cannot reach the OGRA listing (6 consecutive hourly failures)', url: OGM_LISTING_URL, flags: [st.lastError] }, 'review'); } catch (e2) { /* alert is best effort */ } }
+  }
+  const hb = !st.savedAt || nowMs - Date.parse(st.savedAt) > 6 * 3600000;
+  if (log.length || hb || JSON.stringify(st) !== before) {
+    const idx = st.idx; const ids = Object.keys(idx); if (ids.length > 300) { ids.sort((a, b) => +b - +a); st.idx = {}; for (const i of ids.slice(0, 300)) st.idx[i] = idx[i]; }
+    st.savedAt = nowIso; await ogmPut(env, 'ogm:state', st);
+  }
+  if (log.length) await ogmAppendLog(env, log, nowIso);
+  return { ok: !st.fails, fails: st.fails, events: log.length };
+}
+async function ogmAppendLog(env, entries, nowIso) {
+  const cur = (await ogmGet(env, 'ogm:log')) || [];
+  for (const e of entries) cur.push(Object.assign({ at: nowIso }, e));
+  await ogmPut(env, 'ogm:log', cur.slice(-OGM_LOG_MAX));
+}
+// Approved notices: confirm publication through the production history; flag if it does not appear.
+async function ogmVerifyPublication(env, st, log, nowMs) {
+  const notices = (await ogmGet(env, 'ogm:notices')) || []; if (!notices.length) return;
+  const today = fuelPktToday(nowMs); let hist = null;
+  for (const n of notices) {
+    if (!n.docId) continue; const doc = await ogmGet(env, 'ogm:doc:' + n.docId); if (!doc || !['approved', 'scheduled'].includes(doc.status)) continue;
+    if (n.effective > today) { if (doc.status !== 'scheduled') { doc.status = 'scheduled'; await ogmPut(env, 'ogm:doc:' + doc.id, doc); st.idx[doc.id] = Object.assign(st.idx[doc.id] || {}, { s: 'scheduled' }); } continue; }
+    hist = hist || await ogmHistory(env);
+    const row = hist.find((h) => h.effective === n.effective);
+    if (row && ogmEq(row.petrol, n.petrol) && ogmEq(row.diesel, n.diesel)) {
+      doc.status = 'published'; doc.publishedAt = new Date(nowMs).toISOString(); await ogmPut(env, 'ogm:doc:' + doc.id, doc);
+      st.idx[doc.id] = Object.assign(st.idx[doc.id] || {}, { s: 'published' }); log.push({ type: 'published', id: doc.id, detail: 'effective ' + n.effective + ' ' + n.petrol + '/' + n.diesel + ' confirmed in production history' });
+    } else {
+      doc.publishChecks = (doc.publishChecks || 0) + 1; doc.status = 'approved'; await ogmPut(env, 'ogm:doc:' + doc.id, doc);
+      if (doc.publishChecks === 3) { log.push({ type: 'publication_stalled', id: doc.id, detail: 'approved notice not yet in production history after 3 runs' }); if (env.RESEND_API_KEY && env.RECOVERY_EMAIL) await ogmSendAlert(env, Object.assign({}, doc, { flags: ['publication_stalled'] }), 'stalled'); }
+    }
+  }
+}
+
+// ── HTTP surface (hooked into fetch() with one line) ──
+const ogmJson = (obj, status) => new Response(JSON.stringify(obj), { status: status || 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
+async function ogmRoute(request, url, env, ctx) {
+  const p = url.pathname;
+  if (p === '/ogra-monitor' && request.method === 'GET') {
+    const u = new URL(request.url); u.pathname = '/ogra-monitor.html'; u.search = '';
+    const r = await env.ASSETS.fetch(new Request(u.toString(), { method: 'GET' }));
+    if (!r.ok) return new Response('Not found', { status: 404 });
+    const h = new Headers(r.headers); h.set('X-Robots-Tag', 'noindex, nofollow'); h.set('Cache-Control', 'no-store'); h.set('Referrer-Policy', 'same-origin'); h.set('X-Content-Type-Options', 'nosniff');
+    return new Response(r.body, { status: r.status, headers: h });
+  }
+  if (p === '/api/ogra-monitor-status' && request.method === 'GET') {
+    const st = (await ogmGet(env, 'ogm:state')) || {}; const counts = {};
+    for (const k of Object.keys(st.idx || {})) { const s = st.idx[k].s; counts[s] = (counts[s] || 0) + 1; }
+    const ids = Object.keys(st.idx || {}).filter((i) => !['baseline', 'ignored'].includes(st.idx[i].s)).sort((a, b) => +b - +a);
+    const latest = ids.length ? { id: ids[0], title: st.idx[ids[0]].t, status: st.idx[ids[0]].s } : null;
+    return ogmJson({ ok: true, source: OGM_LISTING_URL, schedule: 'hourly (existing cron 0 * * * *)', lastRunAt: st.lastRunAt || null, lastOkAt: st.lastOkAt || null, consecutiveFailures: st.fails || 0, lastError: st.lastError || null,
+      counts, pending: (counts.awaiting_approval || 0) + (counts.needs_review || 0) + (counts.conflict || 0), latest });
+  }
+  if (p === '/api/ogra-monitor' && request.method === 'GET') {
+    const deny = await requireFuelAdmin(request, url); if (deny) return deny;
+    const st = (await ogmGet(env, 'ogm:state')) || {}; const ids = Object.keys(st.idx || {}).filter((i) => !['baseline', 'ignored'].includes(st.idx[i].s)).sort((a, b) => +b - +a).slice(0, 25);
+    const docs = (await Promise.all(ids.map((i) => ogmGet(env, 'ogm:doc:' + i)))).filter(Boolean);
+    return ogmJson({ ok: true, state: { lastRunAt: st.lastRunAt || null, lastOkAt: st.lastOkAt || null, fails: st.fails || 0, lastError: st.lastError || null, boot: st.boot || null }, docs,
+      notices: (await ogmGet(env, 'ogm:notices')) || [], log: ((await ogmGet(env, 'ogm:log')) || []).slice(-120).reverse(), emailConfigured: !!(env.RESEND_API_KEY && env.RECOVERY_EMAIL), today: fuelPktToday() });
+  }
+  if (p === '/api/ogra-monitor-action' && request.method === 'POST') return ogmAction(request, url, env, ctx);
+  return null;
+}
+async function ogmAction(request, url, env, ctx) {
+  const deny = await requireFuelAdmin(request, url); if (deny) return deny;
+  if (request.headers.get('X-OGM-Action') !== '1') return ogmJson({ ok: false, error: 'forbidden' }, 403);
+  let body; try { const raw = await request.text(); if (raw.length > 4000) return ogmJson({ ok: false, error: 'too_large' }, 413); body = JSON.parse(raw); } catch (e) { return ogmJson({ ok: false, error: 'bad_json' }, 400); }
+  const id = String(body.id || ''), action = String(body.action || '');
+  if (!/^\d{1,8}$/.test(id) || !['approve', 'reject', 'withdraw'].includes(action)) return ogmJson({ ok: false, error: 'bad_request' }, 400);
+  const doc = await ogmGet(env, 'ogm:doc:' + id); if (!doc) return ogmJson({ ok: false, error: 'unknown_document' }, 404);
+  const nowIso = new Date().toISOString(), today = fuelPktToday();
+  const note = String(body.note || '').replace(/[\u0000-\u001f]/g, ' ').slice(0, 200);
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const by = { by: 'fuel-admin session (/admin)', at: nowIso, ipHash: (await ogmSha256(new TextEncoder().encode(ip + ':' + id))).slice(0, 12), note };
+  const st = (await ogmGet(env, 'ogm:state')) || { idx: {} }; st.idx = st.idx || {};
+  const finish = async (status, ev, extra) => {
+    doc.status = status; doc.decision = Object.assign({ action }, by, extra || {}); await ogmPut(env, 'ogm:doc:' + id, doc);
+    st.idx[id] = Object.assign(st.idx[id] || { t: (doc.title || '').slice(0, 90), at: doc.discoveredAt }, { s: status, e: (doc.parsed && doc.parsed.effective) || (extra && extra.effective) || null }); await ogmPut(env, 'ogm:state', st);
+    await ogmAppendLog(env, [Object.assign({ type: ev, id, detail: status + (note ? ' — ' + note : '') }, { by: by.by })], nowIso);
+  };
+  if (action === 'reject') {
+    if (!['awaiting_approval', 'needs_review', 'conflict', 'matches_production', 'historical', 'duplicate'].includes(doc.status)) return ogmJson({ ok: false, error: 'not_rejectable', status: doc.status }, 409);
+    await finish('rejected_owner', 'owner_rejected'); return ogmJson({ ok: true, status: 'rejected_owner' });
+  }
+  const notices = (await ogmGet(env, 'ogm:notices')) || [];
+  if (action === 'withdraw') {
+    if (!['approved', 'scheduled'].includes(doc.status)) return ogmJson({ ok: false, error: 'not_withdrawable', status: doc.status }, 409);
+    const n = notices.find((x) => x.docId === id);
+    const hist = await ogmHistory(env);
+    if (n && n.effective <= today && hist.some((h) => h.effective === n.effective && ogmEq(h.petrol, n.petrol))) return ogmJson({ ok: false, error: 'already_published_history_preserved' }, 409);
+    await ogmPut(env, 'ogm:notices', notices.filter((x) => x.docId !== id)); _ogmNoticesAt = 0;
+    await finish('withdrawn', 'owner_withdrawn'); return ogmJson({ ok: true, status: 'withdrawn' });
+  }
+  // approve
+  if (!['awaiting_approval', 'needs_review', 'conflict', 'matches_production'].includes(doc.status)) return ogmJson({ ok: false, error: 'not_approvable', status: doc.status }, 409);
+  const petrol = ogmNum(body.petrol), diesel = ogmNum(body.diesel), eff = String(body.effective || '');
+  if (!(petrol >= 50 && petrol <= 2000 && diesel >= 50 && diesel <= 2000) || !/^\d{4}-\d{2}-\d{2}$/.test(eff) || isNaN(Date.parse(eff))) return ogmJson({ ok: false, error: 'invalid_values' }, 400);
+  if (Date.parse(eff) > Date.parse(today) + 14 * 86400000) return ogmJson({ ok: false, error: 'effective_too_far_ahead' }, 400);
+  const hist = await ogmHistory(env);
+  if (hist[0] && eff < hist[0].effective) return ogmJson({ ok: false, error: 'older_than_stored_record_history_preserved', latestStored: hist[0].effective }, 409);
+  const clash = notices.concat(FUEL_OGRA_NOTICES).find((x) => x.effective === eff && (!ogmEq(x.petrol, petrol) || !ogmEq(x.diesel, diesel)));
+  if (clash && body.supersede !== true) return ogmJson({ ok: false, error: 'conflicting_notice_for_effective_date', existing: { petrol: clash.petrol, diesel: clash.diesel } }, 409);
+  const p = doc.parsed || {}; const overrode = !(p.ok && p.effective === eff && ogmEq(p.next && p.next.petrol, petrol) && ogmEq(p.next && p.next.diesel, diesel));
+  const rec = { effective: eff, petrol, diesel, issued: p.issued || null, ref: 'OGRA ' + (doc.title || 'notification') + ' (doc #' + id + ')', url: doc.url, verifiedAt: (doc.evidence && doc.evidence.fetchedAt) || nowIso, docId: id, approvedBy: by.by, approvedAt: nowIso };
+  await ogmPut(env, 'ogm:notices', notices.filter((x) => !(x.effective === eff)).concat(rec).sort((a, b) => a.effective < b.effective ? -1 : 1).slice(-60));
+  _ogmNoticesAt = 0;
+  const future = eff > today;
+  await finish(future ? 'scheduled' : 'approved', 'owner_approved', { effective: eff, petrol, diesel, ownerOverrodeExtraction: overrode });
+  if (!future && ctx && ctx.waitUntil) ctx.waitUntil(fetchAndSaveFuelRates(env).catch((e) => console.error('[ogm] publish run failed:', e && e.message)));
+  return ogmJson({ ok: true, status: future ? 'scheduled' : 'approved', publishing: !future, effective: eff, ownerOverrodeExtraction: overrode });
+}
+// ==== OGRA_MONITOR END ====
+
 
 async function fetchAndSaveFuelRates(env) {
 

@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex, nofollow">
+<title>OGRA Notification Monitor — OutreachNest (owner only)</title>
+<style>
+:root{--ink:#10201a;--muted:#5b6b64;--line:#d9e2dd;--bg:#f6f8f7;--card:#fff;--ok:#0b7a43;--warn:#a15c00;--bad:#b42318;--blue:#1d4ed8}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;color:var(--ink);background:var(--bg)}
+main{max-width:980px;margin:0 auto;padding:20px 14px 60px}h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:26px 0 8px}
+.sub{color:var(--muted);font-size:13px;margin:0 0 14px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:10px 0}
+.row{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center}.pill{display:inline-block;border-radius:99px;padding:2px 10px;font-size:12px;font-weight:700;border:1px solid var(--line);background:#eef3f0}
+.awaiting_approval{background:#fff4d6;border-color:#f0c35a;color:#7a4a00}.needs_review,.conflict{background:#fde8e6;border-color:#f1a8a2;color:var(--bad)}
+.approved,.scheduled,.published,.matches_production{background:#dff5e8;border-color:#8fd3ab;color:var(--ok)}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{border:1px solid var(--line);padding:5px 9px;text-align:left}th{background:#f0f4f2}
+label{display:block;font-size:13px;font-weight:600;margin:6px 0 2px}input[type=text],input[type=number],input[type=date]{width:150px;padding:7px 9px;border:1px solid #b7c4bd;border-radius:8px;font:inherit}
+input.note{width:100%;max-width:420px}button{font:inherit;font-weight:700;border-radius:9px;border:1px solid #9db0a7;background:#fff;padding:8px 14px;cursor:pointer}
+button.go{background:var(--ok);border-color:var(--ok);color:#fff}button.no{color:var(--bad);border-color:#e5a39d}button[disabled]{opacity:.5;cursor:default}
+.flags{color:var(--bad);font-size:13px}.muted{color:var(--muted);font-size:13px}pre{white-space:pre-wrap;word-break:break-word;background:#f3f6f4;border:1px solid var(--line);border-radius:8px;padding:8px;font-size:12px;margin:6px 0}
+.banner{padding:10px 14px;border-radius:10px;margin:10px 0;font-weight:600}.banner.bad{background:#fde8e6;color:var(--bad)}.banner.ok{background:#dff5e8;color:var(--ok)}.banner.warn{background:#fff4d6;color:#7a4a00}
+a{color:var(--blue)}details summary{cursor:pointer;font-size:13px;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<h1>OGRA Notification Monitor</h1>
+<p class="sub">Owner-only. Detects official OGRA petrol/HSD notifications, validates them, and waits for your approval. Nothing is published until you approve. <a href="/admin">Admin sign-in</a></p>
+<div id="msg" role="status" aria-live="polite"></div>
+<section id="health" class="card" aria-label="Monitor health"></section>
+<h2>Notifications</h2>
+<div id="docs"></div>
+<h2>Approved / scheduled notices</h2>
+<div id="notices" class="card"></div>
+<h2>Audit history</h2>
+<div id="log" class="card"></div>
+</main>
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  function el(tag, props, kids) {
+    var e = document.createElement(tag);
+    if (props) Object.keys(props).forEach(function (k) {
+      if (k === 'text') e.textContent = props[k]; else if (k === 'cls') e.className = props[k]; else e.setAttribute(k, props[k]);
+    });
+    (kids || []).forEach(function (c) { e.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+    return e;
+  }
+  function banner(kind, text) { var m = $('msg'); m.textContent = ''; if (text) m.appendChild(el('div', { cls: 'banner ' + kind, text: text })); }
+  function tr(cells, th) { return el('tr', null, cells.map(function (c) { return el(th ? 'th' : 'td', { text: c == null ? '—' : String(c) }); })); }
+  function validDate(s) { return /^\d{4}-\d{2}-\d{2}$/.test(s); }
+
+  function renderHealth(d) {
+    var h = $('health'); h.textContent = '';
+    var s = d.state || {};
+    h.appendChild(el('div', { cls: 'row' }, [
+      el('span', { cls: 'pill ' + (s.fails ? 'needs_review' : 'approved'), text: s.fails ? 'Monitor failing (' + s.fails + ' in a row)' : 'Monitor healthy' }),
+      el('span', { cls: 'muted', text: 'Last run: ' + (s.lastRunAt || 'never') }),
+      el('span', { cls: 'muted', text: 'Last successful OGRA read: ' + (s.lastOkAt || 'never') }),
+      el('span', { cls: 'muted', text: 'E-mail alerts: ' + (d.emailConfigured ? 'configured' : 'NOT configured (alerts show on this page only)') })
+    ]));
+    if (s.lastError) h.appendChild(el('p', { cls: 'flags', text: 'Last error: ' + s.lastError + ' — last verified price is kept; the check retries every hour.' }));
+    h.appendChild(el('p', { cls: 'muted', text: 'Source: www.ogra.org.pk press-release listing, checked hourly by the existing cron. PDF text is read as data only; nothing in a PDF is executed.' }));
+  }
+
+  function renderDoc(d, today) {
+    var p = d.parsed || {}, ev = d.evidence || {}, st = d.status;
+    var card = el('div', { cls: 'card' });
+    card.appendChild(el('div', { cls: 'row' }, [
+      el('strong', { text: d.title || ('OGRA document #' + d.id) }),
+      el('span', { cls: 'pill ' + st, text: st === 'awaiting_approval' ? 'PENDING OWNER APPROVAL' : st.replace(/_/g, ' ').toUpperCase() }),
+      el('a', { href: d.url, target: '_blank', rel: 'noopener noreferrer', text: 'Open original OGRA document' })
+    ]));
+    var t = el('table');
+    t.appendChild(tr(['', 'Petrol', 'HSD', 'Date'], true));
+    if (p.ok) {
+      t.appendChild(tr(['Existing (per notice)', p.existing.petrol, p.existing.diesel, p.existingEffective]));
+      t.appendChild(tr(['New (per notice)', p.next.petrol, p.next.diesel, p.effective + ' (effective)']));
+    }
+    if (d.production) t.appendChild(tr(['Production now', d.production.petrol, d.production.diesel, d.production.effective]));
+    card.appendChild(t);
+    card.appendChild(el('p', { cls: 'muted', text: 'Publication (issue) date: ' + (p.issued || 'not stated') + ' · Effective date: ' + (p.effective || 'not extracted') + ' · Detected: ' + (d.discoveredAt || '—') + ' · Verification: ' + (d.flags && d.flags.length ? 'flags raised' : 'no flags') }));
+    if (d.flags && d.flags.length) card.appendChild(el('p', { cls: 'flags', text: 'Flags: ' + d.flags.join(', ') }));
+    if (ev.sha256) card.appendChild(el('p', { cls: 'muted', text: 'Evidence: SHA-256 ' + ev.sha256 + ' (' + ev.bytes + ' bytes)' + (ev.uncertain ? ' — extraction uncertain (' + ev.reason + ')' : '') }));
+    if (ev.lines && ev.lines.length) { var dt = el('details', null, [el('summary', { text: 'Extracted text (evidence)' }), el('pre', { text: ev.lines.join('\n') })]); card.appendChild(dt); }
+    if (d.decision) card.appendChild(el('p', { cls: 'muted', text: 'Decision: ' + d.decision.action + ' by ' + d.decision.by + ' at ' + d.decision.at + (d.decision.note ? ' — ' + d.decision.note : '') + (d.decision.ownerOverrodeExtraction ? ' (owner-confirmed values differ from the extraction)' : '') }));
+    if (['awaiting_approval', 'needs_review', 'conflict', 'matches_production'].indexOf(st) >= 0) {
+      var id = d.id, form = el('div', null);
+      var ip = el('input', { id: 'p' + id, type: 'number', step: '0.01', value: p.ok ? p.next.petrol : '' });
+      var idd = el('input', { id: 'd' + id, type: 'number', step: '0.01', value: p.ok ? p.next.diesel : '' });
+      var ie = el('input', { id: 'e' + id, type: 'date', value: p.effective || '' });
+      var inote = el('input', { id: 'n' + id, type: 'text', cls: 'note', maxlength: '200', placeholder: 'Optional note' });
+      form.appendChild(el('div', { cls: 'row' }, [
+        el('div', null, [el('label', { for: 'p' + id, text: 'Petrol (Rs/L)' }), ip]),
+        el('div', null, [el('label', { for: 'd' + id, text: 'HSD (Rs/L)' }), idd]),
+        el('div', null, [el('label', { for: 'e' + id, text: 'Effective date' }), ie])
+      ]));
+      form.appendChild(el('p', { cls: 'muted', text: 'Compare these values with the original OGRA document before approving. If the extraction is uncertain, type the values you read in the PDF.' }));
+      form.appendChild(el('div', null, [el('label', { for: 'n' + id, text: 'Note' }), inote]));
+      var ok = el('button', { cls: 'go', type: 'button', text: 'Approve these prices' });
+      var no = el('button', { cls: 'no', type: 'button', text: 'Reject' });
+      var future = p.effective && p.effective > today;
+      form.appendChild(el('p', null, [ok, document.createTextNode(' '), no, el('span', { cls: 'muted', text: future ? '  Future effective date: it will be published on that date, not before.' : '' })]));
+      ok.addEventListener('click', function () {
+        if (!validDate(ie.value) || !(parseFloat(ip.value) > 0) || !(parseFloat(idd.value) > 0)) { banner('bad', 'Enter valid Petrol, HSD and effective date.'); return; }
+        if (!window.confirm('Approve Petrol ' + ip.value + ' / HSD ' + idd.value + ' effective ' + ie.value + '?')) return;
+        act({ id: id, action: 'approve', petrol: ip.value, diesel: idd.value, effective: ie.value, note: inote.value }, ok, no);
+      });
+      no.addEventListener('click', function () {
+        if (!window.confirm('Reject this notification? It will not be published.')) return;
+        act({ id: id, action: 'reject', note: inote.value }, ok, no);
+      });
+      card.appendChild(form);
+    }
+    if (st === 'approved' || st === 'scheduled') {
+      var wd = el('button', { cls: 'no', type: 'button', text: 'Withdraw (only before it is published)' });
+      wd.addEventListener('click', function () { if (window.confirm('Withdraw this approval?')) act({ id: d.id, action: 'withdraw' }, wd); });
+      card.appendChild(el('p', null, [wd]));
+    }
+    return card;
+  }
+
+  function act(body, b1, b2) {
+    [b1, b2].forEach(function (b) { if (b) b.disabled = true; });
+    fetch('/api/ogra-monitor-action', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-OGM-Action': '1' }, body: JSON.stringify(body) })
+      .then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
+      .then(function (x) {
+        if (x.j && x.j.ok) { banner('ok', 'Done: ' + x.j.status + (x.j.publishing ? ' — publishing now; the Market page updates within a minute.' : '') + (x.j.status === 'scheduled' ? ' — will publish on its effective date.' : '')); load(); }
+        else { banner('bad', 'Not done: ' + ((x.j && x.j.error) || ('HTTP ' + x.s)) + (x.s === 401 ? ' — sign in at /admin first, then retry.' : '')); [b1, b2].forEach(function (b) { if (b) b.disabled = false; }); }
+      }).catch(function () { banner('bad', 'Network error — nothing was changed.'); [b1, b2].forEach(function (b) { if (b) b.disabled = false; }); });
+  }
+
+  function load() {
+    fetch('/api/ogra-monitor', { credentials: 'same-origin' }).then(function (r) {
+      if (r.status === 401) { banner('warn', 'Admin sign-in required. Open /admin, sign in, then reload this page.'); return null; }
+      if (!r.ok) { banner('bad', 'Could not load (HTTP ' + r.status + ').'); return null; }
+      return r.json();
+    }).then(function (d) {
+      if (!d) return; banner('', '');
+      renderHealth(d);
+      var docs = $('docs'); docs.textContent = '';
+      if (!d.docs.length) docs.appendChild(el('div', { cls: 'card muted', text: 'No notifications processed yet. The first hourly run records a baseline and examines the three newest fuel notices.' }));
+      d.docs.forEach(function (x) { docs.appendChild(renderDoc(x, d.today)); });
+      var n = $('notices'); n.textContent = '';
+      if (!d.notices.length) n.appendChild(el('span', { cls: 'muted', text: 'None yet.' }));
+      else { var t = el('table'); t.appendChild(tr(['Effective', 'Petrol', 'HSD', 'Doc', 'Approved by', 'Approved at'], true)); d.notices.forEach(function (x) { t.appendChild(tr([x.effective, x.petrol, x.diesel, '#' + x.docId, x.approvedBy, x.approvedAt])); }); n.appendChild(t); }
+      var l = $('log'); l.textContent = '';
+      if (!d.log.length) l.appendChild(el('span', { cls: 'muted', text: 'No events yet.' }));
+      else { var lt = el('table'); lt.appendChild(tr(['When (UTC)', 'Event', 'Doc', 'Detail'], true)); d.log.forEach(function (x) { lt.appendChild(tr([x.at, x.type, x.id, x.detail])); }); l.appendChild(lt); }
+    }).catch(function () { banner('bad', 'Network error while loading.'); });
+  }
+  load();
+})();
+</script>
+</body>
+</html>

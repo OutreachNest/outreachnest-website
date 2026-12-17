@@ -15,7 +15,13 @@ export function summary(label){ console.log(`${label}: ${pass} passed, ${fail} f
 
 // Reviewed fuel fix (17 Dec 2026): strips the effective-date guard + its in-place edits so other fuel lines stay byte-compared.
 export const stripFuelFix = s => {
-  let r = s.replace(/\/\/ ==== FUEL_EFFECTIVE_GUARD BEGIN[\s\S]*?\/\/ ==== FUEL_EFFECTIVE_GUARD END ====\n\n/, '');
+  let r = s.replace(/\/\/ ==== OGRA_MONITOR BEGIN[\s\S]*?\/\/ ==== OGRA_MONITOR END ====\n\n\n/, '');
+  r = r.replace(/\/\/ ==== FUEL_EFFECTIVE_GUARD BEGIN[\s\S]*?\/\/ ==== FUEL_EFFECTIVE_GUARD END ====\n\n/, '');
+  // OGRA monitor hooks (reviewed 17 Dec 2026): reverse the four one-line insertions so every other line stays byte-compared
+  r = r.split('FUEL_OGRA_NOTICES.concat(FUEL_DYNAMIC_NOTICES).find(').join('FUEL_OGRA_NOTICES.find(');
+  r = r.replace("    // OGRA notification monitor: detects/validates official notices and alerts the owner; never publishes a price by itself.\n    ctx.waitUntil(ogmRun(env).catch(e => console.error('[ogm] cron error:', e && e.message)));\n", '');
+  r = r.replace('    { const _ogm = await ogmRoute(request, url, env, ctx); if (_ogm) return _ogm; }   // OGRA monitor routes (/ogra-monitor, /api/ogra-monitor*)\n', '');
+  r = r.replace('      await ogmLoadNotices(env);\n      const fuelRef', '      const fuelRef');
   const rev = (a, b) => { r = r.split(b).join(a); };
   rev("      const effective  = (petrolRow && petrolRow.effective_date)\n        ? String(petrolRow.effective_date).slice(0, 10)\n        : new Date().toISOString().slice(0, 10);", "      // No invented date: a missing/invalid effective_date is flagged (effectiveInferred) and handled by fuelApplyEffectiveGuard.\n      const srcEff     = (petrolRow && petrolRow.effective_date) ? pxIsoDate(String(petrolRow.effective_date).slice(0, 10)) : null;\n      const effective  = srcEff || fuelPktToday();");
   rev("          effective,\n          fetchedAt: Date.now(),\n          source: 'autoones.com',", "          effective,\n          ...(srcEff ? {} : { effectiveInferred: true }),\n          fetchedAt: Date.now(),\n          source: 'autoones.com',");

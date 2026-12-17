@@ -111,14 +111,15 @@ const sPub = await (await W.fetch(new Request('https://getoutreachnest.com/api/o
 t('I3 public status shows monitor health and counts, no secrets', sPub.ok && sPub.lastOkAt && sPub.consecutiveFailures === 0 && sPub.counts.matches_production === 3 && !/rk|owner@example|sess-secret/.test(JSON.stringify(sPub)));
 t('I4 monitor writes only ogm:* keys of its own (plus the pre-existing pipelines)', [...kv.m.keys()].filter((k) => k.startsWith('ogm:')).every((k) => /^ogm:(state|doc:\d+|log|notices)$/.test(k)));
 
-// new notice effective 18 Dec (issued 17 Dec): must wait for owner approval
+// new notice effective 18 Dec (issued 17 Dec): fully verified -> published AUTOMATICALLY (scheduled, as 18 Dec is still in the future)
 listing = [L('19400', 'December 18, 2026'), ...listing]; pdfs['19400'] = pdfFor({ issued: 'December 17, 2026', exD: '2026-12-17', newD: '2026-12-18', ep: 306, np: 300, ed: 315, nd: 310 });
 const pdfBefore = calls.pdf; await cron();
 const d1 = await doc('19400');
-t('I5 new notice detected -> PENDING OWNER APPROVAL with extracted values and flags none', d1.status === 'awaiting_approval' && d1.parsed.effective === '2026-12-18' && d1.parsed.next.petrol === 300 && d1.flags.length === 0 && calls.pdf === pdfBefore + 1);
-t('I6 one alert e-mail with all mandated fields', mails.length === 1 && /PENDING OWNER APPROVAL/.test(mails[0].subject) && ['19400', '2026-12-17', '2026-12-18', '306 / 315', '300 / 310', 'https://www.ogra.org.pk/download/19400?lang=en', 'ogra-monitor'].every((x) => mails[0].html.includes(x)));
+t('I5 verified notice detected -> AUTO-PUBLISHED as scheduled with extracted values, no flags, no owner approval', d1.status === 'scheduled' && d1.autoPublished === true && d1.parsed.effective === '2026-12-18' && d1.parsed.next.petrol === 300 && d1.flags.length === 0 && d1.decision.action === 'auto_publish' && calls.pdf === pdfBefore + 1);
+t('I6 one informational e-mail (AUTO-PUBLISHED) with all fields', mails.length === 1 && /AUTO-PUBLISHED/.test(mails[0].subject) && ['19400', '2026-12-17', '2026-12-18', '306 / 315', '300 / 310', 'https://www.ogra.org.pk/download/19400?lang=en', 'ogra-monitor'].every((x) => mails[0].html.includes(x)));
 t('I7 evidence recorded: SHA-256, size, extracted lines; dates kept apart (issued vs effective vs detected)', /^[0-9a-f]{64}$/.test(d1.evidence.sha256) && d1.evidence.lines.length > 5 && d1.parsed.issued === '2026-12-17' && d1.parsed.effective === '2026-12-18' && d1.discoveredAt.startsWith('2026-12-17'));
-t('I8 nothing reaches production: no Sheet write carries 300/310 and no notice is created', !posts.some((p) => p.petrol === 300) && (await kv.get('ogm:notices')) === null);
+const ntAuto = JSON.parse(await kv.get('ogm:notices') || '[]');
+t('I8 audit trail + ledger: automatic notice recorded (who/when/URL/hash); no Sheet write before its effective date', ntAuto.length === 1 && ntAuto[0].effective === '2026-12-18' && ntAuto[0].auto === true && /automatic/.test(ntAuto[0].approvedBy) && d1.decision.sha256 === d1.evidence.sha256 && !posts.some((p) => p.petrol === 300));
 const pdfAfter = calls.pdf, mailsAfter = mails.length; await cron(); await cron();
 t('I9 re-runs do not re-download, re-process or re-alert (no repeated alerts)', calls.pdf === pdfAfter && mails.length === mailsAfter);
 
@@ -149,20 +150,19 @@ const req = (path, o = {}) => new Request('https://getoutreachnest.com' + path, 
 const call = async (path, o) => { Date.now = () => now; const r = await W.fetch(req(path, o), env, ctx()); Date.now = realNow; return r; };
 const post = (obj, over = {}) => call('/api/ogra-monitor-action', { method: 'POST', body: JSON.stringify(obj), headers: Object.assign({ 'Content-Type': 'application/json', 'X-OGM-Action': '1', Cookie: cookie('sess-secret') }, over) });
 t('A1 monitor data needs the admin session (401 without it)', (await call('/api/ogra-monitor')).status === 401);
-t('A2 approving without a session is refused and changes nothing', (await call('/api/ogra-monitor-action', { method: 'POST', body: JSON.stringify({ id: '19400', action: 'approve', petrol: 300, diesel: 310, effective: '2026-12-18' }), headers: { 'X-OGM-Action': '1' } })).status === 401 && (await kv.get('ogm:notices')) === null);
+t('A2 approving without a session is refused and changes nothing', (await call('/api/ogra-monitor-action', { method: 'POST', body: JSON.stringify({ id: '19403', action: 'approve', petrol: 295, diesel: 305, effective: '2026-12-19' }), headers: { 'X-OGM-Action': '1' } })).status === 401 && JSON.parse(await kv.get('ogm:notices')).length === 1);
 t('A3 a forged/invalid session cookie is refused', (await call('/api/ogra-monitor-action', { method: 'POST', body: '{}', headers: { 'X-OGM-Action': '1', Cookie: cookie('wrong') } })).status === 401);
-t('A4 cross-origin approval is refused even with a valid session', (await post({ id: '19400', action: 'approve', petrol: 300, diesel: 310, effective: '2026-12-18' }, { Origin: 'https://evil.example', Referer: 'https://evil.example/' })).status === 403);
-t('A5 the custom action header is required (CSRF defence in depth)', (await post({ id: '19400', action: 'approve', petrol: 300, diesel: 310, effective: '2026-12-18' }, { 'X-OGM-Action': '0' })).status === 403);
+t('A4 cross-origin approval is refused even with a valid session', (await post({ id: '19403', action: 'approve', petrol: 295, diesel: 305, effective: '2026-12-19' }, { Origin: 'https://evil.example', Referer: 'https://evil.example/' })).status === 403);
+t('A5 the custom action header is required (CSRF defence in depth)', (await post({ id: '19403', action: 'approve', petrol: 295, diesel: 305, effective: '2026-12-19' }, { 'X-OGM-Action': '0' })).status === 403);
 const ov = await (await call('/api/ogra-monitor', { headers: { Cookie: cookie('sess-secret') } })).json();
-t('A6 admin view lists documents, pending counts, audit log and e-mail channel state', ov.ok && ov.docs.some((d) => d.id === '19400' && d.status === 'awaiting_approval') && ov.emailConfigured === true && ov.log.length > 5);
-t('A7 invalid prices are refused', (await post({ id: '19400', action: 'approve', petrol: 5, diesel: 310, effective: '2026-12-18' })).status === 400);
-// approve the 18 Dec notice while "today" is 17 Dec: future effective date -> scheduled, not published early
-const ap = await (await post({ id: '19400', action: 'approve', petrol: 300, diesel: 310, effective: '2026-12-18', note: 'checked against OGRA PDF' })).json();
-t('A8 future effective date: approval is SCHEDULED, publishing not started', ap.ok && ap.status === 'scheduled' && ap.publishing === false);
+t('A6 admin view lists documents, pending counts, audit log and e-mail channel state', ov.ok && ov.docs.some((d) => d.id === '19400' && d.status === 'scheduled') && ov.docs.some((d) => d.id === '19403' && d.status === 'needs_review') && ov.emailConfigured === true && ov.log.length > 5);
+t('A7 invalid prices are refused', (await post({ id: '19403', action: 'approve', petrol: 5, diesel: 305, effective: '2026-12-19' })).status === 400);
+// the 18 Dec notice was auto-published while "today" is 17 Dec: future effective date -> scheduled, not published early
+t('A8 future effective date: automatic publication is SCHEDULED, nothing written yet', (await doc('19400')).status === 'scheduled' && !posts.some((p) => p.petrol === 300));
 const nt = JSON.parse(await kv.get('ogm:notices'));
-t('A9 approved notice recorded with who/when/source reference and OGRA URL', nt.length === 1 && nt[0].effective === '2026-12-18' && nt[0].approvedBy && nt[0].approvedAt && /19400/.test(nt[0].ref) && nt[0].url.startsWith('https://www.ogra.org.pk/download/19400'));
+t('A9 automatic notice recorded with who/when/source reference and OGRA URL', nt.length === 1 && nt[0].effective === '2026-12-18' && nt[0].approvedBy && nt[0].approvedAt && /19400/.test(nt[0].ref) && nt[0].url.startsWith('https://www.ogra.org.pk/download/19400'));
 await cron(0); t('A10 before the effective date the cron writes NO 18 Dec record (never published early)', !posts.some((p) => p.date === '18 Dec 2026'));
-t('A11 approving the same document twice is refused', (await post({ id: '19400', action: 'approve', petrol: 300, diesel: 310, effective: '2026-12-18' })).status === 409);
+t('A11 approving an already auto-published document is refused', (await post({ id: '19400', action: 'approve', petrol: 300, diesel: 310, effective: '2026-12-18' })).status === 409);
 t('A12 a different price for an already-approved effective date is refused unless explicitly superseded', (await post({ id: '19402', action: 'approve', petrol: 301, diesel: 311, effective: '2026-12-18' })).status === 409);
 // on the effective date (00:00 PKT = 19:00Z): cron publishes OGRA values through the existing path, even if the aggregator is down
 now = Date.parse('2026-12-17T19:00:00Z') - 60000; hist = [{ date: '17 Dec 2026', petrol: 306, diesel: 315 }, ...hist.slice(1)];
@@ -176,6 +176,14 @@ t('A17 an older notice than the newest stored record cannot be approved (history
 t('A18 reject needs the admin session and records the decision', (await post({ id: '19402', action: 'reject', note: 'duplicate of wrong source' })).status === 200 && (await doc('19402')).status === 'rejected_owner' && (await doc('19402')).decision.by);
 t('A19 owner-entered values differing from the extraction are marked as an override (manual-review path)', await (async () => { const r = await (await post({ id: '19403', action: 'approve', petrol: 294, diesel: 304, effective: '2026-12-19' })).json(); return r.ok && r.ownerOverrodeExtraction === true; })());
 const nt2 = JSON.parse(await kv.get('ogm:notices')); t('A20 withdraw removes a not-yet-published approval; a published one cannot be withdrawn', (await post({ id: '19403', action: 'withdraw' })).status === 200 && JSON.parse(await kv.get('ogm:notices')).length === nt2.length - 1 && (await post({ id: '19400', action: 'withdraw' })).status === 409);
+// legacy state: a notice left in the retired awaiting_approval state is re-verified against the original PDF and published automatically
+{ const lid = '19407'; listing = [L(lid, 'December 22, 2026'), ...listing]; pdfs[lid] = pdfFor({ issued: 'December 18, 2026', exD: '2026-12-18', newD: '2026-12-22', ep: 300, np: 298, ed: 310, nd: 308 });
+  const lurl = 'https://www.ogra.org.pk/download/' + lid + '?lang=en';
+  await kv.put('ogm:doc:' + lid, JSON.stringify({ id: lid, title: 'OGRA Announces Fuel Prices for December 22, 2026', url: lurl, status: 'awaiting_approval', discoveredAt: '2026-12-17T20:00:00Z', attempts: 1 }));
+  const s0 = await st(); s0.idx[lid] = { s: 'awaiting_approval', t: 'OGRA Announces Fuel Prices for December 22, 2026', at: '2026-12-17T20:00:00Z' }; await kv.put('ogm:state', JSON.stringify(s0));
+  const pdfN = calls.pdf; await cron(); const dl = await doc(lid);
+  t('A23 legacy awaiting_approval notice is re-verified from the original PDF and auto-published (scheduled)', calls.pdf === pdfN + 1 && dl.status === 'scheduled' && dl.autoPublished === true && JSON.parse(await kv.get('ogm:notices')).some((x) => x.effective === '2026-12-22' && x.petrol === 298 && x.auto === true));
+  t('A24 uncertain / conflicting notices were NOT auto-published (19402 conflict, 19403 uncertain, 19406 differs from production)', !JSON.parse(await kv.get('ogm:notices')).some((x) => ['19402', '19406'].includes(x.docId)) && (await doc('19406')).status === 'needs_review'); }
 const page = await call('/ogra-monitor'); t('A21 review page is served noindex, no-store', page.status === 200 && /noindex/.test(page.headers.get('x-robots-tag')) && page.headers.get('cache-control') === 'no-store');
 t('A22 Phase A verifier routes and fuel-update still gated (unauthenticated writes refused)', (await call('/api/fuel-update', { method: 'POST', body: '{}' })).status === 401);
 summary('ogra monitor');

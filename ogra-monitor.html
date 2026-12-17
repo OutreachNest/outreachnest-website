@@ -25,7 +25,7 @@ a{color:var(--blue)}details summary{cursor:pointer;font-size:13px;color:var(--mu
 <body>
 <main>
 <h1>OGRA Notification Monitor</h1>
-<p class="sub">Owner-only. Detects official OGRA petrol/HSD notifications, validates them, and waits for your approval. Nothing is published until you approve. <a href="/admin">Admin sign-in</a></p>
+<p class="sub">Owner-only audit view. Official OGRA petrol/HSD notifications are detected, validated and published automatically; only uncertain, conflicting or failed notices wait here for your review. <a href="/admin">Admin sign-in</a></p>
 <div id="msg" role="status" aria-live="polite"></div>
 <section id="health" class="card" aria-label="Monitor health"></section>
 <h2>Notifications</h2>
@@ -69,7 +69,7 @@ a{color:var(--blue)}details summary{cursor:pointer;font-size:13px;color:var(--mu
     var card = el('div', { cls: 'card' });
     card.appendChild(el('div', { cls: 'row' }, [
       el('strong', { text: d.title || ('OGRA document #' + d.id) }),
-      el('span', { cls: 'pill ' + st, text: st === 'awaiting_approval' ? 'PENDING OWNER APPROVAL' : st.replace(/_/g, ' ').toUpperCase() }),
+      el('span', { cls: 'pill ' + st, text: st === 'awaiting_approval' ? 'RE-VERIFYING (AUTOMATIC)' : st.replace(/_/g, ' ').toUpperCase() }),
       el('a', { href: d.url, target: '_blank', rel: 'noopener noreferrer', text: 'Open original OGRA document' })
     ]));
     var t = el('table');

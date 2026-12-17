@@ -4375,9 +4375,11 @@ async function fuelApplyEffectiveGuard(result, env, nowMs) {
 
 // ==== OGRA_MONITOR BEGIN — automated detection of official OGRA petrol/HSD notifications (added 17 Dec 2026) ====
 // Purpose: remove the manual code-ledger dependency. Hourly (existing cron) the Worker reads OGRA's own press-release listing, downloads
-// NEW "Fuel Prices" PDFs from www.ogra.org.pk only, extracts the notice text (never executes PDF content), validates it and raises a
-// PENDING OWNER APPROVAL alert. NOTHING reaches production prices without an owner approval; an approved notice joins the code ledger
-// (FUEL_OGRA_NOTICES) as a dynamic ledger entry and is published by the existing, incident-proven fuel path on its EFFECTIVE date.
+// NEW "Fuel Prices" PDFs from www.ogra.org.pk only, extracts the notice text (never executes PDF content) and validates it.
+// A notice that passes EVERY check (official host, readable PDF, complete table, consistent dates, prices in range, matches the production
+// price in force, strictly newer than the stored history, no duplicate/conflict) is PUBLISHED AUTOMATICALLY (see ogmAutoPublish): it joins the
+// dynamic ledger and is written to the Sheet by the existing, incident-proven fuel path on its EFFECTIVE date (future dates are scheduled).
+// Anything uncertain, conflicting or failed stays in needs_review/conflict and is never published without the owner. Aggregators are never used.
 // Dates are kept apart: issued (dateline) / effective (table header "New (dd-Mon-yy)") / detectedAt (this Worker's clock). The current date
 // is never used as an effective date. Aggregators are never consulted here.
 // KV keys (all under ogm:): state, doc:<id>, notices, log. Nothing here touches Phase A, the Durable Object limiter or verifier auth.
@@ -4626,11 +4628,36 @@ function ogmClassify(doc, parsed, ex, hist, others, nowMs) {
   return { status: soft.length ? 'needs_review' : 'awaiting_approval', flags };
 }
 
+// Automatic publication of a fully verified official notice. Returns { published, status, reason }.
+// Every check below must pass; otherwise the notice is NOT published (reason is recorded and it goes to needs_review).
+async function ogmAutoPublish(env, doc, parsed, ex, hist, nowMs) {
+  const today = fuelPktToday(nowMs), nowIso = new Date(nowMs).toISOString();
+  const no = (reason) => ({ published: false, reason });
+  if ((doc.flags || []).length) return no('flags_present');
+  if (ex && ex.uncertain) return no('extraction_uncertain');
+  if (!parsed.ok || !parsed.hasOgra || !parsed.issued || !parsed.effective) return no('incomplete_notice');
+  if (!/^https:\/\/www\.ogra\.org\.pk\/download\/\d{1,8}\?lang=en$/.test(doc.url || '')) return no('source_not_official_ogra_url');
+  if (!doc.evidence || !doc.evidence.sha256) return no('no_evidence');
+  if (!hist[0]) return no('production_history_unavailable');
+  if (!(parsed.effective > hist[0].effective)) return no('not_newer_than_stored_history');
+  if (Date.parse(parsed.effective) > Date.parse(today) + 14 * 86400000) return no('effective_too_far_ahead');
+  if (Date.parse(parsed.issued) > Date.parse(today) + 86400000) return no('issue_date_in_future');
+  const notices = (await ogmGet(env, 'ogm:notices')) || [];
+  const clash = notices.concat(FUEL_OGRA_NOTICES).find((x) => x.effective === parsed.effective && (!ogmEq(x.petrol, parsed.next.petrol) || !ogmEq(x.diesel, parsed.next.diesel)));
+  if (clash) return no('conflicting_notice_for_effective_date');
+  const future = parsed.effective > today;
+  const rec = { effective: parsed.effective, petrol: parsed.next.petrol, diesel: parsed.next.diesel, issued: parsed.issued, ref: 'OGRA ' + (doc.title || 'notification') + ' (doc #' + doc.id + ')', url: doc.url, verifiedAt: doc.evidence.fetchedAt || nowIso, docId: doc.id, approvedBy: 'automatic: validated official OGRA notice', approvedAt: nowIso, auto: true };
+  await ogmPut(env, 'ogm:notices', notices.filter((x) => x.effective !== rec.effective).concat(rec).sort((a, b) => a.effective < b.effective ? -1 : 1).slice(-60));
+  _ogmNoticesAt = 0;
+  doc.decision = { action: 'auto_publish', by: rec.approvedBy, at: nowIso, effective: rec.effective, petrol: rec.petrol, diesel: rec.diesel, sha256: doc.evidence.sha256 };
+  return { published: true, status: future ? 'scheduled' : 'approved' };
+}
+
 async function ogmSendAlert(env, doc, kind) {
   const key = env.RESEND_API_KEY, to = env.RECOVERY_EMAIL;
   if (!key || !to) return { sent: false, channel: 'none' };
   const p = doc.parsed || {}, cur = doc.production || {};
-  const label = kind === 'awaiting_approval' ? 'PENDING OWNER APPROVAL' : kind === 'conflict' ? 'CONFLICTING OGRA NOTIFICATIONS — MANUAL REVIEW' : kind === 'stalled' ? 'PUBLICATION STALLED' : 'NEEDS MANUAL REVIEW';
+  const label = kind === 'auto_published' ? 'AUTO-PUBLISHED (verified official OGRA notice)' : kind === 'awaiting_approval' ? 'PENDING OWNER APPROVAL' : kind === 'conflict' ? 'CONFLICTING OGRA NOTIFICATIONS — MANUAL REVIEW' : kind === 'stalled' ? 'PUBLICATION STALLED' : 'NEEDS MANUAL REVIEW';
   const row = (a, b) => '<tr><td style="padding:4px 10px;border:1px solid #ccc"><b>' + ogmEsc(a) + '</b></td><td style="padding:4px 10px;border:1px solid #ccc">' + ogmEsc(b) + '</td></tr>';
   const html = '<h2 style="margin:0 0 8px">' + ogmEsc(label) + '</h2><table style="border-collapse:collapse;font-family:Arial,sans-serif;font-size:14px">'
     + row('Notification', doc.title + ' (OGRA document #' + doc.id + ')')
@@ -4640,8 +4667,8 @@ async function ogmSendAlert(env, doc, kind) {
     + row('Proposed Petrol / HSD', p.next && p.next.petrol ? p.next.petrol + ' / ' + p.next.diesel : 'not extracted')
     + row('Verification status', label + (doc.flags && doc.flags.length ? ' — flags: ' + doc.flags.join(', ') : ' — no validation flags'))
     + row('Source document', doc.url) + '</table>'
-    + '<p>Review, open the original OGRA document and approve or reject here: <a href="' + OGM_REVIEW_URL + '">' + OGM_REVIEW_URL + '</a></p>'
-    + '<p style="color:#666;font-size:12px">Nothing is published until you approve. Sent by the OGRA notification monitor.</p>';
+    + '<p>' + (kind === 'auto_published' ? 'Audit trail' : 'Review, open the original OGRA document and approve or reject here') + ': <a href="' + OGM_REVIEW_URL + '">' + OGM_REVIEW_URL + '</a></p>'
+    + '<p style="color:#666;font-size:12px">' + (kind === 'auto_published' ? 'Published automatically after all validation checks passed; no action needed. Audit trail: ' : 'Not published; needs your review. ') + 'Sent by the OGRA notification monitor.</p>';
   try {
     const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
       body: JSON.stringify({ from: 'OutreachNest <noreply@getoutreachnest.com>', to: [to], subject: label + ' — OGRA fuel prices effective ' + (p.effective || doc.title), html }), signal: AbortSignal.timeout(10000) });
@@ -4677,9 +4704,15 @@ async function ogmProcessDoc(env, st, entry, log, hist, nowMs) {
     for (const id of Object.keys(st.idx || {})) { if (id !== doc.id && st.idx[id].e === parsed.effective && parsed.effective) { const o = await ogmGet(env, 'ogm:doc:' + id); if (o) others.push(o); } }
     const c = ogmClassify(doc, parsed, ex, hist, others, nowMs);
     doc.status = c.status; doc.flags = c.flags; doc.classifiedAt = nowIso;
+    if (c.status === 'awaiting_approval') {   // all classification checks passed: publish automatically, or block with a recorded reason
+      const ap = await ogmAutoPublish(env, doc, parsed, ex, hist, nowMs);
+      if (ap.published) { doc.status = ap.status; doc.autoPublished = true; c.status = ap.status; log.push({ type: 'auto_published', id: doc.id, detail: ap.status + ' effective ' + doc.decision.effective + ' ' + doc.decision.petrol + '/' + doc.decision.diesel }); }
+      else { doc.status = 'needs_review'; doc.flags = c.flags.concat('auto_publish_blocked:' + ap.reason); c.status = 'needs_review'; c.flags = doc.flags; }
+    }
     log.push({ type: c.status === 'rejected_auto' ? 'rejected' : c.status === 'conflict' ? 'conflict' : c.status === 'awaiting_approval' ? 'awaiting_approval' : c.status === 'needs_review' ? 'needs_review' : 'classified', id: doc.id, detail: c.status + (c.flags.length ? ' [' + c.flags.join(',') + ']' : '') });
-    if (['awaiting_approval', 'needs_review', 'conflict'].includes(c.status) && !doc.alertedAt) {
-      const a = await ogmSendAlert(env, doc, c.status);
+    if (['needs_review', 'conflict'].includes(c.status) || doc.autoPublished) {
+      if (doc.alertedAt) return doc;
+      const a = await ogmSendAlert(env, doc, doc.autoPublished ? 'auto_published' : c.status);
       doc.alert = a; if (a.sent) doc.alertedAt = nowIso;
       log.push({ type: 'alert', id: doc.id, detail: a.channel + (a.sent ? ' sent' : ' not sent') });
     }
@@ -4690,7 +4723,7 @@ async function ogmProcessDoc(env, st, entry, log, hist, nowMs) {
   return doc;
 }
 
-// One monitoring pass (called from scheduled()). Writes only ogm:* keys. Never publishes a price by itself.
+// One monitoring pass (called from scheduled()). Writes ogm:* keys; a fully verified official notice is added to the ledger (auto-publish) and the existing fuel path writes the Sheet.
 async function ogmRun(env, opts) {
   opts = opts || {};
   const nowMs = Date.now(), nowIso = new Date(nowMs).toISOString(), log = [];
@@ -4722,12 +4755,15 @@ async function ogmRun(env, opts) {
       for (const e of entries) if (!ogmRelevant(e.title) && !st.idx[e.id]) st.idx[e.id] = { s: 'ignored', t: e.title.slice(0, 90), at: nowIso };
       const unseen = rel.filter((e) => !st.idx[e.id] || ['processing'].includes(st.idx[e.id].s)).reverse();
       if (unseen.length > 5) for (const e of unseen.slice(0, unseen.length - 5)) st.idx[e.id] = { s: 'baseline', t: e.title.slice(0, 90), at: nowIso };
-      const todo = unseen.filter((e) => !st.idx[e.id] || st.idx[e.id].s === 'processing');
+      let todo = unseen.filter((e) => !st.idx[e.id] || st.idx[e.id].s === 'processing');
+      // Notices left in the retired owner-approval state are re-verified against the original PDF by the automatic pipeline (one per run).
+      if (!todo.length) { const aw = Object.keys(st.idx).find((i) => st.idx[i].s === 'awaiting_approval'); if (aw) { const d0 = await ogmGet(env, 'ogm:doc:' + aw); if (d0 && d0.status === 'awaiting_approval') { d0.status = 'processing'; d0.attempts = 0; delete d0.alertedAt; await ogmPut(env, 'ogm:doc:' + aw, d0); todo = [{ id: aw, title: d0.title, url: d0.url }]; log.push({ type: 'reverify', id: aw, detail: 'retired awaiting_approval state: re-verifying against the original OGRA PDF' }); } } }
       if (todo.length) { // at most ONE document per run: keeps CPU/subrequests small; the rest follow on the next hourly runs
         const hist = await ogmHistory(env);
         const doc = await ogmProcessDoc(env, st, todo[0], log, hist, nowMs);
         await ogmPut(env, 'ogm:doc:' + doc.id, doc);
         st.idx[doc.id] = { s: doc.status, t: doc.title.slice(0, 90), at: doc.discoveredAt, e: (doc.parsed && doc.parsed.effective) || null };
+        if (doc.autoPublished && doc.status === 'approved') { try { await fetchAndSaveFuelRates(env); } catch (e) { log.push({ type: 'publish_run_failed', id: doc.id, detail: String(e && e.message || e).slice(0, 80) }); } }
       }
     }
     await ogmVerifyPublication(env, st, log, nowMs);

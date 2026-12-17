@@ -1471,8 +1471,8 @@ function buildSheetMeta(result, sv) {
   const iso = /^\d{4}-\d{2}-\d{2}$/;
   const pick = (src, eff) => ({ source: src ? String(src).slice(0, 60) : '', effective: iso.test(eff || '') ? eff : '' });
   const m = {
-    petrol: pick(result.petrolSource || result.source, result.petrolEffective || result.effective),
-    diesel: pick(result.dieselSource || result.source, result.dieselEffective || result.effective),
+    petrol: pick(result.petrolSource || result.source, result.petrolEffective || (result.effectiveInferred ? '' : result.effective)),
+    diesel: pick(result.dieselSource || result.source, result.dieselEffective || (result.effectiveInferred ? '' : result.effective)),
   };
   if (sv && sv.ldo) m.ldo = pick(result.ldoSource, result.ldoEffective);                    // PSO only; unknown stays blank
   if (sv && sv.kerosene) m.kerosene = pick(result.keroseneSource || result.source, result.keroseneEffective || result.effective);
@@ -1489,11 +1489,15 @@ function finalizeFuelMeta(t) {
     const rm = sm[f] || {};
     meta[f] = {
       source: f === 'lpg' ? FUEL_OGRA_LPG_SOURCE : (rm.source || t[f + 'Source'] || null),
-      effective: (f === 'lpg' ? (t.lpgEffective || rm.effective) : (rm.effective || t[f + 'Effective'])) || null,
+      effective: fuelNormEffective(f === 'lpg' ? (t.lpgEffective || rm.effective) : (rm.effective || t[f + 'Effective'])) || null,
       fetchedAt: rm.fetchedAt || null,
       stale: t[f + 'Stale'] === true,
       ...(f === 'lpg' ? { reference: rm.reference || t.lpgRef || null } : {}),
     };
+    if ((f === 'petrol' || f === 'diesel') && meta[f].source === FUEL_OGRA_SOURCE) {
+      const n = FUEL_OGRA_NOTICES.find((x) => x.effective === meta[f].effective && x[f] === t[f]);
+      if (n) { meta[f].reference = n.ref; meta[f].sourceUrl = n.url; }
+    }
   }
   t.meta = meta;
   return t;
@@ -4260,6 +4264,91 @@ function mergeLpgConsumerHistory(history, rec) {
 // ==== PRICE_EXT END ====
 
 // ── Fuel scraper — called by cron every 6h ───────────────────────────────────
+// ==== FUEL_EFFECTIVE_GUARD BEGIN — official OGRA ledger + effective-date guards (added 17 Dec 2026) ====
+// Incident 17 Dec 2026: the aggregator (autoones.com) returned NO effective_date, the cron stamped "today" on its still-old prices
+// (311/319) and published them as the new 17 Dec price although OGRA's notification (16 Dec) set 306/315 effective 17 Dec.
+// Rules enforced below:
+//  1. A source record with no valid effective date is never treated as a new effective price ("inferred" date, flagged, shown as "effective date not recorded").
+//  2. An undated record whose Petrol/Diesel equal the latest stored record only CONFIRMS it (keeps the stored effective date; no new row).
+//  3. OGRA notifications recorded here are authoritative for Petrol/HSD: an aggregator/PSO value for the same or an older effective date never overrides them.
+//  4. A record with an effective date older than the latest stored record is never written (Sheet or KV).
+// Ledger entries are added ONLY from the official OGRA press release/notification (never from aggregators).
+const FUEL_OGRA_NOTICES = [
+  { effective: '2026-12-17', petrol: 306, diesel: 315, issued: '2026-12-16',
+    ref: 'OGRA press release 16-Dec-2026', url: 'https://www.ogra.org.pk/index.php/download/19311?lang=en', verifiedAt: '2026-12-17T06:08:00Z' },
+];
+const FUEL_OGRA_SOURCE = 'ogra.org.pk';
+function fuelPktToday(nowMs) { return new Date((nowMs === undefined ? Date.now() : nowMs) + 5 * 3600000).toISOString().slice(0, 10); }
+function fuelOgraNotice(todayIso) {
+  let best = null;
+  for (const n of FUEL_OGRA_NOTICES) if (n.effective <= todayIso && (!best || n.effective > best.effective)) best = n;
+  return best;
+}
+function fuelNormEffective(v) {            // any ISO date or Date.toString() -> YYYY-MM-DD (PKT) or ''
+  if (!v) return '';
+  const t = String(v).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(t)) return t;
+  const d = new Date(t);
+  return isNaN(d.getTime()) ? '' : new Date(d.getTime() + 5 * 3600000).toISOString().slice(0, 10);
+}
+async function fuelStoredLatest(env) {
+  const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const fromRow = (h) => {
+    if (!h || !(h.petrol > 0)) return null;
+    let eff = fuelNormEffective(h.effective);
+    if (!eff) { const dp = String(h.date || '').split(' '); const mo = MON.indexOf(dp[1]); if (dp.length === 3 && mo >= 0) eff = dp[2] + '-' + String(mo + 1).padStart(2, '0') + '-' + String(parseInt(dp[0], 10)).padStart(2, '0'); }
+    return eff ? { effective: eff, petrol: +h.petrol, diesel: +h.diesel } : null;
+  };
+  try {
+    if (env.APPS_SCRIPT_URL) {
+      const r = await fetch(env.APPS_SCRIPT_URL, { method: 'GET', signal: AbortSignal.timeout(8000) });
+      const d = JSON.parse(await r.text());
+      if (d && d.ok && Array.isArray(d.history) && d.history.length) { const x = fromRow(d.history[0]); if (x) return x; }
+    }
+  } catch (e) { /* fall back to KV */ }
+  try {
+    const raw = await env.LICENSE_KV.get('fuel_history');
+    const h = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(h) && h.length) return fromRow(h[0]);
+  } catch (e) { /* none */ }
+  return null;
+}
+async function fuelFlag(env, o) {
+  try { await env.LICENSE_KV.put('fuel_source_flags', JSON.stringify({ at: new Date().toISOString(), ...o }), { expirationTtl: 86400 * 14 }); } catch (e) { /* diagnostic only */ }
+}
+// Returns the (possibly corrected) record to publish, or null = do not write anything this run.
+async function fuelApplyEffectiveGuard(result, env, nowMs) {
+  const today = fuelPktToday(nowMs);
+  const stored = await fuelStoredLatest(env);
+  const eq = (a, b) => typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) < 0.005;
+  // Rule 2: undated source that merely repeats the stored Petrol/Diesel confirms the stored record; it must not open a new effective date.
+  if (result && result.effectiveInferred && stored && eq(result.petrol, stored.petrol) && eq(result.diesel, stored.diesel) && result.effective > stored.effective) {
+    await fuelFlag(env, { reason: 'undated_source_repeats_stored_prices', source: result.source, keptEffective: stored.effective });
+    result.effective = stored.effective;
+  }
+  // Rule 3: OGRA ledger is authoritative for Petrol/HSD.
+  const notice = fuelOgraNotice(today);
+  if (notice) {
+    if (!result) result = { petrol: notice.petrol, diesel: notice.diesel, kerosene: null, lpg: null, lpgUnit: 'PKR/kg', ldo: null, fetchedAt: nowMs === undefined ? Date.now() : nowMs };
+    if (!result.effective || result.effective <= notice.effective) {
+      if (!eq(result.petrol, notice.petrol) || !eq(result.diesel, notice.diesel)) {
+        await fuelFlag(env, { reason: 'source_disagrees_with_ogra', source: result.source || null, sourcePetrol: result.petrol, sourceDiesel: result.diesel, ograEffective: notice.effective, ograPetrol: notice.petrol, ograDiesel: notice.diesel, ograRef: notice.ref });
+      }
+      Object.assign(result, { petrol: notice.petrol, diesel: notice.diesel, effective: notice.effective, source: FUEL_OGRA_SOURCE,
+        petrolSource: FUEL_OGRA_SOURCE, dieselSource: FUEL_OGRA_SOURCE, petrolEffective: notice.effective, dieselEffective: notice.effective, ograRef: notice.ref });
+      delete result.effectiveInferred;
+    }
+  }
+  if (!result) return null;
+  // Rule 4: never write an older effective date over a newer stored one.
+  if (stored && result.effective && result.effective < stored.effective) {
+    await fuelFlag(env, { reason: 'older_effective_rejected', source: result.source || null, incoming: result.effective, stored: stored.effective });
+    return null;
+  }
+  return result;
+}
+// ==== FUEL_EFFECTIVE_GUARD END ====
+
 async function fetchAndSaveFuelRates(env) {
 
   // Helper: parse PSO HTML (production parser as deployed in Worker version 8c95b900;
@@ -4639,8 +4728,10 @@ async function fetchAndSaveFuelRates(env) {
       const stillPending = [];
       const failed = [];
       for (let i = 0; i < pending.length; i++) {
-        const item = pending[i];
+        let item = pending[i];
         if (out.busy) { stillPending.push(item); continue; }   // do not hammer a busy Apps Script
+        item = await fuelApplyEffectiveGuard(item, env);       // a queued record that is now stale/superseded is corrected or dropped, never replayed as-is
+        if (!item) continue;
         const r = await sheetsWriteAndVerify(item, env, { cronSync: true, sheetValues: item.sheetValues || null });
         if (r.ok) {
           // Sheet write succeeded — now safe to publish to KV. Re-apply stale carry-forward first:
@@ -4802,9 +4893,9 @@ async function fetchAndSaveFuelRates(env) {
       const diesel     = dieselRow ? parseFloat(dieselRow.price_pkr) : null;
       const kerosene   = keroRow   ? parseFloat(keroRow.price_pkr)   : null;
       const lpg        = lpgRow    ? parseFloat(lpgRow.price_pkr)    : null;
-      const effective  = (petrolRow && petrolRow.effective_date)
-        ? String(petrolRow.effective_date).slice(0, 10)
-        : new Date().toISOString().slice(0, 10);
+      // No invented date: a missing/invalid effective_date is flagged (effectiveInferred) and handled by fuelApplyEffectiveGuard.
+      const srcEff     = (petrolRow && petrolRow.effective_date) ? pxIsoDate(String(petrolRow.effective_date).slice(0, 10)) : null;
+      const effective  = srcEff || fuelPktToday();
       if (petrol && petrol > 200 && petrol < 500 && diesel && diesel > 200) {
         result = {
           petrol, diesel,
@@ -4813,6 +4904,7 @@ async function fetchAndSaveFuelRates(env) {
           lpgUnit: 'PKR/kg',
           ldo: null,          // fetched separately from PSO below
           effective,
+          ...(srcEff ? {} : { effectiveInferred: true }),
           fetchedAt: Date.now(),
           source: 'autoones.com',
         };
@@ -4912,8 +5004,9 @@ async function fetchAndSaveFuelRates(env) {
     console.warn('[fuel] LDO unavailable this run (PSO not parsed) — LDO/kerosene will be carried forward as stale if a last-known value exists');
   }
 
-  // ── Both sources failed — keep existing KV record intact ─────────────────────
-  if (!result) return;
+  // ── Effective-date guard + OGRA authority (see FUEL_EFFECTIVE_GUARD). null = nothing safe to write this run. ──
+  result = await fuelApplyEffectiveGuard(result, env);
+  if (!result) return;   // both sources failed or the record is older than the stored one — keep existing records intact
 
   // Snapshot of what was FRESHLY fetched this run. This (not the stale-carried values below) is
   // what the Sheet receives: unavailable secondary prices stay blank on a new date.

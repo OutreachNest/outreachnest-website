@@ -1,7 +1,7 @@
 // Brent / FRED reliability tests. No real network, no real timers: fetch and sleep are injected.
 // Run via: sh tests_price_ext/run_all.sh  (needs BASE_WORKER = production main, PATCHED_WORKER = this branch)
 import fs from 'fs';
-import { loadBlock, FakeKV, t, summary } from './harness.mjs';
+import { loadBlock, FakeKV, t, summary, stripFuelFix } from './harness.mjs';
 const X = loadBlock();
 const NOW = Date.parse('2026-12-15T10:00:00Z');
 const FRED = 'https://fred.stlouisfed.org';
@@ -189,7 +189,8 @@ for (const code of [400, 401, 403, 404]) {
   };
   // Phase A (reviewed addition): the SOLAR_VERIFIER block and the replacement of the two Referer-only solar write routes. Stripped from both sides so every other handler stays byte-compared.
   const stripSolarWrites = s => { const E = '// ==== SOLAR_VERIFIER END ====\n\n', a = s.indexOf('// ==== SOLAR_VERIFIER BEGIN'), b = s.indexOf(E); const r = a >= 0 ? s.slice(0, a) + s.slice(b + E.length) : s; const i = r.search(/    \/\/ ── Solar (Update POST|verifier auth \+ writes \(Phase A\))/), k = r.indexOf('    // ── Gold/Silver proxy'); return i >= 0 && k > i ? r.slice(0, i) + r.slice(k) : r; };
-  const [b1, b2] = cut(stripSolarWrites(base)), [c1, c2] = cut(stripSolar(stripSolarWrites(cur)));
+  // Reviewed fuel fix (17 Dec 2026, effective-date guard + OGRA ledger): stripped from the current file so every other fuel line stays byte-compared with production.
+  const [b1, b2] = cut(stripSolarWrites(base)), [c1, c2] = cut(stripSolar(stripSolarWrites(stripFuelFix(cur))));
   t('outside PRICE_EXT: file is byte-identical to production main (fuel, solar, PSO parser untouched)', b1 === c1 && b2 === c2 && b1.length > 100000);
   const region = s => { const a = s.indexOf('function parsePsoHtml'), b = s.indexOf('fetchAndSaveFuelRates', a); return a >= 0 ? s.slice(a, b > a ? b : a + 20000) : null; };
   t('PSO parser region present and identical to production', region(base) !== null && region(base) === region(cur));

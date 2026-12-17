@@ -957,7 +957,7 @@ function renderFuel(d){
     var m=d.meta&&d.meta[key];
     if(!m) return '';
     function esc(x){return String(x).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
-    var names={'autoones.com':'AutoOnes (aggregator)','psopk.com':'PSO supply-point (psopk.com)','manual-admin':'OutreachNest admin entry','ogra-producer':'OGRA producer price'};
+    var names={'autoones.com':'AutoOnes (aggregator)','psopk.com':'PSO supply-point (psopk.com)','manual-admin':'OutreachNest admin entry','ogra-producer':'OGRA producer price','ogra.org.pk':'OGRA notification (ogra.org.pk)'};
     var mon=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
     function dt(iso){var p=String(iso||'').slice(0,10).split('-');return p.length===3&&mon[parseInt(p[1],10)-1]?parseInt(p[2],10)+' '+mon[parseInt(p[1],10)-1]+' '+p[0]:null;}
     var parts=[];

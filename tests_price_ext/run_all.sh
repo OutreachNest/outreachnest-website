@@ -20,6 +20,7 @@ cp "$ROOT/market.html" "$TMP/patched_market.html"
 git -C "$ROOT" show "${HEAD_COMMIT:-7cf416f}:market.html" > "$TMP/head_market.html"
 echo "base   : $BASE_COMMIT  _worker.js sha256 $(sha256sum "$TMP/base_worker.mjs" | cut -c1-16)..."
 echo "patched: working tree _worker.js sha256 $(sha256sum "$TMP/patched_worker.mjs" | cut -c1-16)..."
+export PHASEA_BASE="${HEAD_COMMIT:-7cf416f}"
 export HEAD_WORKER="$TMP/head_worker.mjs" BASE_WORKER="$TMP/base_worker.mjs" PATCHED_WORKER="$TMP/patched_worker.mjs" BASE_MARKET="$TMP/base_market.html" PATCHED_MARKET="$TMP/patched_market.html" HEAD_MARKET="$TMP/head_market.html"
 cd "$HERE"
 node test_unit.mjs
@@ -37,4 +38,5 @@ node test_solar_admin_security.mjs
 node test_solar_entry_point.mjs
 node test_verifier_helper.mjs
 node test_solar_editor_browser.mjs   # real headless Chrome; exits non-zero (SKIPPED) if Playwright/Chrome/openssl are missing, unless ALLOW_BROWSER_SKIP=1
+node test_fuel_effective_guard.mjs
 echo "ALL SUITES PASSED"

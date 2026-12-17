@@ -1,7 +1,7 @@
 // Phase A: solar verifier authentication, validation, idempotency, audit. Local only: fake KV, fake Apps Script,
 // runtime-generated fake secrets and accounts. Any real network request throws. No production credential is used.
 import fs from 'fs'; import { execSync } from 'child_process'; import crypto from 'crypto';
-import { FakeKV, t, summary } from './harness.mjs';
+import { FakeKV, t, summary, stripFuelFix } from './harness.mjs';
 if (!process.env.PATCHED_WORKER || !process.env.HEAD_WORKER) { console.error('Run via: sh tests_price_ext/run_all.sh'); process.exit(2); }
 const NEWMOD = await import(process.env.PATCHED_WORKER); const NEW = NEWMOD.default, OLD = (await import(process.env.HEAD_WORKER)).default;
 const LIM = (await import('./fake_limiter.mjs')).makeLimiterFactory(NEWMOD.SvLimiter);
@@ -295,14 +295,14 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
 { // cron still fine and the solar cron writer untouched
   const a = fs.readFileSync(process.env.HEAD_WORKER, 'utf8'), b = fs.readFileSync(process.env.PATCHED_WORKER, 'utf8');
   const cut = (s, from, to, incl) => { const i = s.indexOf(from), k = s.indexOf(to, i); if (i < 0 || k < 0) throw new Error('marker ' + from); return s.slice(0, i) + s.slice(k + (incl ? to.length : 0)); };
-  const bN = cut(cut(b, '// ==== SOLAR_VERIFIER BEGIN', '// ==== SOLAR_VERIFIER END ====\n\n', true), '    // ── Solar verifier auth + writes (Phase A)', '    // ── Gold/Silver proxy', false);
+  const bN = cut(cut(stripFuelFix(b), '// ==== SOLAR_VERIFIER BEGIN', '// ==== SOLAR_VERIFIER END ====\n\n', true), '    // ── Solar verifier auth + writes (Phase A)', '    // ── Gold/Silver proxy', false);
   const aN = cut(a, '    // ── Solar Update POST', '    // ── Gold/Silver proxy', false);
   t('G byte-identity: _worker.js minus (new verifier block + new routes) equals 7cf416f minus (old Referer-only solar routes)', aN === bN);
   t('G the new block is the only addition: the old Referer-only guard strings no longer exist in the solar write path', !/suRef|sdRef/.test(b));
-  const head = (f) => execSync(`git -C "${ROOT}" show HEAD:${f}`, { maxBuffer: 1 << 26 }).toString();
+  const head = (f) => execSync(`git -C "${ROOT}" show ${process.env.PHASEA_BASE || "HEAD"}:${f}`, { maxBuffer: 1 << 26 }).toString();
   t('G Code.gs unchanged vs HEAD', fs.readFileSync(ROOT + 'Code.gs', 'utf8') === head('Code.gs'));
   t('G wrangler.toml differs from HEAD only by the added SV_LIMITER Durable Object binding + migration (every other line unchanged)', fs.readFileSync(ROOT + 'wrangler.toml', 'utf8').replace(/\[\[durable_objects\.bindings\]\][\s\S]*?new_sqlite_classes = \["SvLimiter"\]\n\n/, '') === head('wrangler.toml'));
-  const changed = execSync(`git -C "${ROOT}" status --porcelain`).toString().split('\n').filter(Boolean).map((l) => l.slice(3));
+  const changed = (process.env.PHASEA_BASE ? execSync(`git -C "${ROOT}" diff --name-only ${process.env.PHASEA_BASE}`).toString().split('\n').filter(Boolean) : execSync(`git -C "${ROOT}" status --porcelain`).toString().split('\n').filter(Boolean).map((l) => l.slice(3)));
   t('G only approved paths differ from HEAD (_worker.js, market.html, make_verifier_record.mjs, wrangler.toml, tests_price_ext/)', changed.every((p) => p === '_worker.js' || p === 'market.html' || p === 'make_verifier_record.mjs' || p === 'wrangler.toml' || p.startsWith('tests_price_ext/')));
   const mk = fs.readFileSync(ROOT + 'market.html', 'utf8');
   t('market.html: solar editor no longer hashes passwords client-side or holds a sadmUnlocked password gate', !/async function sadmVerify\(\)\{\s*var pass = document\.getElementById\('sadm-pass'\)\.value;\s*var hash/.test(mk) && !/hash === FADM_PASS_HASH/.test(mk.slice(mk.indexOf('function sadmSetCat'), mk.indexOf('async function sadmDeleteItem') + 2000)));

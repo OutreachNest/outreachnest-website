@@ -2363,6 +2363,21 @@ async function fadmSave(){
             <select id="sadm-unit" class="fadm-input"><option value="per panel">per panel</option><option value="per unit">per unit</option></select>
           </div>
         </div>
+        <div style="border:1px solid #3a2d10;border-radius:10px;padding:10px;margin-bottom:14px">
+          <div class="fadm-label" style="color:#f59e0b">Verification evidence (sab zaroori — verified record ke liye)</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:8px 0">
+            <div><div class="fadm-label">Brand *</div><input id="sadm-brand" type="text" maxlength="50" placeholder="e.g. Longi" class="fadm-input"></div>
+            <div><div class="fadm-label">Model *</div><input id="sadm-model" type="text" maxlength="80" placeholder="e.g. Hi-MO X6 LR5-72HTH" class="fadm-input"></div>
+          </div>
+          <div style="margin-bottom:8px"><div class="fadm-label">Specs / capacity *</div><input id="sadm-specs" type="text" maxlength="120" placeholder="e.g. 550W Mono PERC" class="fadm-input"></div>
+          <div style="margin-bottom:8px"><div class="fadm-label">Source (kis ne, kab ka quotation/listing) *</div><input id="sadm-source" type="text" maxlength="160" placeholder="e.g. Distributor name, quotation 17 Dec 2026" class="fadm-input"></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
+            <div><div class="fadm-label">Sources *</div><select id="sadm-srccount" class="fadm-input"><option value="1">1 (single source)</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select></div>
+            <div><div class="fadm-label">Verified on *</div><input id="sadm-date" type="date" class="fadm-input"></div>
+            <div><div class="fadm-label">GST *</div><select id="sadm-gst" class="fadm-input"><option value="">— chunein —</option><option value="inclusive">GST inclusive</option><option value="exclusive">GST exclusive</option><option value="unknown">GST unknown</option></select></div>
+          </div>
+          <div style="font-size:11px;color:#9aa4b2;margin-top:6px">Verified-by aap ke signed-in account se server khud lagata hai. GST rate yahan nahi likha jata; sirf treatment.</div>
+        </div>
         <button onclick="sadmSave()" id="sadm-save-btn" class="fadm-btn" style="background:#3a2d10;color:#f59e0b">💾 Save to Sheet</button>
         <div id="sadm-status" style="margin-top:10px;font-size:12px;text-align:center"></div>
         <a href="https://docs.google.com/spreadsheets/d/19YkxmNTe3xK3wgCL3g5YFTUV3nPy1dfw5ptdm-0bxNA/edit" target="_blank" rel="noopener" class="fadm-btn" style="display:block;margin-top:10px;text-align:center;text-decoration:none;background:#0f3460;color:#60a5fa;padding:12px;border-radius:10px;font-size:14px;font-weight:700;">📊 Open Solar Sheet</a>
@@ -2427,7 +2442,9 @@ function sadmMsg(code, status){
     bad_category:'Category sirf Panels, Inverters ya Batteries ho sakti hai.',
     bad_unit:'Unit sirf "per panel" ya "per unit" ho sakta hai.',
     bad_name:'Item name theek nahi (2-100 characters; sirf huroof, hindsay, space aur . , - _ / + ( ) & % # \' ; shuru mein = + - @ nahi).',
-    bad_price:'Price 1 se 10,000,000 ke darmiyan, ziyada se ziyada 2 decimal.'
+    bad_price:'Price 1 se 10,000,000 ke darmiyan, ziyada se ziyada 2 decimal.',
+    bad_brand:'Brand theek nahi (1-50 characters).', bad_model:'Model theek nahi (1-80 characters).', bad_specs:'Specs theek nahi (1-120 characters).', bad_source:'Source theek nahi (1-160 characters; shuru mein = + - @ nahi).',
+    bad_source_count:'Sources 1 se 5 ke darmiyan hon.', bad_last_verified:'Verified-on date theek nahi.', future_last_verified:'Verified-on date aane wali tareekh nahi ho sakti.', stale_last_verified:'Verified-on date 14 din se purani hai — taza verification chahiye.', bad_status:'Sirf verified record save ho sakta hai.', bad_gst_treatment:'GST treatment inclusive, exclusive ya unknown chunein.'
   };
   return m[code] || ('Request fail hui (' + (code || status) + ')');
 }
@@ -2539,7 +2556,12 @@ async function sadmSave(){
   var btn = document.getElementById('sadm-save-btn');
   sadmBusy = true; btn.textContent='Saving…'; btn.disabled=true;
   st.style.color='#facc15'; st.textContent='⏳ Google Sheet mein save ho raha hai...';
-  var body = { category: cat, name: name, price: price, unit: unit };
+  var brand=document.getElementById('sadm-brand').value.trim(), model=document.getElementById('sadm-model').value.trim(), specs=document.getElementById('sadm-specs').value.trim();
+  var source=document.getElementById('sadm-source').value.trim(), sdate=document.getElementById('sadm-date').value, gst=document.getElementById('sadm-gst').value;
+  var srcCount=Number(document.getElementById('sadm-srccount').value);
+  if(!brand||!model||!specs||!source||!sdate||!gst){ st.style.color='#f87171'; st.textContent='⚠️ Brand, model, specs, source, date aur GST zaroori hain (verified record ke liye)'; return; }
+  var btn = document.getElementById('sadm-save-btn');
+  var body = { category: cat, name: name, price: price, unit: unit, brand: brand, model: model, specs: specs, source: source, sourceCount: srcCount, lastVerified: sdate, status: 'verified', gstTreatment: gst };
   var kk = sadmKeyFor('/api/solar-update', body);
   var keepDisabled = false;
   try {
@@ -2558,6 +2580,7 @@ async function sadmSave(){
     setTimeout(function(){ btn.textContent='💾 Save to Sheet'; btn.disabled=false; }, 2500);
     document.getElementById('sadm-name').value='';
     document.getElementById('sadm-price').value='';
+    ['sadm-brand','sadm-model','sadm-specs','sadm-source','sadm-gst'].forEach(function(i){document.getElementById(i).value='';});
   } finally {
     sadmBusy = false;
     if(!keepDisabled){ btn.textContent='💾 Save to Sheet'; btn.disabled=false; }

@@ -57,7 +57,7 @@ const vis = (id) => page.evaluate((i) => getComputedStyle(document.getElementByI
 const txt = (id) => page.textContent('#' + id);
 const login = async (id, pw) => { await page.fill('#sadm-id', id); await page.fill('#sadm-pass', pw); await page.click('#sadm-login-btn'); await page.waitForTimeout(700); };
 const open = async () => { await page.goto(B + '/market', { waitUntil: 'load' }); await page.waitForTimeout(800); await page.click('.se-title a'); await page.waitForTimeout(500); };
-const fill = async (name, price) => { await page.fill('#sadm-name', name); await page.fill('#sadm-price', String(price)); };
+const fill = async (name, price) => { await page.fill('#sadm-name', name); await page.fill('#sadm-price', String(price)); await page.fill('#sadm-brand', 'Longi'); await page.fill('#sadm-model', 'Hi-MO X6'); await page.fill('#sadm-specs', '550W Mono PERC'); await page.fill('#sadm-source', 'Test Distributor quotation'); await page.fill('#sadm-date', new Date(Date.now() + 5 * 3600000).toISOString().slice(0, 10)); await page.selectOption('#sadm-gst', 'unknown'); };
 try {
   reset(); await open();
   // ── entry point ──

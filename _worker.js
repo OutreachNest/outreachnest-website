@@ -1843,7 +1843,7 @@ async function svHandleWrite(op, request, url, env) {
 
   const keyHash = await svSha256Hex(hd.key);
   const idemRef = keyHash.slice(0, 12);
-  const payloadHash = await svSha256Hex(JSON.stringify({ op, category: v.category, name: v.name, price: op === 'solar-upsert' ? v.price : null, unit: op === 'solar-upsert' ? v.unit : null, rec: v.brand ? [v.brand, v.model, v.specs, v.source, v.sourceCount, v.lastVerified, v.status, v.gstTreatment] : null }));
+  const payloadHash = await svSha256Hex(JSON.stringify({ op, category: v.category, name: v.name, price: op === 'solar-upsert' ? v.price : null, unit: op === 'solar-upsert' ? v.unit : null, ...(v.brand ? { rec: [v.brand, v.model, v.specs, v.source, v.sourceCount, v.lastVerified, v.status, v.gstTreatment] } : {}) }));
   const idemKey = `solar_idem:${verifier.id}:${keyHash}`;
 
   // Idempotency reservation: best-effort (KV has no compare-and-set); real safety is the idempotent Apps Script upsert.

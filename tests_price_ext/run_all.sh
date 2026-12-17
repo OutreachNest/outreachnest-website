@@ -43,4 +43,5 @@ node test_fuel_effective_guard.mjs
 node test_ogra_monitor.mjs
 node test_security_hardening.mjs
 node test_databank_data.mjs
+node test_solar_phase1b.mjs
 echo "ALL SUITES PASSED"

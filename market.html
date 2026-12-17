@@ -195,6 +195,7 @@ nav{background:#0d1a10;border-bottom:1px solid var(--border);position:sticky;top
 .se-pill{display:inline-block;font-size:10.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;padding:3px 9px;border-radius:999px;border:1px solid;white-space:nowrap;margin:0 6px 4px 0}
 .se-pill.v{color:var(--green);border-color:rgba(74,222,128,.55)}
 .se-pill.s{color:var(--yellow);border-color:rgba(251,191,36,.55)}
+.se-pill.g{color:var(--muted,#9aa4b2);border-color:rgba(154,164,178,.5)}
 .se-pill.x{color:var(--red);border-color:rgba(248,113,113,.55)}
 .se-na{border:1px dashed var(--border);border-radius:10px;padding:22px 16px;text-align:center;color:var(--muted);font-size:13px}
 .se-na b{display:block;font-size:14px;color:var(--dim);margin-bottom:4px}
@@ -1747,7 +1748,7 @@ setInterval(loadKSE30,60000);
 var SE_STALE_DAYS=14;            // current if re-verified within this many PKT calendar days; older = STALE (kept, greyed, dated)
 var SE_PANEL_RS_PER_W=null;      // owner-set sanity band {min:..,max:..} for panel Rs per watt; null = not enforced (no value invented)
 var SE_CATS=[{k:'panels',label:'Panels',one:'panel',noun:'panel'},{k:'inverters',label:'Inverters',one:'inverter'},{k:'batteries',label:'Batteries',one:'battery'}];
-var SE_ALIAS={brand:['brand'],model:['model'],category:['category'],specs:['specs','specifications','specification'],price:['price'],unit:['unit'],source:['source'],count:['sourcecount','sources'],date:['lastverified','verifiedon','verifieddate'],status:['verificationstatus','status'],verifier:['verifiedby','verifier']};
+var SE_ALIAS={brand:['brand'],model:['model'],category:['category'],specs:['specs','specifications','specification'],price:['price'],unit:['unit'],source:['source'],count:['sourcecount','sources'],date:['lastverified','verifiedon','verifieddate'],status:['verificationstatus','status'],verifier:['verifiedby','verifier'],gst:['gsttreatment','gst']};
 function seStr(v){return (typeof v==='string'||typeof v==='number')?String(v).trim():'';}
 function seMap(it){var m={};if(it&&typeof it==='object')Object.keys(it).forEach(function(k){m[String(k).toLowerCase().replace(/[^a-z0-9]/g,'')]=it[k];});return m;}
 function seGet(m,f){var a=SE_ALIAS[f];for(var i=0;i<a.length;i++){if(m[a[i]]!==undefined&&m[a[i]]!==null){var s=seStr(m[a[i]]);if(s)return s;}}return '';}
@@ -1771,7 +1772,7 @@ function seClassify(it,nowMs){
   if(seGet(m,'status').toLowerCase()!=='verified')return{state:'unverified',reason:'status'};
   var age=seToday(nowMs)-d;if(age<0)return{state:'unverified',reason:'future-date'};
   if(cat==='panels'&&SE_PANEL_RS_PER_W){var w=/(\d{2,4})\s*W\b/i.exec(r.specs);if(!w)return{state:'unverified',reason:'no-wattage'};var pw=r.price/+w[1];if(pw<SE_PANEL_RS_PER_W.min||pw>SE_PANEL_RS_PER_W.max)return{state:'unverified',reason:'price-band'};}
-  r.age=age;r.single=r.count===1;
+  r.age=age;r.single=r.count===1;var g=seGet(m,'gst').toLowerCase();r.gst=(g==='inclusive'||g==='exclusive')?g:'unknown';
   return{state:age>SE_STALE_DAYS?'stale':'verified',reason:'ok',rec:r};
 }
 // items -> {panels:[],inverters:[],batteries:[]} of drawable records. One row per exact brand+model+specs+unit (latest verification wins; same-day conflicting prices are dropped, never averaged).
@@ -1794,7 +1795,7 @@ var _SEM=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec
 function seDate(day){var d=new Date(day*86400000);return d.getUTCDate()+' '+_SEM[d.getUTCMonth()]+' '+d.getUTCFullYear();}
 function seAgo(n){return n===0?'today':n===1?'1 day ago':n+' days ago';}
 function seMoney(n){return 'Rs '+(Math.round(n)===n?n.toLocaleString('en-US'):n.toFixed(2));}
-function sePills(r){var h='';if(r.state==='stale')h+='<span class="se-pill x">Stale · '+r.age+' days</span>';else h+='<span class="se-pill v">Verified</span>';if(r.single)h+='<span class="se-pill s">Single source</span>';return h;}
+function sePills(r){var h='';if(r.state==='stale')h+='<span class="se-pill x">Stale · '+r.age+' days</span>';else h+='<span class="se-pill v">Verified</span>';if(r.single)h+='<span class="se-pill s">Single source</span>';h+='<span class="se-pill g">'+(r.gst==='inclusive'?'GST incl.':r.gst==='exclusive'?'GST excl.':'GST status unknown')+'</span>';return h;}
 function seRows(list){
   var t='<table class="se-tbl"><colgroup><col style="width:9%"><col style="width:12%"><col style="width:15%"><col style="width:11%"><col style="width:8%"><col style="width:15%"><col style="width:10%"><col style="width:12%"><col style="width:8%"></colgroup><thead><tr><th>Brand</th><th>Model</th><th>Specifications</th><th>Price</th><th>Unit</th><th>Source</th><th>Last verified</th><th>Status</th><th class="se-hh">History</th></tr></thead><tbody>';
   var c='<div class="se-cards">';

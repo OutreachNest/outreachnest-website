@@ -1539,6 +1539,369 @@ async function carryForwardStale(result, env) {
   }
 }
 
+// ==== SOLAR_VERIFIER BEGIN ====
+// Phase A: named-verifier authentication, strict validation, idempotency and audit for the two solar
+// write routes (/api/solar-update, /api/solar-delete) plus /api/verifier-login, -logout, -session.
+// Independent of the /admin login, requireFuelAdmin and makeSessionToken/verifySessionToken (all unchanged).
+// Accounts come from the SOLAR_VERIFIERS secret (JSON array). No account-creation code lives here.
+// Nothing in this block logs, stores or returns a password, cookie, token, HMAC input or the Apps Script secret.
+const SV_COOKIE = '__Host-on_vsess';
+const SV_SESSION_MS = 2 * 60 * 60 * 1000;               // 2 h absolute, no sliding renewal
+const SV_ROLES = { solar_admin: ['solar:update', 'solar:delete'], solar_editor: ['solar:update'] };
+const SV_CATEGORIES = ['Panels', 'Inverters', 'Batteries'];
+const SV_UNITS = ['per panel', 'per unit'];
+const SV_PBKDF2_MIN = 10000, SV_PBKDF2_MAX = 100000;     // 100,000 = Workers PBKDF2 ceiling (Not yet verified live)
+const SV_LOGIN_FAIL_LIMIT = 5, SV_LOGIN_FAIL_TTL = 900;
+const SV_WRITE_LIMIT_ID = 30, SV_WRITE_LIMIT_IP = 60;    // per minute, best-effort KV counters
+const SV_REQUEST_WINDOW_MS = 5 * 60 * 1000;
+const SV_UPSTREAM_TIMEOUT_MS = 15000;                    // mitigation, not a guarantee (Apps Script may finish later)
+const SV_LOOKUP_TIMEOUT_MS = 5000;
+const SV_RESERVE_STALE_MS = 60 * 1000;
+const svEnc = new TextEncoder();
+
+function svJson(status, obj, extraHeaders) {
+  return new Response(JSON.stringify(obj), { status, headers: Object.assign({ 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }, extraHeaders || {}) });
+}
+function svErr(status, code, extra) { return svJson(status, Object.assign({ ok: false, error: code }, extra || {})); }
+function svBytesToHex(b) { return [...b].map((x) => x.toString(16).padStart(2, '0')).join(''); }
+function svHexToBytes(h) {
+  if (typeof h !== 'string' || h.length === 0 || h.length % 2 || !/^[0-9a-fA-F]+$/.test(h)) return null;
+  const out = new Uint8Array(h.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(h.substr(i * 2, 2), 16);
+  return out;
+}
+function svEqBytes(a, b) {
+  if (a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i];
+  return d === 0;
+}
+async function svSha256Hex(str) { return svBytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', svEnc.encode(str)))); }
+function svGetCookie(request, name) {
+  const h = request.headers.get('Cookie') || '';
+  for (const part of h.split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+  }
+  return null;
+}
+
+// ── Accounts ────────────────────────────────────────────────────────────
+// Returns Map(id -> account) of valid, active records; null when SOLAR_VERIFIERS is missing/unparseable.
+function svParseVerifiers(env) {
+  let arr;
+  try { arr = JSON.parse(env.SOLAR_VERIFIERS || ''); } catch (e) { return null; }
+  if (!Array.isArray(arr)) return null;
+  const map = new Map(), bad = new Set();
+  for (const r of arr) {
+    if (!r || typeof r !== 'object') continue;
+    if (typeof r.id !== 'string' || !/^[a-z0-9-]{3,32}$/.test(r.id) || bad.has(r.id)) continue;
+    if (map.has(r.id)) { map.delete(r.id); bad.add(r.id); continue; }   // duplicate id: neither copy is trusted
+    if (!Object.prototype.hasOwnProperty.call(SV_ROLES, r.role) || r.status !== 'active') continue;
+    if (!Number.isInteger(r.accountVersion) || r.accountVersion < 0) continue;
+    if (!Number.isInteger(r.iterations) || r.iterations < SV_PBKDF2_MIN || r.iterations > SV_PBKDF2_MAX) continue;
+    const salt = svHexToBytes(r.salt), hash = svHexToBytes(r.hash);
+    if (!salt || salt.length < 16 || !hash || hash.length !== 32) continue;
+    const name = (typeof r.name === 'string' && r.name.trim().length > 0 && r.name.length <= 64) ? r.name.trim() : r.id;
+    map.set(r.id, { id: r.id, name, role: r.role, accountVersion: r.accountVersion, iterations: r.iterations, salt, hash });
+  }
+  return map;
+}
+function svConfig(env) {
+  if (typeof env.SESSION_SECRET !== 'string' || env.SESSION_SECRET.length < 32) return null;
+  const accounts = svParseVerifiers(env);
+  if (!accounts || accounts.size === 0) return null;
+  return { accounts };
+}
+async function svPbkdf2(password, saltBytes, iterations) {
+  const key = await crypto.subtle.importKey('raw', svEnc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: saltBytes, iterations, hash: 'SHA-256' }, key, 256));
+}
+
+// ── Session token  v1.<id>.<expiryMs>.<sessionId>.<hmacHex> ──────────────
+// Key is derived from SESSION_SECRET for this purpose only (domain separation from the /admin token).
+async function svSessionKey(secret) {
+  const base = await crypto.subtle.importKey('raw', svEnc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const raw = await crypto.subtle.sign('HMAC', base, svEnc.encode('on-solar-verifier-session-key-v1'));
+  return crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+async function svMakeToken(env, acct) {
+  const expiry = Date.now() + SV_SESSION_MS;
+  const sid = svBytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+  const key = await svSessionKey(env.SESSION_SECRET);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, svEnc.encode(`v1|${acct.id}|${expiry}|${sid}|${acct.accountVersion}`)));
+  return { token: `v1.${acct.id}.${expiry}.${sid}.${svBytesToHex(sig)}`, expiry };
+}
+async function svVerifyToken(env, token, accounts) {
+  if (typeof token !== 'string' || token.length > 300) return null;
+  const p = token.split('.');
+  if (p.length !== 5 || p[0] !== 'v1') return null;
+  const [, id, expStr, sid, sigHex] = p;
+  if (!/^[a-z0-9-]{3,32}$/.test(id) || !/^[0-9]{10,16}$/.test(expStr) || !/^[0-9a-f]{32}$/.test(sid) || !/^[0-9a-f]{64}$/.test(sigHex)) return null;
+  const acct = accounts.get(id);
+  if (!acct) return null;                                   // removed, disabled or invalid record
+  const sig = svHexToBytes(sigHex);
+  const key = await svSessionKey(env.SESSION_SECRET);
+  const ok = await crypto.subtle.verify('HMAC', key, sig, svEnc.encode(`v1|${id}|${expStr}|${sid}|${acct.accountVersion}`));  // constant-time
+  if (!ok) return null;
+  const expiry = parseInt(expStr, 10), now = Date.now();
+  if (!(now < expiry) || expiry > now + SV_SESSION_MS + 60000) return null;
+  return acct;
+}
+
+// ── Request gates ───────────────────────────────────────────────────────
+function svOriginOk(request, url) {
+  const o = request.headers.get('Origin');
+  if (!o || o !== url.origin) return false;                 // missing Origin is rejected; Referer is never used
+  const sfs = request.headers.get('Sec-Fetch-Site');
+  if (sfs && sfs !== 'same-origin') return false;
+  return true;
+}
+function svClientIp(request) { return request.headers.get('CF-Connecting-IP') || 'unknown'; }
+async function svRateCheck(env, key, limit) {
+  try { const v = parseInt((await env.LICENSE_KV.get(key)) || '0', 10) || 0; return v < limit; } catch (e) { return true; }
+}
+async function svRateBump(env, key, ttl) {
+  try { const v = parseInt((await env.LICENSE_KV.get(key)) || '0', 10) || 0; await env.LICENSE_KV.put(key, String(v + 1), { expirationTtl: ttl }); } catch (e) { /* best effort */ }
+}
+// Order: config 503 -> Origin 403 -> session 401 -> permission 403 -> rate limit 429. First failure wins.
+async function svRequireVerifier(request, url, env, permission) {
+  const cfg = svConfig(env);
+  if (!cfg) return { resp: svErr(503, 'not_configured') };
+  if (!svOriginOk(request, url)) return { resp: svErr(403, 'forbidden') };
+  const acct = await svVerifyToken(env, svGetCookie(request, SV_COOKIE), cfg.accounts);
+  if (!acct) return { resp: svErr(401, 'unauthenticated') };
+  if (SV_ROLES[acct.role].indexOf(permission) < 0) return { resp: svErr(403, 'forbidden') };
+  const ip = svClientIp(request), minute = Math.floor(Date.now() / 60000);
+  const kId = `solar_rl:id:${acct.id}:${minute}`, kIp = `solar_rl:ip:${ip}:${minute}`;
+  if (!(await svRateCheck(env, kId, SV_WRITE_LIMIT_ID)) || !(await svRateCheck(env, kIp, SV_WRITE_LIMIT_IP))) return { resp: svErr(429, 'rate_limited') };
+  await svRateBump(env, kId, 120); await svRateBump(env, kIp, 120);
+  return { verifier: acct };
+}
+
+// ── Body + validation ───────────────────────────────────────────────────
+async function svReadJson(request, cap) {
+  const ct = (request.headers.get('Content-Type') || '').trim().toLowerCase();
+  if (!/^application\/json(\s*;\s*charset=utf-8)?$/.test(ct)) return { err: ['bad_content_type', 400] };
+  let total = 0; const chunks = [];
+  if (request.body) {
+    const reader = request.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > cap) { try { await reader.cancel(); } catch (e) {} return { err: ['body_too_large', 413] }; }   // Content-Length is not trusted
+      chunks.push(value);
+    }
+  }
+  const all = new Uint8Array(total); let o = 0;
+  for (const c of chunks) { all.set(c, o); o += c.length; }
+  let obj;
+  try { obj = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(all)); } catch (e) { return { err: ['malformed_json', 400] }; }
+  if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) return { err: ['malformed_json', 400] };
+  return { body: obj };
+}
+const SV_CTRL = /[\u0000-\u001F\u007F-\u009F]/;
+const SV_INVISIBLE = /[­​-‏‪-‮⁠-⁤⁦-⁩﻿]/;
+const SV_NAME_OK = /^[\p{L}\p{N} .,\-_/+()&%#']+$/u;
+function svNormName(raw) {
+  if (typeof raw !== 'string') return null;
+  if (SV_CTRL.test(raw) || SV_INVISIBLE.test(raw)) return null;
+  const n = raw.normalize('NFC').trim().replace(/\s+/g, ' ');
+  const len = [...n].length;
+  if (len < 2 || len > 100) return null;
+  if (!SV_NAME_OK.test(n)) return null;
+  if (/^[=+\-@]/.test(n)) return null;                      // spreadsheet formula injection
+  return n;
+}
+function svValidate(op, body) {
+  const allowed = op === 'solar-upsert' ? ['category', 'name', 'price', 'unit'] : ['category', 'name'];
+  for (const k of allowed) if (!Object.prototype.hasOwnProperty.call(body, k)) return { err: ['missing_field', 400] };
+  for (const k of Object.keys(body)) if (allowed.indexOf(k) < 0) return { err: ['unexpected_field', 400] };
+  if (typeof body.category !== 'string' || SV_CATEGORIES.indexOf(body.category) < 0) return { err: ['bad_category', 400] };
+  const name = svNormName(body.name);
+  if (name === null) return { err: ['bad_name', 400] };
+  const v = { category: body.category, name };
+  if (op === 'solar-upsert') {
+    const p = body.price;
+    if (typeof p !== 'number' || !isFinite(p) || p < 1 || p > 10000000 || Math.round(p * 100) / 100 !== p) return { err: ['bad_price', 400] };
+    if (typeof body.unit !== 'string' || SV_UNITS.indexOf(body.unit) < 0) return { err: ['bad_unit', 400] };
+    v.price = p; v.unit = body.unit;
+  }
+  return { value: v };
+}
+function svCheckHeaders(request) {
+  const key = request.headers.get('Idempotency-Key');
+  if (!key) return { err: ['missing_key', 400] };
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key)) return { err: ['bad_key', 400] };
+  const rt = request.headers.get('X-Request-Time');
+  if (!rt || !/^[0-9]{10,16}$/.test(rt) || Math.abs(Date.now() - parseInt(rt, 10)) > SV_REQUEST_WINDOW_MS) return { err: ['stale_request', 400] };
+  return { key: key.toLowerCase() };
+}
+
+// ── Audit (KV, additive keys only) ──────────────────────────────────────
+async function svAuditPut(env, key, rec) { await env.LICENSE_KV.put(key, JSON.stringify(rec), { expirationTtl: 400 * 86400 }); }
+async function svAuditFinalize(env, key, rec, outcome, upstreamStatus) {
+  rec.outcome = outcome; rec.upstreamStatus = upstreamStatus; rec.finalizedAt = new Date().toISOString();
+  for (let i = 0; i < 2; i++) { try { await svAuditPut(env, key, rec); return true; } catch (e) { /* retry once */ } }
+  return false;
+}
+async function svLookupPrev(env, v) {
+  try {
+    const r = await fetch(env.APPS_SCRIPT_URL + '?type=solar', { method: 'GET', signal: AbortSignal.timeout(SV_LOOKUP_TIMEOUT_MS) });
+    const d = JSON.parse(await r.text());
+    if (!d || d.ok !== true || !Array.isArray(d.items)) return { prevPrice: null, prevLookup: 'unavailable' };
+    const hit = d.items.find((i) => i && String(i.category).toLowerCase() === v.category.toLowerCase() && String(i.name).toLowerCase() === v.name.toLowerCase());
+    if (!hit) return { prevPrice: null, prevLookup: 'not_found' };
+    const n = Number(hit.price);
+    return { prevPrice: isFinite(n) ? n : null, prevLookup: 'ok' };
+  } catch (e) { return { prevPrice: null, prevLookup: 'unavailable' }; }
+}
+function svUpstreamCode(msg) {
+  const m = String(msg || '');
+  if (/busy|lock/i.test(m)) return ['upstream_busy', 503];
+  if (/unauthori|secret|forbidden/i.test(m)) return ['upstream_unauthorized', 502];
+  if (/tab .*not found|solar tab/i.test(m)) return ['upstream_sheet_unavailable', 502];
+  return ['upstream_rejected', 502];
+}
+
+// ── Write handler (solar-upsert / solar-delete) ─────────────────────────
+async function svHandleWrite(op, request, url, env) {
+  if (request.method !== 'POST') return svJson(405, { ok: false, error: 'method_not_allowed' }, { Allow: 'POST' });
+  const perm = op === 'solar-upsert' ? 'solar:update' : 'solar:delete';
+  const gate = await svRequireVerifier(request, url, env, perm);
+  if (gate.resp) return gate.resp;
+  const verifier = gate.verifier;
+
+  const rb = await svReadJson(request, op === 'solar-upsert' ? 2048 : 1024);
+  if (rb.err) return svErr(rb.err[1], rb.err[0]);
+  const hd = svCheckHeaders(request);
+  if (hd.err) return svErr(hd.err[1], hd.err[0]);
+  const vr = svValidate(op, rb.body);
+  if (vr.err) return svErr(vr.err[1], vr.err[0]);
+  const v = vr.value;
+
+  if (!env.APPS_SCRIPT_URL || !env.FUEL_API_SECRET) return svErr(500, 'server_config_missing');
+
+  const keyHash = await svSha256Hex(hd.key);
+  const idemRef = keyHash.slice(0, 12);
+  const payloadHash = await svSha256Hex(JSON.stringify({ op, category: v.category, name: v.name, price: op === 'solar-upsert' ? v.price : null, unit: op === 'solar-upsert' ? v.unit : null }));
+  const idemKey = `solar_idem:${verifier.id}:${keyHash}`;
+
+  // Idempotency reservation: best-effort (KV has no compare-and-set); real safety is the idempotent Apps Script upsert.
+  let existing = null;
+  try { const raw = await env.LICENSE_KV.get(idemKey); if (raw) existing = JSON.parse(raw); } catch (e) { existing = null; }
+  if (existing) {
+    if (existing.payloadHash !== payloadHash) return svErr(409, 'key_conflict');
+    const stale = existing.state === 'reserved' && (Date.now() - (existing.ts || 0)) > SV_RESERVE_STALE_MS;
+    if (existing.state === 'done' || (existing.state === 'reserved' && !stale)) return svErr(409, 'duplicate_request', { state: existing.state, outcome: existing.outcome || null });
+    // 'unknown' / 'failed' / stale 'reserved': a retry with the same key may run again (re-running an idempotent write is safe)
+  }
+  try { await env.LICENSE_KV.put(idemKey, JSON.stringify({ payloadHash, state: 'reserved', ts: Date.now() }), { expirationTtl: 86400 }); } catch (e) { /* best effort */ }
+  const setIdem = async (state, outcome) => { try { await env.LICENSE_KV.put(idemKey, JSON.stringify({ payloadHash, state, outcome, ts: Date.now() }), { expirationTtl: 86400 }); } catch (e) {} };
+
+  // Fail-closed audit: intent record BEFORE the upstream call.
+  const nowIso = new Date().toISOString();
+  const auditKey = `solar_audit:${nowIso.replace(/[-:.TZ]/g, '')}:${idemRef}:${svBytesToHex(crypto.getRandomValues(new Uint8Array(3)))}`;
+  const rec = { ts: nowIso, verifierId: verifier.id, verifierName: verifier.name, op, category: v.category, name: v.name,
+    prevPrice: null, prevLookup: 'pending', newPrice: op === 'solar-upsert' ? v.price : null, unit: op === 'solar-upsert' ? v.unit : null,
+    idemRef, payloadHash, outcome: 'pending', upstreamStatus: null };
+  try { await svAuditPut(env, auditKey, rec); }
+  catch (e) { try { await env.LICENSE_KV.delete(idemKey); } catch (e2) {} return svErr(503, 'audit_unavailable'); }
+  // Previous price (read-only GET, bounded); recorded in the final audit record. Failure never blocks the edit.
+  const prev = await svLookupPrev(env, v);
+  rec.prevPrice = prev.prevPrice; rec.prevLookup = prev.prevLookup;
+
+  // Upstream call (shape unchanged: {secret, action, category, name, price, unit}).
+  const payload = { secret: env.FUEL_API_SECRET, action: op, category: v.category, name: v.name };
+  if (op === 'solar-upsert') { payload.price = v.price; payload.unit = v.unit; }
+  let shData;
+  try {
+    const shResp = await fetch(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(SV_UPSTREAM_TIMEOUT_MS) });
+    const text = await shResp.text();
+    try { shData = JSON.parse(text); } catch (pe) { shData = null; }
+    if (!shData || typeof shData !== 'object') {
+      await setIdem('failed', 'bad_response');
+      const fin = await svAuditFinalize(env, auditKey, rec, 'rejected_upstream', 'bad_response');
+      return svErr(502, 'upstream_bad_response', { auditFinalized: fin, ref: idemRef });
+    }
+  } catch (e) {
+    const timedOut = !!e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+    await setIdem('unknown', timedOut ? 'timeout_unknown' : 'upstream_unreachable');
+    const fin = await svAuditFinalize(env, auditKey, rec, timedOut ? 'timeout_unknown' : 'upstream_unreachable', timedOut ? 'timeout' : 'network');
+    return timedOut ? svErr(504, 'upstream_timeout', { retryable: true, auditFinalized: fin, ref: idemRef })
+                    : svErr(502, 'upstream_unreachable', { retryable: true, auditFinalized: fin, ref: idemRef });
+  }
+
+  if (shData.ok !== true) {
+    if (op === 'solar-delete' && /no item found/i.test(String(shData.error || shData.message || ''))) {
+      // Cannot tell "already deleted" from "never existed" from this answer; decided here from the audit record only.
+      await setIdem('done', 'already_applied');
+      const fin = await svAuditFinalize(env, auditKey, rec, 'already_applied', 'not_found');
+      return svJson(200, { ok: true, status: 'already_applied', auditFinalized: fin, ref: idemRef });
+    }
+    const [code, st] = svUpstreamCode(shData.error || shData.message);
+    await setIdem('failed', 'rejected_upstream');
+    const fin = await svAuditFinalize(env, auditKey, rec, 'rejected_upstream', 'rejected');
+    return svErr(st, code, { retryable: code === 'upstream_busy', auditFinalized: fin, ref: idemRef });
+  }
+
+  // Write applied: invalidate the Worker cache (existing key, same call as before), then finalise the audit.
+  let cacheInvalidated = true;
+  try { await env.LICENSE_KV.delete('solar_prices'); } catch (e) { cacheInvalidated = false; }
+  await setIdem('done', cacheInvalidated ? 'ok' : 'cache_invalidation_failed');
+  const fin = await svAuditFinalize(env, auditKey, rec, cacheInvalidated ? 'ok' : 'cache_invalidation_failed', 'ok');
+  return svJson(200, { ok: true, status: typeof shData.status === 'string' ? shData.status.slice(0, 40) : 'ok', cacheInvalidated, auditFinalized: fin, ref: idemRef });
+}
+
+// ── Login / logout / session ────────────────────────────────────────────
+async function svHandleLogin(request, url, env) {
+  if (request.method !== 'POST') return svJson(405, { ok: false, error: 'method_not_allowed' }, { Allow: 'POST' });
+  const cfg = svConfig(env);
+  if (!cfg) return svErr(503, 'not_configured');
+  if (!svOriginOk(request, url)) return svErr(403, 'forbidden');
+  const ip = svClientIp(request), kIp = `solar_login_fail:ip:${ip}`;
+  const rb = await svReadJson(request, 1024);
+  if (rb.err) return svErr(rb.err[1], rb.err[0]);
+  const b = rb.body, keys = Object.keys(b);
+  if (keys.length !== 2 || keys.indexOf('id') < 0 || keys.indexOf('password') < 0) return svErr(400, 'bad_request');
+  if (typeof b.id !== 'string' || typeof b.password !== 'string' || b.password.length < 1 || b.password.length > 256 || b.id.length > 64) return svErr(400, 'bad_request');
+  const idOk = /^[a-z0-9-]{3,32}$/.test(b.id), kId = idOk ? `solar_login_fail:id:${b.id}` : null;
+  if (!(await svRateCheck(env, kIp, SV_LOGIN_FAIL_LIMIT)) || (kId && !(await svRateCheck(env, kId, SV_LOGIN_FAIL_LIMIT)))) return svErr(429, 'rate_limited');
+  const acct = idOk ? cfg.accounts.get(b.id) : null;
+  const first = cfg.accounts.values().next().value;
+  const salt = acct ? acct.salt : new Uint8Array(16).fill(7);
+  const iters = acct ? acct.iterations : first.iterations;          // same-cost dummy work for unknown ids
+  const derived = await svPbkdf2(b.password, salt, iters);
+  const match = svEqBytes(derived, acct ? acct.hash : new Uint8Array(32));
+  if (!acct || !match) {
+    await svRateBump(env, kIp, SV_LOGIN_FAIL_TTL); if (kId) await svRateBump(env, kId, SV_LOGIN_FAIL_TTL);
+    return svErr(401, 'invalid_credentials');
+  }
+  try { await env.LICENSE_KV.delete(kIp); if (kId) await env.LICENSE_KV.delete(kId); } catch (e) {}
+  const t = await svMakeToken(env, acct);
+  return svJson(200, { ok: true, id: acct.id, name: acct.name, role: acct.role, permissions: SV_ROLES[acct.role], expiresAt: t.expiry },
+    { 'Set-Cookie': `${SV_COOKIE}=${t.token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${SV_SESSION_MS / 1000}` });
+}
+async function svHandleLogout(request, url, env) {
+  if (request.method !== 'POST') return svJson(405, { ok: false, error: 'method_not_allowed' }, { Allow: 'POST' });
+  if (!svOriginOk(request, url)) return svErr(403, 'forbidden');
+  return svJson(200, { ok: true }, { 'Set-Cookie': `${SV_COOKIE}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0` });
+}
+async function svHandleSession(request, url, env) {
+  if (request.method !== 'GET') return svJson(405, { ok: false, error: 'method_not_allowed' }, { Allow: 'GET' });
+  const cfg = svConfig(env);
+  if (!cfg) return svErr(503, 'not_configured');
+  const sfs = request.headers.get('Sec-Fetch-Site');
+  if (sfs && sfs !== 'same-origin') return svErr(403, 'forbidden');
+  const o = request.headers.get('Origin');
+  if (o && o !== url.origin) return svErr(403, 'forbidden');
+  const acct = await svVerifyToken(env, svGetCookie(request, SV_COOKIE), cfg.accounts);
+  if (!acct) return svErr(401, 'unauthenticated');
+  return svJson(200, { ok: true, id: acct.id, name: acct.name, role: acct.role, permissions: SV_ROLES[acct.role] });   // a hint only; every write re-checks
+}
+// ==== SOLAR_VERIFIER END ====
+
 export default {
   async fetch(request, env, ctx) {
     // ── Load secrets from Cloudflare Secrets bindings ──────────────────────
@@ -3037,87 +3400,14 @@ export default {
       }
     }
 
-    // ── Solar Update POST — admin adds/updates solar item ──────────────────
-    if (url.pathname === "/api/solar-update" && request.method === "POST") {
-      const suRef = request.headers.get('Referer') || '';
-      if (!suRef.startsWith(url.origin)) {
-        return new Response('{"error":"forbidden"}', { status:403, headers:{'Content-Type':'application/json'} });
-      }
-      try {
-        const suBody = await request.json();
-        const appsScriptUrl = env.APPS_SCRIPT_URL;
-        const fuelSecret    = env.FUEL_API_SECRET;
-        if (!appsScriptUrl || !fuelSecret)
-          return new Response('{"ok":false,"error":"Server config missing."}', { status:500, headers:{'Content-Type':'application/json'} });
-
-        const shResp = await fetch(appsScriptUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            secret:   fuelSecret,
-            action:   'solar-upsert',
-            category: suBody.category,
-            name:     suBody.name,
-            price:    suBody.price,
-            unit:     suBody.unit || 'per unit'
-          }),
-          signal: AbortSignal.timeout(15000)
-        });
-        const shData = JSON.parse(await shResp.text());
-        if (!shData.ok)
-          return new Response(JSON.stringify(shData), { status:200, headers:{'Content-Type':'application/json'} });
-
-        // Invalidate KV cache so next /api/solar fetch is fresh from Sheet
-        try { await env.LICENSE_KV.delete('solar_prices'); } catch(eD){}
-
-        return new Response(JSON.stringify(shData), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
-        });
-      } catch(e) {
-        return new Response('{"ok":false,"error":"' + e.message + '"}', { status:502, headers:{'Content-Type':'application/json'} });
-      }
-    }
-
-    // ── Solar Delete POST — admin deletes solar item ────────────────────────
-    if (url.pathname === "/api/solar-delete" && request.method === "POST") {
-      const sdRef = request.headers.get('Referer') || '';
-      if (!sdRef.startsWith(url.origin)) {
-        return new Response('{"error":"forbidden"}', { status:403, headers:{'Content-Type':'application/json'} });
-      }
-      try {
-        const sdBody = await request.json();
-        const appsScriptUrl = env.APPS_SCRIPT_URL;
-        const fuelSecret    = env.FUEL_API_SECRET;
-        if (!appsScriptUrl || !fuelSecret)
-          return new Response('{"ok":false,"error":"Server config missing."}', { status:500, headers:{'Content-Type':'application/json'} });
-
-        const shResp = await fetch(appsScriptUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            secret:   fuelSecret,
-            action:   'solar-delete',
-            category: sdBody.category,
-            name:     sdBody.name
-          }),
-          signal: AbortSignal.timeout(15000)
-        });
-        const shData = JSON.parse(await shResp.text());
-        if (!shData.ok)
-          return new Response(JSON.stringify(shData), { status:200, headers:{'Content-Type':'application/json'} });
-
-        // Invalidate KV cache
-        try { await env.LICENSE_KV.delete('solar_prices'); } catch(eD){}
-
-        return new Response(JSON.stringify(shData), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
-        });
-      } catch(e) {
-        return new Response('{"ok":false,"error":"' + e.message + '"}', { status:502, headers:{'Content-Type':'application/json'} });
-      }
-    }
+    // ── Solar verifier auth + writes (Phase A) ────────────────────────────
+    // Replaces the Referer-only guard. Named verifiers, per-user session, strict validation,
+    // idempotency and audit: see the SOLAR_VERIFIER block above. Cron, /admin and fuel routes are untouched.
+    if (url.pathname === "/api/verifier-login")   return svHandleLogin(request, url, env);
+    if (url.pathname === "/api/verifier-logout")  return svHandleLogout(request, url, env);
+    if (url.pathname === "/api/verifier-session") return svHandleSession(request, url, env);
+    if (url.pathname === "/api/solar-update")     return svHandleWrite('solar-upsert', request, url, env);
+    if (url.pathname === "/api/solar-delete")     return svHandleWrite('solar-delete', request, url, env);
 
     // ── Gold/Silver proxy (session-authenticated) ─────────────────────────
     // Dashboard fetches /api/gold — Worker fetches xaus.com server-side

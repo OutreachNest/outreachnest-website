@@ -187,7 +187,9 @@ for (const code of [400, 401, 403, 404]) {
     r = r.replace(/    \/\/ ── PSX_SESSION route[\s\S]*?\n    }\n(?=    if \(url\.pathname === "\/api\/lpg-consumer-update")/, '');
     return r;
   };
-  const [b1, b2] = cut(base), [c1, c2] = cut(stripSolar(cur));
+  // Phase A (reviewed addition): the SOLAR_VERIFIER block and the replacement of the two Referer-only solar write routes. Stripped from both sides so every other handler stays byte-compared.
+  const stripSolarWrites = s => { const E = '// ==== SOLAR_VERIFIER END ====\n\n', a = s.indexOf('// ==== SOLAR_VERIFIER BEGIN'), b = s.indexOf(E); const r = a >= 0 ? s.slice(0, a) + s.slice(b + E.length) : s; const i = r.search(/    \/\/ ── Solar (Update POST|verifier auth \+ writes \(Phase A\))/), k = r.indexOf('    // ── Gold/Silver proxy'); return i >= 0 && k > i ? r.slice(0, i) + r.slice(k) : r; };
+  const [b1, b2] = cut(stripSolarWrites(base)), [c1, c2] = cut(stripSolar(stripSolarWrites(cur)));
   t('outside PRICE_EXT: file is byte-identical to production main (fuel, solar, PSO parser untouched)', b1 === c1 && b2 === c2 && b1.length > 100000);
   const region = s => { const a = s.indexOf('function parsePsoHtml'), b = s.indexOf('fetchAndSaveFuelRates', a); return a >= 0 ? s.slice(a, b > a ? b : a + 20000) : null; };
   t('PSO parser region present and identical to production', region(base) !== null && region(base) === region(cur));

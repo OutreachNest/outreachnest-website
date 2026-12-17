@@ -13,12 +13,13 @@ trap 'rm -rf "$TMP"' EXIT INT TERM
 git -C "$ROOT" cat-file -e "$BASE_COMMIT^{commit}" 2>/dev/null || { echo "ERROR: base commit $BASE_COMMIT not found in this checkout (run: git fetch --unshallow)"; exit 2; }
 git -C "$ROOT" show "$BASE_COMMIT:_worker.js" > "$TMP/base_worker.mjs"
 cp "$ROOT/_worker.js" "$TMP/patched_worker.mjs"
+git -C "$ROOT" show HEAD:_worker.js > "$TMP/head_worker.mjs"
 git -C "$ROOT" show "$BASE_COMMIT:market.html" > "$TMP/base_market.html"
 cp "$ROOT/market.html" "$TMP/patched_market.html"
 git -C "$ROOT" show HEAD:market.html > "$TMP/head_market.html"
 echo "base   : $BASE_COMMIT  _worker.js sha256 $(sha256sum "$TMP/base_worker.mjs" | cut -c1-16)..."
 echo "patched: working tree _worker.js sha256 $(sha256sum "$TMP/patched_worker.mjs" | cut -c1-16)..."
-export BASE_WORKER="$TMP/base_worker.mjs" PATCHED_WORKER="$TMP/patched_worker.mjs" BASE_MARKET="$TMP/base_market.html" PATCHED_MARKET="$TMP/patched_market.html" HEAD_MARKET="$TMP/head_market.html"
+export HEAD_WORKER="$TMP/head_worker.mjs" BASE_WORKER="$TMP/base_worker.mjs" PATCHED_WORKER="$TMP/patched_worker.mjs" BASE_MARKET="$TMP/base_market.html" PATCHED_MARKET="$TMP/patched_market.html" HEAD_MARKET="$TMP/head_market.html"
 cd "$HERE"
 node test_unit.mjs
 node test_appsscript.mjs
@@ -31,4 +32,8 @@ node test_solar_irradiation.mjs
 node test_psx_session.mjs
 node test_kse30_ticker.mjs
 node test_solar_equipment.mjs
+node test_solar_admin_security.mjs
+node test_solar_entry_point.mjs
+node test_verifier_helper.mjs
+node test_solar_editor_browser.mjs   # real headless Chrome; exits non-zero (SKIPPED) if Playwright/Chrome/openssl are missing, unless ALLOW_BROWSER_SKIP=1
 echo "ALL SUITES PASSED"

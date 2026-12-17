@@ -144,7 +144,10 @@ const fetches = s => (s.match(/fetch\(['"][^'"]+['"]/g) || []).join('|');
 // Deliberate change: the KSE-100 panel now reads one stored-session endpoint (/api/psx-session) instead of the live /api/psx + client-side stooq fallback.
 // Deliberate change: the Market ticker also reads the stored KSE-30 session (/api/psx-kse30), fetched right after the KSE-100 panel loader.
 const psxSwap = list => list.replace("fetch('/api/psx'|fetch('https://stooq.com/q/l/?s=%5Ekse100&f=sd2t2ohlcvn'", "fetch('/api/psx-session'|fetch('/api/psx-kse30'");
-t('every data endpoint fetched by the page is unchanged except the KSE-100 panel (same fetch() URLs, same order)', psxSwap(fetches(base)) === fetches(cur));
+// Deliberate change (Phase A): the solar editor no longer calls the write routes with literal fetch('/api/solar-update'|'/api/solar-delete') URLs; it restores a server session via
+// fetch('/api/verifier-session') and sends writes through one helper (sadmApi, variable path) and refreshes the board through one helper (sadmReloadSolar). Covered by test_solar_admin_security.mjs.
+const phaseASolar = list => list.replace("fetch('/api/solar-update'|", "fetch('/api/verifier-session'|").replace("|fetch('/api/solar-delete'", '').replace("fetch('/api/verifier-session'|fetch('/api/solar'|fetch('/api/solar'|", "fetch('/api/verifier-session'|fetch('/api/solar'|");   // the two identical post-write /api/solar refreshes (save + delete) are now one helper, sadmReloadSolar
+t('every data endpoint fetched by the page is unchanged except the KSE-100 panel and the Phase A solar editor (same fetch() URLs, same order)', phaseASolar(psxSwap(fetches(base))) === fetches(cur));
 const bEnd = idx(base, 'loadLpgConsumer();loadBrent();});\n})();\n') + 'loadLpgConsumer();loadBrent();});\n})();\n'.length;
 const cEnd = idx(cur, '// ==== BRENT_UI END ====\n') + '// ==== BRENT_UI END ====\n'.length;
 t('everything after the Brent script (rest of page) is byte-identical', base.slice(bEnd) === cur.slice(cEnd));

@@ -115,7 +115,7 @@ if (process.env.HEAD_MARKET) {
   t('isolation: no added line touches the fixed MARKET / KSE redesign', !added.some(l => REDESIGN.test(l)));
   t('isolation: no removed line touches the fixed MARKET / KSE redesign', !removed.some(l => REDESIGN.test(l)));
   const slice = (src, a, z) => { const i = src.indexOf(a), j = src.indexOf(z, i); return i < 0 || j < 0 ? null : src.slice(i, j); };
-  const T1 = slice(B, '<div class="ticker-wrap">', '<!-- HERO -->'), T2 = slice(H, '<div class="ticker-wrap">', '<!-- SOLAR EQUIPMENT PRICE BOARD');
+  const T1 = slice(B, '<div class="ticker-wrap">', B.includes('<!-- SOLAR EQUIPMENT PRICE BOARD') ? '<!-- SOLAR EQUIPMENT PRICE BOARD' : '<!-- HERO -->'), T2 = slice(H, '<div class="ticker-wrap">', '<!-- SOLAR EQUIPMENT PRICE BOARD');
   t('isolation: ticker markup (Market, Fuel, Energy rows) is byte-identical to HEAD', T1 !== null && T2 !== null && T1.trim() === T2.trim());
   const F1 = slice(B, 'function buildTicker()', '// Consumer-cost movement'), F2 = slice(H, 'function buildTicker()', '// Consumer-cost movement');
   t('isolation: buildTicker() is byte-identical to HEAD', F1 !== null && F1 === F2);

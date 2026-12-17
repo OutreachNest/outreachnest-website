@@ -218,7 +218,7 @@ function checkAdminAuth() {
 
 // ─── INIT ─────────────────────────────────────────────────
 async function initAdmin() {
-  const apiUrl = (function(v){return (!v||/api\.getoutreachnest\.com/.test(v))?"/api/databank-data":v;})(localStorage.getItem("on_api_url"));
+  const apiUrl = normApi(localStorage.getItem("on_api_url"));
   document.getElementById("api-url").value = apiUrl;
   await loadNiches(apiUrl);
   buildColToggles();
@@ -247,7 +247,7 @@ async function doSync() {
   res.textContent = "Connecting to API...";
 
   try {
-    const apiUrl = (function(v){return (!v||/api\.getoutreachnest\.com/.test(v))?"/api/databank-data":v;})(localStorage.getItem("on_api_url"));
+    const apiUrl = normApi(localStorage.getItem("on_api_url"));
     const resp = await fetch(apiUrl + "?t=" + Date.now(), { cache: "no-store" });
     if (!resp.ok) throw new Error("HTTP " + resp.status);
     const json = await resp.json();
@@ -406,15 +406,17 @@ async function savePasses() {
 }
 
 // ─── API CONFIG ───────────────────────────────────────────
+// The retired api.getoutreachnest.com address is served from the same data at /api/databank-data (same-site, browser-safe).
+function normApi(v){ v=(v||"").trim(); return (!v||/api\.getoutreachnest\.com/i.test(v))?"/api/databank-data":v; }
 function saveApiUrl() {
-  const url = document.getElementById("api-url").value.trim();
-  if (!url) { toast("Enter a valid URL", "err"); return; }
+  const url = normApi(document.getElementById("api-url").value);
+  document.getElementById("api-url").value = url;
   localStorage.setItem("on_api_url", url);
   toast("✅ API URL saved", "ok");
 }
 
 async function testApi() {
-  const url = document.getElementById("api-url").value.trim();
+  const url = normApi(document.getElementById("api-url").value);
   const res = document.getElementById("api-result");
   res.style.display = "block";
   res.textContent = "Testing connection...";

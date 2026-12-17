@@ -12,6 +12,14 @@ run_worker_first = true
 binding = "LICENSE_KV"
 id = "9153ee5559d44c4ea0226699ee4f671f"
 
+[[durable_objects.bindings]]
+name = "SV_LIMITER"
+class_name = "SvLimiter"
+
+[[migrations]]
+tag = "v1-sv-limiter"
+new_sqlite_classes = ["SvLimiter"]
+
 [vars]
 APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyVck5HSDjcMs3FdB1rpJe0xMOPeuAuUEJo1hENEMTpzRxmutKlSJ26fiOdScu1S8m8/exec"
 

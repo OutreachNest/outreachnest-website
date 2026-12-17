@@ -9,7 +9,8 @@ for (const p of ['playwright', '/opt/npm-tools/node_modules/playwright']) { try 
 const CHROME = ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find((p) => fs.existsSync(p));
 if (!chromium || !CHROME) { console.log('solar editor browser: SKIPPED (Playwright or Chrome not available) — the editor UI was NOT exercised in a browser'); process.exit(process.env.ALLOW_BROWSER_SKIP === '1' ? 0 : 3); }
 if (!process.env.PATCHED_WORKER) { console.error('Run via: sh tests_price_ext/run_all.sh'); process.exit(2); }
-const W = (await import(process.env.PATCHED_WORKER)).default;
+const WMOD = await import(process.env.PATCHED_WORKER); const W = WMOD.default;
+const LIMNS = (await import('./fake_limiter.mjs')).makeLimiterFactory(WMOD.SvLimiter).create();
 const HTML = fs.readFileSync(root + 'market.html', 'utf8');
 const rnd = (n) => crypto.randomBytes(n).toString('hex');
 const PW = { 'admin-01': 'Aa1-' + rnd(9), 'editor-01': 'Aa1-' + rnd(9) };
@@ -28,7 +29,7 @@ globalThis.fetch = async (u, o) => { u = String(u);
   } else res = sheet.delete(rk(b)) ? { ok: true, status: 'deleted' } : { ok: false, error: 'No item found' };
   if (mode.post === 'timeout_after_apply') { mode.post = 'ok'; const e = new Error('timed out'); e.name = 'TimeoutError'; throw e; }
   return new Response(JSON.stringify(res)); };
-const env = () => ({ LICENSE_KV: kv, SESSION_SECRET, ADMIN_PASS: 'x', APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: FUEL, SOLAR_VERIFIERS: JSON.stringify(accounts), ASSETS: { fetch: async () => new Response('asset', { status: 200 }) } });
+const env = () => ({ LICENSE_KV: kv, SV_LIMITER: LIMNS, SESSION_SECRET, ADMIN_PASS: 'x', APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: FUEL, SOLAR_VERIFIERS: JSON.stringify(accounts), ASSETS: { fetch: async () => new Response('asset', { status: 200 }) } });
 // The Worker redirects plain http to https, so the test server is real HTTPS with a throw-away self-signed certificate (created in a temp dir, deleted at the end).
 const certDir = fs.mkdtempSync(path.join(os.tmpdir(), 'solar-ed-')); const gen = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', certDir + '/k.pem', '-out', certDir + '/c.pem', '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost'], { encoding: 'utf8' });
 if (gen.status !== 0) { console.log('solar editor browser: SKIPPED (openssl not available to create a test certificate)'); process.exit(process.env.ALLOW_BROWSER_SKIP === '1' ? 0 : 3); }

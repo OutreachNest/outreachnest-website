@@ -1551,8 +1551,9 @@ const SV_ROLES = { solar_admin: ['solar:update', 'solar:delete'], solar_editor: 
 const SV_CATEGORIES = ['Panels', 'Inverters', 'Batteries'];
 const SV_UNITS = ['per panel', 'per unit'];
 const SV_PBKDF2_MIN = 10000, SV_PBKDF2_MAX = 100000;     // 100,000 = Workers PBKDF2 ceiling (Not yet verified live)
-const SV_LOGIN_FAIL_LIMIT = 5, SV_LOGIN_FAIL_TTL = 900;
-const SV_WRITE_LIMIT_ID = 30, SV_WRITE_LIMIT_IP = 60;    // per minute, best-effort KV counters
+const SV_LOGIN_LIMIT_ID = 5, SV_LOGIN_LIMIT_IP = 10, SV_LOGIN_TTL = 900;   // login attempts per 15 min, reserved BEFORE the password is checked
+const SV_WRITE_LIMIT_ID = 30, SV_WRITE_LIMIT_IP = 60, SV_WRITE_TTL = 60;   // write requests per fixed 60 s window
+const SV_LIMITER_NAME = 'solar-limiter-v1', SV_LIMITER_TIMEOUT_MS = 3000;
 const SV_REQUEST_WINDOW_MS = 5 * 60 * 1000;
 const SV_UPSTREAM_TIMEOUT_MS = 15000;                    // mitigation, not a guarantee (Apps Script may finish later)
 const SV_LOOKUP_TIMEOUT_MS = 5000;
@@ -1658,11 +1659,22 @@ function svOriginOk(request, url) {
   return true;
 }
 function svClientIp(request) { return request.headers.get('CF-Connecting-IP') || 'unknown'; }
-async function svRateCheck(env, key, limit) {
-  try { const v = parseInt((await env.LICENSE_KV.get(key)) || '0', 10) || 0; return v < limit; } catch (e) { return true; }
-}
-async function svRateBump(env, key, ttl) {
-  try { const v = parseInt((await env.LICENSE_KV.get(key)) || '0', 10) || 0; await env.LICENSE_KV.put(key, String(v + 1), { expirationTtl: ttl }); } catch (e) { /* best effort */ }
+// Rate limiting runs in ONE Durable Object (SvLimiter): a single instance gives strongly consistent, serialized counters.
+// The earlier KV counters were eventually consistent (stale reads) and never reached their limit in production.
+// Fail-closed: if the limiter cannot be reached, the request is refused with 503 limiter_unavailable.
+async function svLimiter(env, op, payload) {
+  try {
+    const ns = env.SV_LIMITER;
+    if (!ns || typeof ns.idFromName !== 'function') return null;
+    const stub = ns.get(ns.idFromName(SV_LIMITER_NAME));
+    let timer;
+    const to = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('limiter timeout')), SV_LIMITER_TIMEOUT_MS); });
+    try {
+      const r = await Promise.race([stub.fetch('https://sv-limiter/' + op, { method: 'POST', body: JSON.stringify(payload) }), to]);
+      if (!r || !r.ok) return null;
+      return await r.json();
+    } finally { clearTimeout(timer); }
+  } catch (e) { return null; }
 }
 // Order: config 503 -> Origin 403 -> session 401 -> permission 403 -> rate limit 429. First failure wins.
 async function svRequireVerifier(request, url, env, permission) {
@@ -1672,10 +1684,10 @@ async function svRequireVerifier(request, url, env, permission) {
   const acct = await svVerifyToken(env, svGetCookie(request, SV_COOKIE), cfg.accounts);
   if (!acct) return { resp: svErr(401, 'unauthenticated') };
   if (SV_ROLES[acct.role].indexOf(permission) < 0) return { resp: svErr(403, 'forbidden') };
-  const ip = svClientIp(request), minute = Math.floor(Date.now() / 60000);
-  const kId = `solar_rl:id:${acct.id}:${minute}`, kIp = `solar_rl:ip:${ip}:${minute}`;
-  if (!(await svRateCheck(env, kId, SV_WRITE_LIMIT_ID)) || !(await svRateCheck(env, kIp, SV_WRITE_LIMIT_IP))) return { resp: svErr(429, 'rate_limited') };
-  await svRateBump(env, kId, 120); await svRateBump(env, kIp, 120);
+  const ip = svClientIp(request);
+  const rl = await svLimiter(env, 'take', { ttl: SV_WRITE_TTL, keys: [{ k: `w:id:${acct.id}`, limit: SV_WRITE_LIMIT_ID }, { k: `w:ip:${ip}`, limit: SV_WRITE_LIMIT_IP }] });
+  if (!rl) return { resp: svErr(503, 'limiter_unavailable') };
+  if (!rl.ok) return { resp: svErr(429, 'rate_limited') };
   return { verifier: acct };
 }
 
@@ -1860,25 +1872,26 @@ async function svHandleLogin(request, url, env) {
   const cfg = svConfig(env);
   if (!cfg) return svErr(503, 'not_configured');
   if (!svOriginOk(request, url)) return svErr(403, 'forbidden');
-  const ip = svClientIp(request), kIp = `solar_login_fail:ip:${ip}`;
+  const ip = svClientIp(request);
   const rb = await svReadJson(request, 1024);
   if (rb.err) return svErr(rb.err[1], rb.err[0]);
   const b = rb.body, keys = Object.keys(b);
   if (keys.length !== 2 || keys.indexOf('id') < 0 || keys.indexOf('password') < 0) return svErr(400, 'bad_request');
   if (typeof b.id !== 'string' || typeof b.password !== 'string' || b.password.length < 1 || b.password.length > 256 || b.id.length > 64) return svErr(400, 'bad_request');
-  const idOk = /^[a-z0-9-]{3,32}$/.test(b.id), kId = idOk ? `solar_login_fail:id:${b.id}` : null;
-  if (!(await svRateCheck(env, kIp, SV_LOGIN_FAIL_LIMIT)) || (kId && !(await svRateCheck(env, kId, SV_LOGIN_FAIL_LIMIT)))) return svErr(429, 'rate_limited');
+  const idOk = /^[a-z0-9-]{3,32}$/.test(b.id);
+  // Reserve the attempt atomically BEFORE the (slow) password check, so parallel guesses cannot all slip under the limit.
+  const lkeys = [{ k: `l:ip:${ip}`, limit: SV_LOGIN_LIMIT_IP }]; if (idOk) lkeys.push({ k: `l:id:${b.id}`, limit: SV_LOGIN_LIMIT_ID });
+  const rl = await svLimiter(env, 'take', { ttl: SV_LOGIN_TTL, keys: lkeys });
+  if (!rl) return svErr(503, 'limiter_unavailable');
+  if (!rl.ok) return svErr(429, 'rate_limited');
   const acct = idOk ? cfg.accounts.get(b.id) : null;
   const first = cfg.accounts.values().next().value;
   const salt = acct ? acct.salt : new Uint8Array(16).fill(7);
   const iters = acct ? acct.iterations : first.iterations;          // same-cost dummy work for unknown ids
   const derived = await svPbkdf2(b.password, salt, iters);
   const match = svEqBytes(derived, acct ? acct.hash : new Uint8Array(32));
-  if (!acct || !match) {
-    await svRateBump(env, kIp, SV_LOGIN_FAIL_TTL); if (kId) await svRateBump(env, kId, SV_LOGIN_FAIL_TTL);
-    return svErr(401, 'invalid_credentials');
-  }
-  try { await env.LICENSE_KV.delete(kIp); if (kId) await env.LICENSE_KV.delete(kId); } catch (e) {}
+  if (!acct || !match) return svErr(401, 'invalid_credentials');
+  await svLimiter(env, 'reset', { keys: lkeys.map((x) => x.k) });     // success clears this id's and IP's attempt counters (best effort)
   const t = await svMakeToken(env, acct);
   return svJson(200, { ok: true, id: acct.id, name: acct.name, role: acct.role, permissions: SV_ROLES[acct.role], expiresAt: t.expiry },
     { 'Set-Cookie': `${SV_COOKIE}=${t.token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${SV_SESSION_MS / 1000}` });
@@ -1899,6 +1912,43 @@ async function svHandleSession(request, url, env) {
   const acct = await svVerifyToken(env, svGetCookie(request, SV_COOKIE), cfg.accounts);
   if (!acct) return svErr(401, 'unauthenticated');
   return svJson(200, { ok: true, id: acct.id, name: acct.name, role: acct.role, permissions: SV_ROLES[acct.role] });   // a hint only; every write re-checks
+}
+
+// Durable Object: strongly consistent fixed-window counters. One named instance serves all keys.
+// take: all-or-nothing across the given keys (a denied request consumes nothing). reset: clear keys. alarm: purge expired rows.
+export class SvLimiter {
+  constructor(state, env) { this.state = state; this.env = env; }
+  async fetch(request) {
+    const op = new URL(request.url).pathname.replace(/^\//, '');
+    let b; try { b = JSON.parse(await request.text()); } catch (e) { return new Response('bad', { status: 400 }); }
+    if (!b || !Array.isArray(b.keys) || b.keys.length < 1 || b.keys.length > 4) return new Response('bad', { status: 400 });
+    for (const x of b.keys) { const k = typeof x === 'string' ? x : x && x.k; if (typeof k !== 'string' || k.length < 1 || k.length > 120) return new Response('bad', { status: 400 }); }
+    const json = (o) => new Response(JSON.stringify(o), { headers: { 'Content-Type': 'application/json' } });
+    if (op === 'reset') {
+      return this.state.blockConcurrencyWhile(async () => { for (const k of b.keys) await this.state.storage.delete('c:' + k); return json({ ok: true }); });
+    }
+    if (op !== 'take') return new Response('bad', { status: 404 });
+    const ttl = b.ttl;
+    if (!Number.isInteger(ttl) || ttl < 1 || ttl > 3600) return new Response('bad', { status: 400 });
+    for (const x of b.keys) if (!x || !Number.isInteger(x.limit) || x.limit < 1 || x.limit > 1000) return new Response('bad', { status: 400 });
+    return this.state.blockConcurrencyWhile(async () => {
+      const st = this.state.storage, now = Date.now(), rows = [];
+      for (const x of b.keys) {
+        const cur = await st.get('c:' + x.k), live = cur && cur.exp > now ? cur : null;
+        if (live && live.n >= x.limit) return json({ ok: false, retryAfter: Math.max(1, Math.ceil((live.exp - now) / 1000)) });
+        rows.push({ k: x.k, n: live ? live.n : 0, exp: live ? live.exp : now + ttl * 1000 });
+      }
+      for (const r of rows) await st.put('c:' + r.k, { n: r.n + 1, exp: r.exp });
+      try { if ((await st.getAlarm()) == null) await st.setAlarm(now + ttl * 1000 + 1000); } catch (e) { /* purge is housekeeping only; expiry is checked on every read */ }
+      return json({ ok: true });
+    });
+  }
+  async alarm() {
+    const st = this.state.storage, now = Date.now(); let next = 0;
+    const all = await st.list({ prefix: 'c:' });
+    for (const [k, v] of all) { if (!v || v.exp <= now) await st.delete(k); else if (!next || v.exp < next) next = v.exp; }
+    if (next) await st.setAlarm(next + 1000);
+  }
 }
 // ==== SOLAR_VERIFIER END ====
 

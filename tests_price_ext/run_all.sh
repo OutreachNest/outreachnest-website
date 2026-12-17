@@ -7,16 +7,17 @@
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
+# HEAD_COMMIT = the last production commit before Phase A (comparison baseline for the byte-identity checks)
 BASE_COMMIT="${BASE_COMMIT:-14efd61}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT INT TERM
 git -C "$ROOT" cat-file -e "$BASE_COMMIT^{commit}" 2>/dev/null || { echo "ERROR: base commit $BASE_COMMIT not found in this checkout (run: git fetch --unshallow)"; exit 2; }
 git -C "$ROOT" show "$BASE_COMMIT:_worker.js" > "$TMP/base_worker.mjs"
 cp "$ROOT/_worker.js" "$TMP/patched_worker.mjs"
-git -C "$ROOT" show HEAD:_worker.js > "$TMP/head_worker.mjs"
+git -C "$ROOT" show "${HEAD_COMMIT:-7cf416f}:_worker.js" > "$TMP/head_worker.mjs"
 git -C "$ROOT" show "$BASE_COMMIT:market.html" > "$TMP/base_market.html"
 cp "$ROOT/market.html" "$TMP/patched_market.html"
-git -C "$ROOT" show HEAD:market.html > "$TMP/head_market.html"
+git -C "$ROOT" show "${HEAD_COMMIT:-7cf416f}:market.html" > "$TMP/head_market.html"
 echo "base   : $BASE_COMMIT  _worker.js sha256 $(sha256sum "$TMP/base_worker.mjs" | cut -c1-16)..."
 echo "patched: working tree _worker.js sha256 $(sha256sum "$TMP/patched_worker.mjs" | cut -c1-16)..."
 export HEAD_WORKER="$TMP/head_worker.mjs" BASE_WORKER="$TMP/base_worker.mjs" PATCHED_WORKER="$TMP/patched_worker.mjs" BASE_MARKET="$TMP/base_market.html" PATCHED_MARKET="$TMP/patched_market.html" HEAD_MARKET="$TMP/head_market.html"

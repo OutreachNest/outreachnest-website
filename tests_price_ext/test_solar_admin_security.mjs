@@ -3,7 +3,8 @@
 import fs from 'fs'; import { execSync } from 'child_process'; import crypto from 'crypto';
 import { FakeKV, t, summary } from './harness.mjs';
 if (!process.env.PATCHED_WORKER || !process.env.HEAD_WORKER) { console.error('Run via: sh tests_price_ext/run_all.sh'); process.exit(2); }
-const NEW = (await import(process.env.PATCHED_WORKER)).default, OLD = (await import(process.env.HEAD_WORKER)).default;
+const NEWMOD = await import(process.env.PATCHED_WORKER); const NEW = NEWMOD.default, OLD = (await import(process.env.HEAD_WORKER)).default;
+const LIM = (await import('./fake_limiter.mjs')).makeLimiterFactory(NEWMOD.SvLimiter);
 const ROOT = new URL('..', import.meta.url).pathname;
 const ORIGIN = 'https://getoutreachnest.com';
 const rnd = (n) => crypto.randomBytes(n).toString('hex');
@@ -58,7 +59,7 @@ async function rec(id, name, role, pw, extra = {}) {
 }
 const accounts = [await rec('admin-01', 'Test Admin', 'solar_admin', PW['admin-01']), await rec('editor-01', 'Test Editor One', 'solar_editor', PW['editor-01']), await rec('editor-02', 'Test Editor Two', 'solar_editor', PW['editor-02'])];
 const ctx = { waitUntil() {} };
-const mkEnv = (kv, extra = {}) => Object.assign({ LICENSE_KV: kv, SESSION_SECRET, ADMIN_PASS: 'x', APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: FUEL_SECRET, SOLAR_VERIFIERS: JSON.stringify(accounts), ASSETS: { fetch: async () => new Response('asset') } }, extra);
+const mkEnv = (kv, extra = {}) => Object.assign({ LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), SESSION_SECRET, ADMIN_PASS: 'x', APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: FUEL_SECRET, SOLAR_VERIFIERS: JSON.stringify(accounts), ASSETS: { fetch: async () => new Response('asset') } }, extra);
 const W = (w, path, init, env) => w.fetch(new Request(ORIGIN + path, init), env, ctx);
 const j = async (r) => { const txt = await r.text(); let b = null; try { b = JSON.parse(txt); } catch (e) {} return { s: r.status, b, txt, h: r.headers }; };
 const hdr = (extra = {}) => Object.assign({ Origin: ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' }, extra);
@@ -300,9 +301,9 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   t('G the new block is the only addition: the old Referer-only guard strings no longer exist in the solar write path', !/suRef|sdRef/.test(b));
   const head = (f) => execSync(`git -C "${ROOT}" show HEAD:${f}`, { maxBuffer: 1 << 26 }).toString();
   t('G Code.gs unchanged vs HEAD', fs.readFileSync(ROOT + 'Code.gs', 'utf8') === head('Code.gs'));
-  t('G wrangler.toml unchanged vs HEAD', fs.readFileSync(ROOT + 'wrangler.toml', 'utf8') === head('wrangler.toml'));
+  t('G wrangler.toml differs from HEAD only by the added SV_LIMITER Durable Object binding + migration (every other line unchanged)', fs.readFileSync(ROOT + 'wrangler.toml', 'utf8').replace(/\[\[durable_objects\.bindings\]\][\s\S]*?new_sqlite_classes = \["SvLimiter"\]\n\n/, '') === head('wrangler.toml'));
   const changed = execSync(`git -C "${ROOT}" status --porcelain`).toString().split('\n').filter(Boolean).map((l) => l.slice(3));
-  t('G only approved paths differ from HEAD (_worker.js, market.html, make_verifier_record.mjs, tests_price_ext/)', changed.every((p) => p === '_worker.js' || p === 'market.html' || p === 'make_verifier_record.mjs' || p.startsWith('tests_price_ext/')));
+  t('G only approved paths differ from HEAD (_worker.js, market.html, make_verifier_record.mjs, wrangler.toml, tests_price_ext/)', changed.every((p) => p === '_worker.js' || p === 'market.html' || p === 'make_verifier_record.mjs' || p === 'wrangler.toml' || p.startsWith('tests_price_ext/')));
   const mk = fs.readFileSync(ROOT + 'market.html', 'utf8');
   t('market.html: solar editor no longer hashes passwords client-side or holds a sadmUnlocked password gate', !/async function sadmVerify\(\)\{\s*var pass = document\.getElementById\('sadm-pass'\)\.value;\s*var hash/.test(mk) && !/hash === FADM_PASS_HASH/.test(mk.slice(mk.indexOf('function sadmSetCat'), mk.indexOf('async function sadmDeleteItem') + 2000)));
   t('market.html: solar fetches send Idempotency-Key, X-Request-Time and same-origin credentials, and no password hash', /Idempotency-Key/.test(mk) && /X-Request-Time/.test(mk) && /credentials:'same-origin'/.test(mk));
@@ -349,4 +350,54 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   const other = await login(env, 'editor-01', PW['editor-01'], { 'CF-Connecting-IP': '198.51.100.99' });
   t('F3 the per-id lock still blocks the correct password from a fresh IP (known availability trade-off, documented)', other.r.s === 429);
 }
+
+// H: Durable-Object limiter (replaces the eventually consistent KV counters that never reached their limit in production)
+{ const f = await fresh(); const lim = f.env.SV_LIMITER;
+  const res = await Promise.all(Array.from({ length: 40 }, (_, i) => write(f.env, UP, { ...good, name: 'Par Panel ' + i }, { cookie: f.admin, bump: false })));
+  const ok = res.filter((r) => r.s === 200).length, lim429 = res.filter((r) => r.s === 429).length;
+  t('H1 40 PARALLEL writes by one verifier: exactly 30 pass, 10 get 429 (counter is atomic, no race bypass)', ok === 30 && lim429 === 10);
+  const ipRes = await Promise.all(Array.from({ length: 5 }, (_, i) => write(f.env, UP, { ...good, name: 'Par2 Panel ' + i }, { cookie: f.editor, bump: false })));
+  t('H1 the other verifier is unaffected by the first one\'s limit', ipRes.every((r) => r.s === 200));
+  base += 61000; const again = await write(f.env, UP, { ...good, name: 'Window Panel' }, { cookie: f.admin, bump: false });
+  t('H1 the counter resets after the 60 s window', again.s === 200);
+  const alarmSet = lim._getAlarm() !== null; t('H1 a purge alarm is scheduled for expired counters', alarmSet);
+  base += 2000e3; await lim._inst.alarm(); t('H1 alarm() purges expired counter rows (storage does not grow forever)', lim._store.size === 0);
+  const noPass = [...lim._store.keys()].every((k) => /^c:(w|l):(id|ip):/.test(k)); t('H1 limiter keys hold only ids/IPs, never passwords or tokens', noPass); }
+{ const f = await fresh(); const burst = await Promise.all(Array.from({ length: 30 }, (_, i) => login(f.env, 'editor-02', 'wrong-' + i, { 'CF-Connecting-IP': '198.51.100.' + (20 + i) })));
+  const c401 = burst.filter((x) => x.r.s === 401).length, c429 = burst.filter((x) => x.r.s === 429).length;
+  t('H2 30 PARALLEL wrong-password guesses against one id (30 different IPs): exactly 5 are evaluated (401), 25 are refused (429)', c401 === 5 && c429 === 25);
+  const ok = await login(f.env, 'editor-01', PW['editor-01'], { 'CF-Connecting-IP': '198.51.100.200' });
+  t('H2 an unrelated id from an unrelated IP can still sign in (no global lockout)', ok.r.s === 200);
+  base += 901e3; const after = await login(f.env, 'editor-02', PW['editor-02'], { 'CF-Connecting-IP': '198.51.100.201' });
+  t('H2 the lockout expires after 15 minutes', after.r.s === 200); }
+{ const f = await fresh(); const ipH = { 'CF-Connecting-IP': '192.0.2.50' };
+  for (let i = 0; i < 3; i++) await login(f.env, 'editor-01', 'bad' + i, ipH);
+  const good1 = await login(f.env, 'editor-01', PW['editor-01'], ipH); t('H3 correct password after 3 failures signs in', good1.r.s === 200);
+  const codes = []; for (let i = 0; i < 6; i++) codes.push((await login(f.env, 'editor-01', 'bad' + i, ipH)).r.s);
+  t('H3 a successful sign-in resets the counters (5 fresh failures allowed, then 429)', JSON.stringify(codes) === JSON.stringify([401, 401, 401, 401, 401, 429])); }
+{ const f = await fresh(); const ipH = { 'CF-Connecting-IP': '192.0.2.60' }; const codes = [];
+  for (let i = 0; i < 12; i++) codes.push((await login(f.env, 'nobody-' + (10 + i), 'x' + i, ipH)).r.s);
+  t('H4 one IP spraying 12 different ids: 10 evaluated (401), then 429', codes.slice(0, 10).every((c) => c === 401) && codes[10] === 429 && codes[11] === 429);
+  const other = await login(f.env, 'editor-01', PW['editor-01'], { 'CF-Connecting-IP': '192.0.2.61' }); t('H4 a different IP is not blocked by that IP lock', other.r.s === 200);
+  const store = f.env.SV_LIMITER._store; const idKeys = [...store.keys()].filter((k) => k.startsWith('c:l:id:nobody-'));
+  t('H4 requests refused by the IP limit consume no per-id counters (an attacker cannot lock a victim id from a locked IP)', idKeys.length === 10); }
+{ // fail-closed behaviour of the limiter
+  const f = await fresh(); const lim = f.env.SV_LIMITER; calls = [];
+  lim._stats.fail = true; let lg = await login(f.env, 'editor-01', PW['editor-01'], { 'CF-Connecting-IP': '192.0.2.70' }); let wr = await write(f.env, UP, good, { cookie: f.admin, bump: false });
+  t('H5 limiter throws: login and write both 503 limiter_unavailable, no cookie, zero upstream calls', lg.r.s === 503 && lg.r.b.error === 'limiter_unavailable' && !lg.setCookie && wr.s === 503 && wr.b.error === 'limiter_unavailable' && calls.length === 0);
+  lim._stats.fail = false; lim._stats.bad = true; wr = await write(f.env, UP, good, { cookie: f.admin, bump: false }); lg = await login(f.env, 'editor-01', PW['editor-01'], { 'CF-Connecting-IP': '192.0.2.71' });
+  t('H5 limiter answers 500: fail closed (503) for write and login', wr.s === 503 && lg.r.s === 503);
+  lim._stats.bad = false; lim._stats.hang = true; const t0 = realNow(); wr = await write(f.env, UP, good, { cookie: f.admin, bump: false }); const dt = realNow() - t0;
+  t('H5 limiter hangs: request is refused (503) after the 3 s timeout, not left hanging', wr.s === 503 && dt >= 2500 && dt < 6000);
+  lim._stats.hang = false; const nob = mkEnv(f.kv, { SV_LIMITER: undefined }); delete nob.SV_LIMITER; wr = await write(nob, UP, good, { cookie: f.admin, bump: false }); lg = await login(nob, 'editor-01', PW['editor-01'], { 'CF-Connecting-IP': '192.0.2.72' });
+  t('H5 SV_LIMITER binding missing: fail closed (503) for write and login', wr.s === 503 && lg.r.s === 503);
+  wr = await write(f.env, UP, good, { cookie: f.admin, bump: false }); t('H5 recovery: when the limiter is back, writes work again', wr.s === 200);
+  const pub = await j(await W(NEW, '/api/solar', { headers: { Origin: ORIGIN, Referer: ORIGIN + '/market', 'Sec-Fetch-Site': 'same-origin' } }, nob)); t('H5 the public Solar board does not depend on the limiter', pub.s === 200); }
+{ // the Durable Object itself rejects malformed calls
+  const f = await fresh(); const lim = f.env.SV_LIMITER; const call = async (op, o) => (await lim.get().fetch('https://sv-limiter/' + op, { method: 'POST', body: JSON.stringify(o) })).status;
+  const r = [await call('take', { keys: [{ k: 'x', limit: 5 }], ttl: 0 }), await call('take', { keys: [{ k: 'x', limit: 0 }], ttl: 60 }), await call('take', { keys: [], ttl: 60 }), await call('take', { keys: [{ k: 'x'.repeat(200), limit: 5 }], ttl: 60 }), await call('nope', { keys: ['x'] })];
+  t('H6 limiter rejects bad ttl / limit / empty key list / oversized key / unknown op', r[0] === 400 && r[1] === 400 && r[2] === 400 && r[3] === 400 && r[4] === 404); }
+{ const toml = fs.readFileSync(ROOT + 'wrangler.toml', 'utf8');
+  t('H7 wrangler.toml declares the SV_LIMITER Durable Object and a SQLite migration, and keeps the KV binding, assets, vars and cron', /\[\[durable_objects\.bindings\]\]\s*\nname = "SV_LIMITER"\s*\nclass_name = "SvLimiter"/.test(toml) && /\[\[migrations\]\][\s\S]*new_sqlite_classes = \["SvLimiter"\]/.test(toml) && /binding = "LICENSE_KV"/.test(toml) && /APPS_SCRIPT_URL/.test(toml) && /crons = \["0 \* \* \* \*"\]/.test(toml) && /run_worker_first = true/.test(toml));
+  t('H7 the Worker exports the SvLimiter class and no longer uses KV counters (solar_rl / solar_login_fail)', typeof NEWMOD.SvLimiter === 'function' && !/solar_rl:|solar_login_fail:/.test(fs.readFileSync(ROOT + '_worker.js', 'utf8'))); }
 console.log = origLog; summary('solar admin security');

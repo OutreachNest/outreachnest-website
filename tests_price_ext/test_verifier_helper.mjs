@@ -3,7 +3,7 @@ import fs from 'fs'; import os from 'os'; import path from 'path'; import crypto
 import { root, FakeKV, t, summary } from './harness.mjs';
 if (!process.env.PATCHED_WORKER) { console.error('Run via: sh tests_price_ext/run_all.sh'); process.exit(2); }
 const HELPER = root + 'make_verifier_record.mjs'; const SRC = fs.readFileSync(HELPER, 'utf8');
-const H = await import(HELPER); const W = (await import(process.env.PATCHED_WORKER)).default;
+const H = await import(HELPER); const WMOD = await import(process.env.PATCHED_WORKER); const W = WMOD.default; const LIMF = (await import('./fake_limiter.mjs')).makeLimiterFactory(WMOD.SvLimiter);
 const rnd = (n) => crypto.randomBytes(n).toString('hex');
 const mkpw = () => 'Aa1-' + rnd(10);                 // 24 chars, 4 classes, runtime generated, never real
 const ID = 'editor-77', NAME = 'Helper Test';
@@ -40,7 +40,7 @@ t('--iterations=… form also works', JSON.parse(run([...A, '--iterations=10000'
 
 // ── compatibility with the REAL Worker ────────────────────────────────
 const ORIGIN = 'https://getoutreachnest.com';
-const env = (accounts) => ({ LICENSE_KV: new FakeKV(), SESSION_SECRET: 'TEST_NOT_REAL_' + rnd(24), ADMIN_PASS: 'x', APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'x', SOLAR_VERIFIERS: JSON.stringify(accounts) });
+const env = (accounts) => ({ LICENSE_KV: new FakeKV(), SV_LIMITER: LIMF.create(), SESSION_SECRET: 'TEST_NOT_REAL_' + rnd(24), ADMIN_PASS: 'x', APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'x', SOLAR_VERIFIERS: JSON.stringify(accounts) });
 const login = async (e, id, pw, ip) => { const r = await W.fetch(new Request(ORIGIN + '/api/verifier-login', { method: 'POST', headers: { Origin: ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': ip }, body: JSON.stringify({ id, password: pw }) }), e, { waitUntil() {} }); return { s: r.status, b: await r.json().catch(() => null), sc: r.headers.get('Set-Cookie') }; };
 const e1 = env([rec, rec3]);
 const l1 = await login(e1, ID, pw1, '203.0.113.1');

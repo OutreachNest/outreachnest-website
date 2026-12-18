@@ -122,7 +122,7 @@ let ED25519_PRIVATE_KEY_HEX;
 
 // ── GitHub publishing secret (v27) ──────────────────────────────────────────
 // A fine-grained GitHub PAT with "Contents: Read and write" permission on
-// khurrambaigpk/outreachnest-website. Stored as a Cloudflare Secret — never
+// OutreachNest/outreachnest-website. Stored as a Cloudflare Secret — never
 // in admin.html or localStorage. handlePublish() reads it from here.
 // Add in Cloudflare dashboard → Settings → Environment variables → Add secret
 // Name: GITHUB_TOKEN
@@ -134,7 +134,7 @@ const ED25519_PKCS8_PREFIX_HEX = "302e020100300506032b657004220420";
 
 const PLAN_IDS = { annual: 1, trial7: 3, halfyear: 4, monthly: 5 };
 const TRIAL_DAYS_FALLBACK = 3; // used only if the live admin_settings.json fetch fails
-const ADMIN_SETTINGS_URL = "https://raw.githubusercontent.com/khurrambaigpk/outreachnest-settings/main/admin_settings.json";
+const ADMIN_SETTINGS_URL = "https://raw.githubusercontent.com/OutreachNest/outreachnest-settings/main/admin_settings.json";
 const RATE_LIMIT_MAX_PER_HOUR = 15;
 const LICENSE_KEY_RE = /^[0-9A-F]{8}-[0-9A-F]{8}-[0-9A-F]{8}-[0-9A-F]{8}$/i;
 const HWID_RE = /^[0-9A-F]{16}$/i;
@@ -1006,7 +1006,7 @@ async function handlePublish(request, env) {
   }
   const { slug, cat, cover, icon, title, author, date, read, excerpt, content } = post;
 
-  const REPO   = "khurrambaigpk/outreachnest-website";
+  const REPO   = "OutreachNest/outreachnest-website";
   const BRANCH = "main";
   const ghH = {
     "Authorization"         : `Bearer ${ghToken}`,

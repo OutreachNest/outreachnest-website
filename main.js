@@ -2,7 +2,7 @@
 const EMAIL = "queries@getoutreachnest.com";
 const WHATSAPP = "923006321406"; // international format, no +
 const ADDRESS = "Multan, Punjab Pakistan";
-const DOWNLOAD_URL = "https://github.com/khurrambaigpk/Outreachnest-releases/releases/latest/download/Setup_OutreachNestFinder.exe";
+const DOWNLOAD_URL = "https://github.com/OutreachNest/Outreachnest-releases/releases/latest/download/Setup_OutreachNestFinder.exe";
 
 // Prices — change here to update all pages
 const PRICES = {

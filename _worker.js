@@ -2231,6 +2231,9 @@ const __siteWorker = {
       }
     }
 
+    // GET /api/app-settings — Windows app feed: allowlisted public plans/payment only (see APP_SETTINGS)
+    if (url.pathname === "/api/app-settings") { return await appSettingsRoute(request, env, ctx); }
+
     if (url.pathname === "/api/activate") {
       return handleActivate(request, env);
     }
@@ -6291,6 +6294,96 @@ async function databankData(request, ctx) {
   }
 }
 // ==== DATABANK_DATA END ====
+
+// ==== APP_SETTINGS BEGIN ====
+// GET /api/app-settings — read-only feed for the OutreachNest Finder Windows app (replaces its direct raw-GitHub read of the PRIVATE settings repo).
+// SECURITY: explicit allowlist only. The settings file is never returned whole; admin_password_hash, any credential, token or unknown key is dropped.
+// The private repo is read server-side with the read-only Worker secret SETTINGS_GITHUB_TOKEN, which never leaves the Worker.
+const APP_SETTINGS_PLAN_CODES = ["trial7", "monthly", "halfyear", "annual"];
+const APP_SETTINGS_PLAN_FIELDS = { name: "s", duration: "s", price: "s", days: "i" };
+const APP_SETTINGS_PAYMENT_FIELDS = ["account_title", "bank_name", "iban", "account_no", "branch_code", "jazzcash_number", "jazzcash_name", "whatsapp", "email", "website"];
+const APP_SETTINGS_RL_MAX_PER_HOUR = 30;
+const APP_SETTINGS_CACHE_SECONDS = 300;
+function appSettingsStr(v, max) {
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  return s.length > 0 && s.length <= max ? s : null;
+}
+// Pure: raw settings object -> allowlisted public object, or null when nothing valid remains.
+function appSettingsSanitize(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = { schema: 1 };
+  const plans = {};
+  const rp = raw.plans && typeof raw.plans === "object" && !Array.isArray(raw.plans) ? raw.plans : {};
+  for (const code of APP_SETTINGS_PLAN_CODES) {
+    const p = rp[code];
+    if (!p || typeof p !== "object" || Array.isArray(p)) continue;
+    const o = {};
+    for (const f of Object.keys(APP_SETTINGS_PLAN_FIELDS)) {
+      if (APP_SETTINGS_PLAN_FIELDS[f] === "i") {
+        const d = typeof p[f] === "number" ? p[f] : (typeof p[f] === "string" && /^\d{1,4}$/.test(p[f].trim()) ? parseInt(p[f], 10) : NaN);
+        if (Number.isInteger(d) && d >= 1 && d <= 3650) o[f] = d;
+      } else {
+        const s = appSettingsStr(p[f], 60);
+        if (s !== null) o[f] = s;
+      }
+    }
+    if (Object.keys(o).length) plans[code] = o;
+  }
+  if (Object.keys(plans).length) out.plans = plans;
+  const pay = {};
+  const rpay = raw.payment && typeof raw.payment === "object" && !Array.isArray(raw.payment) ? raw.payment : {};
+  for (const f of APP_SETTINGS_PAYMENT_FIELDS) {
+    const s = appSettingsStr(rpay[f], 120);
+    if (s === null) continue;
+    if (f === "website" && !/^https:\/\/[A-Za-z0-9.-]+(\/[^\s]*)?$/.test(s)) continue;
+    if (f === "email" && !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(s)) continue;
+    pay[f] = s;
+  }
+  if (Object.keys(pay).length) out.payment = pay;
+  const disc = appSettingsStr(raw.annual_discount_label, 40);
+  if (disc !== null) out.annual_discount_label = disc;
+  return (out.plans || out.payment || out.annual_discount_label) ? out : null;
+}
+function appSettingsJson(obj, status, extra) {
+  return new Response(JSON.stringify(obj), { status: status || 200, headers: Object.assign({
+    "Content-Type": "application/json; charset=UTF-8",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": status && status !== 200 ? "no-store" : "public, max-age=" + APP_SETTINGS_CACHE_SECONDS,
+  }, extra || {}) });
+}
+async function appSettingsRoute(request, env, ctx) {
+  if (request.method !== "GET") return appSettingsJson({ error: "method_not_allowed" }, 405, { "Allow": "GET" });
+  // Rate limit per IP per hour (best effort; fails open if KV is unreachable).
+  try {
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    const rlKey = "rl:appsettings:" + ip + ":" + Math.floor(Date.now() / 3600000);
+    const cur = parseInt((await env.LICENSE_KV.get(rlKey)) || "0", 10);
+    if (cur >= APP_SETTINGS_RL_MAX_PER_HOUR) return appSettingsJson({ error: "rate_limited" }, 429, { "Retry-After": "3600" });
+    await env.LICENSE_KV.put(rlKey, String(cur + 1), { expirationTtl: 3600 });
+  } catch (e) { /* fail open */ }
+  // Edge cache of the already-sanitized public response only.
+  const cache = (typeof caches !== "undefined" && caches.default) ? caches.default : null;
+  const cacheKey = new Request("https://getoutreachnest.com/api/app-settings");
+  try { const hit = cache && await cache.match(cacheKey); if (hit) return hit; } catch (e) { /* ignore */ }
+  if (!env.SETTINGS_GITHUB_TOKEN) return appSettingsJson({ error: "settings_unavailable" }, 503);
+  let raw = null;
+  try {
+    const resp = await fetch(ADMIN_SETTINGS_API_URL, { headers: {
+      "Authorization": "Bearer " + env.SETTINGS_GITHUB_TOKEN,
+      "Accept": "application/vnd.github.raw+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "OutreachNest-Worker/1.0",
+    } });
+    if (resp.ok) { const txt = await resp.text(); if (txt.length <= 65536) raw = JSON.parse(txt); }
+  } catch (e) { raw = null; }
+  const clean = appSettingsSanitize(raw);
+  if (!clean) return appSettingsJson({ error: "settings_unavailable" }, 503);
+  const out = appSettingsJson(clean, 200);
+  try { if (cache && ctx && ctx.waitUntil) ctx.waitUntil(cache.put(cacheKey, out.clone())); } catch (e) { /* ignore */ }
+  return out;
+}
+// ==== APP_SETTINGS END ====
 
 // ==== SECURITY_HEADERS BEGIN ====
 // Conservative response headers added to every response that does not already set them (no CSP: pages rely on inline scripts + third-party widgets).

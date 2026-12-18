@@ -134,7 +134,7 @@ const ED25519_PKCS8_PREFIX_HEX = "302e020100300506032b657004220420";
 
 const PLAN_IDS = { annual: 1, trial7: 3, halfyear: 4, monthly: 5 };
 const TRIAL_DAYS_FALLBACK = 3; // used only if the live admin_settings.json fetch fails
-const ADMIN_SETTINGS_URL = "https://raw.githubusercontent.com/OutreachNest/outreachnest-settings/main/admin_settings.json";
+const ADMIN_SETTINGS_URL = "https://raw.githubusercontent.com/OutreachNest/outreachnest-settings/main/admin_settings.json"; const ADMIN_SETTINGS_API_URL = "https://api.github.com/repos/OutreachNest/outreachnest-settings/contents/admin_settings.json?ref=main";
 const RATE_LIMIT_MAX_PER_HOUR = 15;
 const LICENSE_KEY_RE = /^[0-9A-F]{8}-[0-9A-F]{8}-[0-9A-F]{8}-[0-9A-F]{8}$/i;
 const HWID_RE = /^[0-9A-F]{16}$/i;
@@ -1263,7 +1263,7 @@ async function getTrialDays(env) {
     // KV unavailable — fall through to live fetch / fallback
   }
   try {
-    const resp = await fetch(ADMIN_SETTINGS_URL, { cf: { cacheTtl: 300, cacheEverything: true } });
+    const resp = env.SETTINGS_GITHUB_TOKEN ? await fetch(ADMIN_SETTINGS_API_URL, { headers: { "Authorization": `Bearer ${env.SETTINGS_GITHUB_TOKEN}`, "Accept": "application/vnd.github.raw+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "OutreachNest-Worker/1.0" } }) : await fetch(ADMIN_SETTINGS_URL, { cf: { cacheTtl: 300, cacheEverything: true } });
     if (resp.ok) {
       const data = await resp.json();
       const days = parseInt(data?.plans?.trial7?.days, 10);

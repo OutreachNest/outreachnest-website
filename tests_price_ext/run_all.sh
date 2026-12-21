@@ -36,6 +36,7 @@ node test_kse30_ticker.mjs
 node test_solar_equipment.mjs
 node test_solar_admin_security.mjs
 node test_solar_entry_point.mjs
+node test_market_three_fixes.mjs
 node test_verifier_helper.mjs
 node test_solar_editor_browser.mjs   # real headless Chrome; exits non-zero (SKIPPED) if Playwright/Chrome/openssl are missing, unless ALLOW_BROWSER_SKIP=1
 node test_fuel_effective_guard.mjs

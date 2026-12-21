@@ -24,7 +24,7 @@ if (head) {
   const strip = (s) => s.replace(/<a href="#" onclick="openSolarAdmin\(\);return false;"[^>]*>✏️<\/a>/, '');
   const norm = (sec) => sec.replace(/<a href="#" onclick="openSolarAdmin\(\);return false;"[^>]*>✏️<\/a>/, '').replace(/Board \s*<\/div>/, 'Board</div>');
   t('Solar board section equals HEAD once the new link is removed (nothing else in it changed)', norm(html.match(/<section class="se-board"[\s\S]*?<\/section>/)[0]) === norm(head.match(/<section class="se-board"[\s\S]*?<\/section>/)[0]));
-  t('KSE ticker markup identical to HEAD', (html.match(/<[^>]*(?:kse|KSE)[^>]*>/g) || []).join('\n') === (head.match(/<[^>]*(?:kse|KSE)[^>]*>/g) || []).join('\n'));
+  t('KSE ticker markup identical to HEAD apart from the new fixed index cells (ix-kse100 / ix-kse30, 18 Dec 2026)', (html.match(/<[^>]*(?:kse|KSE)[^>]*>/g) || []).filter(x => !/id="ix-kse(100|30)"/.test(x)).join('\n') === (head.match(/<[^>]*(?:kse|KSE)[^>]*>/g) || []).join('\n'));
   t('Fuel card markup identical to HEAD', html.match(/<!-- Fuel -->[\s\S]*?<div id="fuel-body">/)[0] === head.match(/<!-- Fuel -->[\s\S]*?<div id="fuel-body">/)[0]);
 }
 t('access is still server-side: the editor needs a verifier session (login endpoint used by the UI)', /\/api\/verifier-login/.test(html) && /\/api\/verifier-session/.test(html));

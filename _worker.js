@@ -2940,10 +2940,13 @@ const __siteWorker = {
           return pxJson(brentApiPayload(hist, st, Date.now()));
         }
         const hist = JSON.parse((await env.LICENSE_KV.get('lpg_consumer_history')) || '[]');
+        const lpgCur = hist[0] && typeof hist[0].effective === 'string' && hist[0].effective >= LPG_CONSUMER_POLICY.since;
         return pxJson({ ok: true, commodity: 'LPG consumer price (OGRA maximum consumer price)', unit: 'Rs./kg',
+          policy: LPG_CONSUMER_POLICY,
+          status: !hist[0] ? 'no-official-price' : (lpgCur ? 'current' : 'last-recorded'),
           notice: 'Consumer price. Separate from the OGRA producer price (Rs./MT) — the two are never mixed.',
           latest: hist[0] || null, history: hist.slice(0, 12),
-          message: hist[0] ? null : 'No official LPG consumer price is currently published. Since 1 December 2026 OGRA notifies only the LPG producer price; under the revised policy PSO and SSGC LPG announce their own selling prices (city-wise, excluding freight). No consumer price is shown unless a verified, dated notification is recorded.' });
+          message: hist[0] ? null : 'No OGRA consumer price is on record. Press reports say that from 1 December 2026 OGRA announces only the LPG producer price and that PSO and SSGC LPG set their own selling prices; this has NOT been verified against the original OGRA notification. No consumer price is shown unless a verified, dated notification is recorded.' });
       } catch (e) { return pxJson({ ok: false, error: 'read failed' }, 500); }
     }
     // ── PSX_SESSION route: market status (schedule engine + PSX state) and the last valid KSE-100 session (GET, same-origin) ──
@@ -3397,25 +3400,17 @@ const __siteWorker = {
       }
       try {
         const SOLAR_SHEET_APPS_URL = env.APPS_SCRIPT_URL; // same Apps Script, ?type=solar
-        const SOLAR_FALLBACK = {
-          panels:[
-            {name:'Longi 550W Mono PERC',     price:28500,  unit:'per panel', category:'Panels'},
-            {name:'Jinko 540W Mono PERC',     price:27000,  unit:'per panel', category:'Panels'},
-            {name:'Canadian Solar 545W',      price:29000,  unit:'per panel', category:'Panels'},
-          ],
-          inverters:[
-            {name:'Solis 5kW Hybrid',         price:85000,  unit:'per unit',  category:'Inverters'},
-            {name:'Growatt 10kW Hybrid',      price:145000, unit:'per unit',  category:'Inverters'},
-            {name:'Huawei SUN2000 6kW',       price:120000, unit:'per unit',  category:'Inverters'},
-          ],
-          batteries:[
-            {name:'Pylontech US3000C 3.5kWh', price:95000,  unit:'per unit',  category:'Batteries'},
-            {name:'BYD B-Box 5kWh',           price:130000, unit:'per unit',  category:'Batteries'},
-            {name:'Volta 200Ah Lithium',      price:75000,  unit:'per unit',  category:'Batteries'},
-          ],
-          source:'fallback',
-          updatedAt: '3 Dec 2026'
+        // No hard-coded price list: if neither the Sheet nor the KV copy has data the API says so (source 'unavailable'); it never invents prices.
+        const SOLAR_UNAVAILABLE = { panels:[], inverters:[], batteries:[], others:[], allItems:[], groups:{}, source:'unavailable', updatedAt:null, contract:2 };
+        // The Sheet can hand back a JS Date string ("Thu Dec 03 2026 00:00:00 GMT+0500 ..."); the API contract is an ISO PKT date (YYYY-MM-DD) or '' when unknown.
+        const solarIsoDay = (v) => {
+          const s = String(v == null ? '' : v).trim();
+          if (!s) return '';
+          if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+          const t = Date.parse(s);
+          return isFinite(t) ? new Date(t + 5 * 3600000).toISOString().slice(0, 10) : '';
         };
+        const solarNormItem = (i) => Object.assign({}, i, { updatedAt: solarIsoDay(i && i.updatedAt) });
 
         let solarData = null;
 
@@ -3429,19 +3424,21 @@ const __siteWorker = {
             const shData = JSON.parse(await shResp.text());
             if (shData.ok && Array.isArray(shData.items) && shData.items.length > 0) {
               // Build panels/inverters/batteries structure from Sheet items
-              const panels    = shData.items.filter(i => /panel/i.test(i.category));
-              const inverters = shData.items.filter(i => /inverter/i.test(i.category));
-              const batteries = shData.items.filter(i => /batter/i.test(i.category));
-              const others    = shData.items.filter(i => !(/panel|inverter|batter/i.test(i.category)));
+              const items     = shData.items.map(solarNormItem);
+              const panels    = items.filter(i => /panel/i.test(i.category));
+              const inverters = items.filter(i => /inverter/i.test(i.category));
+              const batteries = items.filter(i => /batter/i.test(i.category));
+              const others    = items.filter(i => !(/panel|inverter|batter/i.test(i.category)));
               solarData = {
                 panels:    panels.map(i => ({name:i.name, price:i.price, unit:i.unit, category:i.category, updatedAt:i.updatedAt})),
                 inverters: inverters.map(i => ({name:i.name, price:i.price, unit:i.unit, category:i.category, updatedAt:i.updatedAt})),
                 batteries: batteries.map(i => ({name:i.name, price:i.price, unit:i.unit, category:i.category, updatedAt:i.updatedAt})),
                 others:    others.map(i => ({name:i.name, price:i.price, unit:i.unit, category:i.category, updatedAt:i.updatedAt})),
-                allItems:  shData.items,
+                allItems:  items,
                 groups:    shData.groups || {},
                 source:    'google-sheet',
-                updatedAt: shData.items[0] ? shData.items[0].updatedAt : ''
+                contract:  2,
+                updatedAt: items.map(i => i.updatedAt).filter(Boolean).sort().pop() || ''
               };
               // Sync to KV
               try { await env.LICENSE_KV.put('solar_prices', JSON.stringify(solarData), {expirationTtl: 86400}); } catch(eS){}
@@ -3455,15 +3452,21 @@ const __siteWorker = {
             const kvVal = await env.LICENSE_KV.get('solar_prices');
             if (kvVal) {
               const parsed = JSON.parse(kvVal);
-              if (parsed && parsed.panels && parsed.panels.length > 0) {
-                solarData = { ...parsed, source: 'kv-cache' };
+              const kvAll = Array.isArray(parsed && parsed.allItems) && parsed.allItems.length
+                ? parsed.allItems
+                : [].concat(
+                    ((parsed && parsed.panels) || []).map(i => Object.assign({ category: 'Panels' }, i)),
+                    ((parsed && parsed.inverters) || []).map(i => Object.assign({ category: 'Inverters' }, i)),
+                    ((parsed && parsed.batteries) || []).map(i => Object.assign({ category: 'Batteries' }, i)));
+              if (kvAll.length > 0) {
+                solarData = { ...parsed, allItems: kvAll.map(solarNormItem), source: 'kv-cache', contract: 2 };
               }
             }
           } catch(eKv) {}
         }
 
-        // Step 3: Hardcoded fallback
-        if (!solarData) solarData = SOLAR_FALLBACK;
+        // Step 3: nothing available — say so (no invented prices)
+        if (!solarData) solarData = SOLAR_UNAVAILABLE;
 
         return new Response(JSON.stringify(solarData), {
           status: 200,
@@ -4010,6 +4013,10 @@ const BRENT_FRED_LOOKBACK_DAYS = 60;                 // FRED request window (~40
 const BRENT_FETCH_UA = 'OutreachNest-Market/1.0 (getoutreachnest.com)';
 const BRENT_HISTORY_MAX = 800;
 const LPG_CONSUMER_KG_MIN = 50, LPG_CONSUMER_KG_MAX = 1000;
+// Policy CLAIM (NOT independently verified): press reports say OGRA stopped notifying a maximum LPG consumer price from 1 Dec 2026 and announces only the producer price.
+// The original OGRA notification PDFs could not be machine-read, so verified:false and consumerPriceNotified:null (unknown). Never presented as a confirmed fact; flip to true only after the original document is checked.
+// A stored consumer record effective before 'since' is shown as the LAST RECORDED consumer price (status 'last-recorded'), never as the current rate.
+const LPG_CONSUMER_POLICY = { since: '2026-12-01', verified: false, consumerPriceNotified: null, claim: 'OGRA is reported to announce only the LPG producer price from 1 Dec 2026 and no maximum consumer price.', basis: 'Press reports; the original OGRA notification has not been verified.' };
 const LPG_CYLINDER_KG = 11.8;
 
 function pxIsoDate(s) {
@@ -5752,33 +5759,15 @@ async function fetchAndSaveSolarPrices(env) {
     return; // scrape failed — keep existing KV data
   }
 
-  // Fall back to hardcoded defaults for any category we couldn't scrape
-  const PANEL_DEFAULTS = [
-    {name:'Longi 550W Mono PERC',     price:38500,  unit:'per panel'},
-    {name:'Jinko 540W Bifacial',       price:41000,  unit:'per panel'},
-    {name:'Canadian Solar 580W',       price:44500,  unit:'per panel'},
-    {name:'Local Brand 400W',          price:18000,  unit:'per panel'},
-  ];
-  const INVERTER_DEFAULTS = [
-    {name:'Growatt 5kW Hybrid',        price:145000, unit:'per unit'},
-    {name:'Solis 8kW Hybrid',          price:185000, unit:'per unit'},
-    {name:'Tesla/NOYA 5kW (local)',    price:95000,  unit:'per unit'},
-    {name:'PV Star 3kW PCU',           price:55000,  unit:'per unit'},
-  ];
-  const BATTERY_DEFAULTS = [
-    {name:'AGS 200Ah Tubular',         price:72000,  unit:'per battery'},
-    {name:'Phoenix 150Ah Tubular',     price:58000,  unit:'per battery'},
-    {name:'BYD LiFePO4 5kWh',         price:380000, unit:'per unit'},
-    {name:'Pylontech US3000C 3.5kWh', price:275000, unit:'per unit'},
-  ];
-
+  // Only what was actually scraped is saved (no hard-coded default prices are ever mixed in). Scraped rows carry no brand/model/spec/source evidence,
+  // so the Market page lists them as Unverified at most.
   const toSave = {
-    panels:    panels.length    > 0 ? panels    : PANEL_DEFAULTS,
-    inverters: inverters.length > 0 ? inverters : INVERTER_DEFAULTS,
-    batteries: batteries.length > 0 ? batteries : BATTERY_DEFAULTS,
+    panels:    panels,
+    inverters: inverters,
+    batteries: batteries,
     source:    [panels.length > 0 ? 'phoneworld.com.pk' : null,
                 inverters.length > 0 ? 'phoneworld.com.pk/maxpower.com.pk' : null]
-               .filter(Boolean).join(', ') || 'fallback',
+               .filter(Boolean).join(', ') || 'scrape',
     savedAt:   Date.now(),
     updatedAt: new Date().toISOString().slice(0, 10)
   };

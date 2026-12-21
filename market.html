@@ -73,6 +73,29 @@ nav{background:#0d1a10;border-bottom:1px solid var(--border);position:sticky;top
 .ix .flat{color:var(--dim)}
 /* Market row = two stacked scrolling lines: upper = KSE-100 index + its companies, lower = KSE-30 index + its companies */
 .mkt-stack{flex:1;min-width:0;display:flex;flex-direction:column}
+/* Fixed index panel (left of the scrolling companies): KSE-100 on top, KSE-30 directly underneath. Never scrolls. */
+.mkt-fixed{flex:0 0 auto;display:flex;flex-direction:column;border-right:1px solid var(--border);background:#0d1a10;position:relative;z-index:2}
+.mkt-fix{flex:1 1 0;min-height:0;display:flex;align-items:center;gap:7px;padding:0 12px;white-space:nowrap;font-size:13px;font-weight:700;color:#e6f2e9;border-bottom:1px solid rgba(30,53,35,.45)}
+.mkt-fix:last-child{border-bottom:none}
+.mkt-fix .nm{font-size:11.5px;font-weight:800;color:#9fc4a8;letter-spacing:.05em}
+.mkt-fix .pt{font-size:10px;font-weight:600;opacity:.6}
+.mkt-fix .mv{font-size:12px;font-weight:800}
+.mkt-fix .up{color:var(--green)}.mkt-fix .dn{color:var(--red)}.mkt-fix .flat{color:var(--dim)}
+.mkt-fix .na{color:var(--muted);font-weight:600;font-size:12px}
+.mkt-fix .cmp{display:none}
+.mkt-fix .cmp .pc::before{content:'('}.mkt-fix .cmp .pc::after{content:')'}
+@media(max-width:600px){
+  .mkt-fix{padding:0 6px;gap:4px;font-size:10.5px}
+  .mkt-fix .nm{font-size:9px;letter-spacing:.02em}.mkt-fix .cmp .mv{font-size:10px}.mkt-fix .full,.mkt-fix .pt{display:none}.mkt-fix .cmp{display:inline}
+  #ticker-row-market .ticker-label{min-width:0;max-width:64px;padding:0 5px;font-size:9.5px}
+}
+/* very narrow phones (<=360px): tighter label and index cells so the scrolling companies keep a usable width; both indices keep price, points and % */
+@media(max-width:360px){
+  #ticker-row-market .ticker-label{max-width:46px;padding:0 3px;font-size:8px;letter-spacing:0}
+  .mkt-fix{padding:0 4px;gap:3px;font-size:9.5px}
+  .mkt-fix .nm{font-size:8px;letter-spacing:0}.mkt-fix .cmp .mv{font-size:9.5px}
+  .mkt-fix .cmp .pc::before,.mkt-fix .cmp .pc::after{content:none}   /* % stays, only the brackets are dropped to save width */
+}
 .mkt-line{flex:1 1 0;min-height:0;border-bottom:1px solid rgba(30,53,35,.45)}
 .mkt-line:last-child{border-bottom:none}
 .mkt-line .ticker-item{font-size:13px;padding:0 16px}
@@ -196,6 +219,11 @@ nav{background:#0d1a10;border-bottom:1px solid var(--border);position:sticky;top
 .se-pill.v{color:var(--green);border-color:rgba(74,222,128,.55)}
 .se-pill.s{color:var(--yellow);border-color:rgba(251,191,36,.55)}
 .se-pill.x{color:var(--red);border-color:rgba(248,113,113,.55)}
+.se-unv{margin-top:16px;padding-top:12px;border-top:1px dashed var(--border)}
+.se-unv-h{font-size:13.5px;font-weight:800;color:var(--dim);margin-bottom:6px}
+.se-unv-n{font-size:12px;color:var(--muted);margin-bottom:8px;line-height:1.5}
+.se-unv-w{overflow-x:auto}
+.se-unvt{table-layout:auto;min-width:420px}
 .se-na{border:1px dashed var(--border);border-radius:10px;padding:22px 16px;text-align:center;color:var(--muted);font-size:13px}
 .se-na b{display:block;font-size:14px;color:var(--dim);margin-bottom:4px}
 .se-foot{font-size:11.5px;color:var(--muted);margin-top:12px;line-height:1.5}
@@ -454,6 +482,10 @@ footer a{color:#4a7a6a;text-decoration:none}
 <div class="ticker-wrap">
   <div class="ticker-bar two" id="ticker-row-market">
     <div class="ticker-label lbl-market">📈 Market</div>
+    <div class="mkt-fixed" id="mkt-fixed" aria-label="Stock market indices">
+      <div class="mkt-fix" id="ix-kse100"><span class="nm">KSE-100</span><span class="na">loading…</span></div>
+      <div class="mkt-fix" id="ix-kse30"><span class="nm">KSE-30</span><span class="na">loading…</span></div>
+    </div>
     <div class="mkt-stack">
       <div class="ticker-scroll mkt-line" id="ticker-line-100">
         <div class="ticker-track" id="ticker-market"><span class="ticker-item">⏳ Loading…</span></div>
@@ -737,6 +769,25 @@ function ixIndexItem(name,d,inline){
   }
   return '<span class="ix'+(inline?' inl':'')+'"><span class="l1">'+l1+'</span><span class="l2">'+l2+'</span></span>';
 }
+// Fixed (non-scrolling) index cell: one line, full variant (points + %) and compact variant (price, points and %; used on narrow screens). Stored last valid session; never invented.
+function ixFixedIndex(name,d){
+  var nm='<span class="nm">'+ixEsc(name)+'</span>';
+  if(!d||typeof d.price!=='number'||!isFinite(d.price))return nm+'<span class="na">unavailable</span>';
+  var pr=ixNum(d.price,2),tip=(typeof d.prev==='number'&&isFinite(d.prev)?'Prev '+ixNum(d.prev,2):'Previous close unavailable')+(d.tradingDate?' · '+ixDate(d.tradingDate):'');
+  var c=d.change,hasMv=typeof c==='number'&&isFinite(c)&&typeof d.prev==='number'&&isFinite(d.prev)&&d.prev>0;
+  var out='<span title="'+ixEsc(tip)+'">'+nm+' <span class="full">'+pr+'</span><span class="pt"> PTS</span></span>';
+  if(!hasMv)return out+'<span class="na">change n/a</span>';
+  var pc=typeof d.changePct==='number'&&isFinite(d.changePct)?Math.abs(d.changePct):Math.abs(c)/d.prev*100;
+  var cls=c>0?'up':c<0?'dn':'flat',ar=c>0?'▲ +':c<0?'▼ −':'',pa=c>0?'▲':c<0?'▼':'';
+  return out+'<span class="mv '+cls+' full">'+(c===0?'NO CHANGE':ar+ixNum(Math.abs(c),2)+' ('+(c>0?'+':'−')+ixNum(pc,2)+'%)')+'</span>'
+    +'<span class="cmp"><b>'+pr+'</b> <span class="mv '+cls+'">'+(c===0?'0.00 <span class="pc">0.00%</span>':pa+ixNum(Math.abs(c),2)+' <span class="pc">'+ixNum(pc,2)+'%</span>')+'</span></span>';
+}
+function ixSetFixed(){
+  var a=document.getElementById('ix-kse100'),b=document.getElementById('ix-kse30');
+  var p=_tickerData.psx;
+  if(a)a.innerHTML=ixFixedIndex('KSE-100',p&&p.price?p:null);
+  if(b)b.innerHTML=ixFixedIndex('KSE-30',_tickerData.kse30||null);
+}
 // One stock for the ticker: live price/change when available (same merge as the stocks card), no table filters applied.
 function ixStockItem(s){
   var clr=s.chg>0?'up':s.chg<0?'dn':'flat', arr=s.chg>0?'▲+':s.chg<0?'▼−':'';
@@ -764,9 +815,10 @@ function buildTicker(){
   var p = _tickerData.psx;
 
   // ── Row 1: Market — Gold 22K/24K/Silver per tola + KSE-100 index + top stocks ──
+  // Indices are NOT in the scrolling tracks any more: they live in the fixed left panel (ixSetFixed), so they stay visible while companies scroll.
+  ixSetFixed();
   var market = [];
-  market.push(ixIndexItem('KSE-100', p&&p.price?p:null, true));
-  var market30 = [ixIndexItem('KSE-30', _tickerData.kse30||null, true)];
+  var market30 = [];
   var TOZ_PER_TOLA = 11.6638 / 31.1035;
   if(g.goldPKR){
     var g24t = Math.round(g.goldPKR * TOZ_PER_TOLA);
@@ -783,6 +835,8 @@ function buildTicker(){
   var st30  = (typeof KSE30_STOCKS  !== 'undefined') ? ixStocksOf(KSE30_STOCKS)  : [];
   for(var i=0;i<st100.length;i++) market.push(ixStockItem(st100[i]));
   for(var j=0;j<st30.length;j++)  market30.push(ixStockItem(st30[j]));
+  if(!market.length)market.push('<span class="tna">Market prices unavailable</span>');
+  if(!market30.length)market30.push('<span class="tna">KSE-30 company prices unavailable</span>');
   fillTrack('ticker-market', market);
   fillTrack('ticker-market30', market30);
 
@@ -1745,6 +1799,7 @@ setInterval(loadKSE30,60000);
 // ==== SOLAR_EQ BEGIN ====
 // Solar Equipment Price Board — pure helpers. A price is drawn ONLY if its record is complete and verified; everything else is hidden (never shown as a current price).
 var SE_STALE_DAYS=14;            // current if re-verified within this many PKT calendar days; older = STALE (kept, greyed, dated)
+var SE_SHOW_UNVERIFIED=false;    // false (public default) = records without the evidence fields are NOT shown at all; the board lists verified records only. true = list them in a separate, clearly labelled 'Unverified' section (owner decision, only after the Sheet prices' provenance is confirmed)
 var SE_PANEL_RS_PER_W=null;      // owner-set sanity band {min:..,max:..} for panel Rs per watt; null = not enforced (no value invented)
 var SE_CATS=[{k:'panels',label:'Panels',one:'panel',noun:'panel'},{k:'inverters',label:'Inverters',one:'inverter'},{k:'batteries',label:'Batteries',one:'battery'}];
 var SE_ALIAS={brand:['brand'],model:['model'],category:['category'],specs:['specs','specifications','specification'],price:['price'],unit:['unit'],source:['source'],count:['sourcecount','sources'],date:['lastverified','verifiedon','verifieddate'],status:['verificationstatus','status'],verifier:['verifiedby','verifier']};
@@ -1789,6 +1844,37 @@ function seBoard(items,nowMs){
   Object.keys(out).forEach(function(c){out[c].sort(function(a,b){return(a.state===b.state?0:a.state==='verified'?-1:1)||a.brand.localeCompare(b.brand)||a.model.localeCompare(b.model);});});
   return out;
 }
+// Day number (PKT) from an ISO date or any Date-parsable text (the Sheet may hand back a JS Date string); null when unknown. Never invents a date.
+function seAnyDay(v){var s=seStr(v);if(!s)return null;var d=seDay(s.slice(0,10));if(d!==null&&/^\d{4}-\d{2}-\d{2}/.test(s))return d;var t=Date.parse(s);return isFinite(t)?Math.floor((t+5*3600000)/86400000):null;}
+// Records that did NOT qualify for the verified board but carry a real name, price and unit from the Sheet. Listed only as Unverified reference rows (no brand/model/spec/source/verifier is implied).
+function seLegacy(items,nowMs){
+  var out={panels:[],inverters:[],batteries:[]},best={};
+  if(!SE_SHOW_UNVERIFIED)return out;
+  (Array.isArray(items)?items:[]).forEach(function(it){
+    if(seClassify(it,nowMs).state!=='unverified')return;
+    var m=seMap(it),cat=seCat(seGet(m,'category'));if(!cat)return;
+    var name=seStr(m.name),price=sePriceNum(m.price),unit=seGet(m,'unit');
+    if(!name||price===null||!unit)return;
+    var day=seAnyDay(m.updatedat!==undefined?m.updatedat:m.lastupdated);
+    var age=day===null?null:seToday(nowMs)-day;if(age!==null&&age<0){day=null;age=null;}
+    var r={cat:cat,name:name,price:price,unit:unit,day:day,age:age},k=[cat,name,unit].join('|').toLowerCase(),o=best[k];
+    if(!o||(day!==null&&(o.day===null||day>o.day)))best[k]=r;
+  });
+  Object.keys(best).forEach(function(k){out[best[k].cat].push(best[k]);});
+  Object.keys(out).forEach(function(c){out[c].sort(function(a,b){return a.name.localeCompare(b.name);});});
+  return out;
+}
+function seLegacyHtml(list){
+  if(!list||!list.length)return '';
+  var h='<div class="se-unv"><div class="se-unv-h">Unverified listings <span class="se-pill x">Unverified</span></div>'
+    +'<div class="se-unv-n">These prices come from the price sheet but have <b>no recorded brand, exact model, specifications, source or verifier</b>, so they are <b>not verified</b> and must not be treated as a market price. Reference only.</div>'
+    +'<div class="se-unv-w"><table class="se-tbl se-unvt"><thead><tr><th>Item</th><th>Listed price</th><th>Unit</th><th>Last sheet update</th></tr></thead><tbody>';
+  list.forEach(function(r){
+    var d=r.day===null?'Date not recorded':seDate(r.day)+(r.age>SE_STALE_DAYS?' · <span class="se-pill x">Stale · '+r.age+' days</span>':'');
+    h+='<tr class="se-r'+(r.age!==null&&r.age>SE_STALE_DAYS?' stale':'')+'"><td class="se-b">'+seEsc(r.name)+'</td><td class="se-p">'+seMoney(r.price)+'</td><td>'+seEsc(r.unit)+'</td><td>'+d+'</td></tr>';
+  });
+  return h+'</tbody></table></div></div>';
+}
 function seEsc(s){return String(s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 var _SEM=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 function seDate(day){var d=new Date(day*86400000);return d.getUTCDate()+' '+_SEM[d.getUTCMonth()]+' '+d.getUTCFullYear();}
@@ -1806,16 +1892,17 @@ function seRows(list){
   return t+'</tbody></table>'+c+'</div>';
 }
 function seNone(cat,failed){
-  var msg=failed?'Solar equipment prices could not be loaded right now.':'No verified '+cat.one+' prices at the moment. A price appears only when brand, exact model, specifications, unit, source and verification date are all recorded.';
+  var msg=failed?'Solar equipment prices could not be loaded right now.':'No verified '+cat.one+' prices at the moment. A price is marked Verified only when brand, exact model, specifications, unit, source, verifier and verification date are all recorded.';
   return '<div class="se-na"><b>Unavailable</b>'+msg+'</div>';
 }
-function seHtml(board,tab,failed){
+function seHtml(board,tab,failed,legacy){
   var h='<div class="se-tabs" role="tablist">';
   SE_CATS.forEach(function(c){h+='<button type="button" class="se-tab'+(c.k===tab?' on':'')+'" role="tab" aria-selected="'+(c.k===tab)+'" onclick="seSetTab(\''+c.k+'\')">'+c.label+'</button>';});
   h+='</div>';
   var cat=SE_CATS.filter(function(c){return c.k===tab;})[0]||SE_CATS[0],list=board[cat.k]||[];
   h+=list.length?seRows(list):seNone(cat,failed);
-  h+='<div class="se-foot">One row = one exact brand, model and capacity; nothing is averaged or merged. A single-source price is not a market average. Prices without a complete, verified record are not shown. Previous price, movement and model history will appear only after verified historical records exist.</div>';
+  if(!failed&&legacy)h+=seLegacyHtml(legacy[cat.k]);
+  h+='<div class="se-foot">One row = one exact brand, model and capacity; nothing is averaged or merged. A single-source price is not a market average. Prices without a complete, verified record are never shown as verified; any such listing appears separately and is labelled Unverified. Previous price, movement and model history will appear only after verified historical records exist.</div>';
   return h;
 }
 // ==== SOLAR_EQ END ====
@@ -1824,9 +1911,10 @@ function seSetTab(k){_seTab=k;renderSolarEquipment();}
 function renderSolarEquipment(){
   var el=document.getElementById('se-body');if(!el||!_seLoaded)return;
   var board=seBoard((typeof SOLAR!=='undefined'&&SOLAR&&SOLAR.allItems)?SOLAR.allItems:[],Date.now());
+  var legacy=seLegacy((typeof SOLAR!=='undefined'&&SOLAR&&SOLAR.allItems)?SOLAR.allItems:[],Date.now());
   var tab=_seTab;
-  if(!tab||!board[tab]){tab='panels';for(var i=0;i<SE_CATS.length;i++){if(board[SE_CATS[i].k].length){tab=SE_CATS[i].k;break;}}}
-  el.innerHTML=seHtml(board,tab,_seFailed);
+  if(!tab||!board[tab]){tab='panels';for(var i=0;i<SE_CATS.length;i++){if(board[SE_CATS[i].k].length||legacy[SE_CATS[i].k].length){tab=SE_CATS[i].k;break;}}}
+  el.innerHTML=seHtml(board,tab,_seFailed,legacy);
 }
 
 // ── Solar Prices (fetched from /api/solar — weekly updated via cron) ─────────
@@ -2666,6 +2754,12 @@ window.addEventListener('load', function(){
     if(!isFinite(d)||Math.abs(d)<0.005)return '';
     var up=d>0;return ' <span class="tval '+(up?'dn':'up')+'" style="font-size:12.5px">'+(up?'▲+':'▼−')+Math.abs(d).toFixed(dec)+'</span>';
   }
+  // Dated, explicit status when there is no OGRA consumer price on record. The 1 Dec 2026 policy change is a REPORTED claim (Worker: policy.verified=false), so it is labelled unverified here.
+  function lpgPolicyTail(l){
+    var po=l&&l.policy,since=po&&po.since?po.since:'2026-12-01';
+    return (po&&po.verified===true?'OGRA notifies only the producer price since ':'reported policy change since ')+dmy(since)+(po&&po.verified===true?'':' (unverified)');
+  }
+  function lpgNoPriceText(l){return 'no OGRA consumer price on record · '+lpgPolicyTail(l);}
   function energyItems(){
     var out=[],b=ST.brent,l=ST.lpg,s=ST.solar;
     // Brent — Europe Brent Spot (EIA RBRTE): market observation date always shown, STALE flagged, never "live"
@@ -2678,7 +2772,8 @@ window.addEventListener('load', function(){
     }
     // LPG consumer — only a verified, dated OGRA consumer price; otherwise an explicit unavailable state
     if(l===undefined) out.push('🟠 LPG Consumer <span class="tu">loading…</span>');
-    else if(!l||!l.latest) out.push('🟠 LPG Consumer <span class="tval flat tna">N/A</span><span class="tu">PKR/kg · no official consumer price published</span>');
+    else if(!l||!l.latest) out.push('🟠 LPG Consumer <span class="tval flat tna">N/A</span><span class="tu">PKR/kg · '+esc(lpgNoPriceText(l))+'</span>');
+    else if(l.status==='last-recorded') out.push('🟠 LPG Consumer <span class="tu">last recorded</span> <span class="tval neu">'+num(l.latest.pricePerKg,2)+'</span><span class="tu">PKR/kg · effective '+esc(dmy(l.latest.effective))+' · '+esc(l.latest.source||'OGRA')+' · no newer price on record · '+esc(lpgPolicyTail(l))+'</span><span class="tflag">NOT CURRENT</span>');
     else out.push('🟠 LPG Consumer <span class="tval neu">'+num(l.latest.pricePerKg,2)+'</span><span class="tu">PKR/kg · effective '+esc(dmy(l.latest.effective))+' · '+esc(l.latest.source||'OGRA')+'</span>');
     // Solar — observed GHI per city, each with its own observation date; never a national figure
     if(s===undefined) out.push('☀️ Solar irradiation <span class="tu">loading…</span>');
@@ -2724,7 +2819,7 @@ window.addEventListener('load', function(){
     box.appendChild(node('div','solar-note','Source: NASA POWER · observed daily values, not a forecast. Last fetched '+(s.status&&s.status.lastSuccess?new Date(s.status.lastSuccess).toISOString().slice(0,16).replace('T',' ')+' UTC':'not available')+(s.status&&s.status.sourceError?' · latest refresh failed, showing last valid data':'')+'.'));
   }
   function get(url,key){
-    fetch(url).then(function(r){if(!r.ok)throw 0;return r.json();}).then(function(d){ST[key]=d&&d.ok?d:null;},function(){ST[key]=null;}).then(function(){window.renderEnergyTicker();if(key==='solar')renderSolarCard();});
+    fetch(url).then(function(r){if(!r.ok)throw 0;return r.json();}).then(function(d){ST[key]=d&&d.ok?d:(ST[key]||null);},function(){ST[key]=(ST[key]||null);}).then(function(){window.renderEnergyTicker();if(key==='solar')renderSolarCard();});
   }
   function loadAll(){get('/api/brent','brent');get('/api/lpg-consumer','lpg');get('/api/solar-irradiation','solar');}
   window.addEventListener('load',function(){loadAll();setInterval(loadAll,30*60*1000);});
@@ -2746,8 +2841,9 @@ window.addEventListener('load', function(){
     fetch('/api/lpg-consumer').then(function(r){return r.json();}).then(function(d){
       box.textContent='';
       if(!d||!d.latest){fail(box,(d&&d.message)||'No verified LPG consumer price is currently available.');return;}
-      var l=d.latest;
-      box.appendChild(row('🟠 LPG (consumer)',num(l.pricePerKg,2),'Rs./kg','Effective '+l.effective+' · '+l.source+(l.reference?' · Ref '+l.reference:'')));
+      var l=d.latest,old=d.status==='last-recorded';
+      if(old)box.appendChild(row('⚠ Last recorded OGRA consumer price (not current)','','','No newer consumer price is on record. Press reports say OGRA stopped notifying consumer prices from '+((d.policy&&d.policy.since)||'1 Dec 2026')+', but this has not been verified against the original OGRA notification.'));
+      box.appendChild(row(old?'🟠 LPG (last recorded, consumer)':'🟠 LPG (consumer)',num(l.pricePerKg,2),'Rs./kg','Effective '+l.effective+' · '+l.source+(l.reference?' · Ref '+l.reference:'')));
       box.appendChild(row('11.8 kg domestic cylinder',num(l.cylinder11_8,2),'Rs.',''));
     }).catch(function(){fail(box,'LPG consumer price temporarily unavailable.');});
   }

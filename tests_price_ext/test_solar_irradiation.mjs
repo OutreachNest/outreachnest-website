@@ -100,7 +100,7 @@ const Worker = (await import(process.env.PATCHED_WORKER)).default;
 {
   const O = 'https://getoutreachnest.com', env = { ...mkEnv(), SESSION_SECRET: 's', ADMIN_PASS: 'x', ASSETS: { fetch: async () => new Response('x') } };
   const r = await (await Worker.fetch(new Request(O + '/api/lpg-consumer', { headers: { Referer: O + '/market' } }), env, { waitUntil() {} })).json();
-  t('LPG: no verified record -> latest null with explicit official-source explanation', r.latest === null && /No official LPG consumer price/.test(r.message) && /producer price/.test(r.message));
+  t('LPG: no verified record -> latest null with explicit official-source explanation', r.latest === null && /No OGRA consumer price is on record/.test(r.message) && /producer price/.test(r.message) && /NOT been verified/.test(r.message));
   t('LPG: message states no price is shown without verified notification, no numeric rate invented', !/\d{3}\.\d{2}|478|294/.test(r.message));
   const stripped = W.slice(W.indexOf('function validateLpgConsumerEntry'), W.indexOf('function mergeLpgConsumerHistory'));
   t('LPG: consumer entry rejects producer kind and Rs/MT-sized values', /kind must be "consumer"/.test(stripped) && /did you enter Rs\.\/MT/.test(stripped));
@@ -115,7 +115,7 @@ t('fuel row has exactly Petrol, HSD, LDO, Kerosene in PKR/L; LPG not in the fuel
 t('solar equipment prices not rendered in the ticker (renderSolarTicker only delegates to the separate price board)', /function renderSolarTicker\(\)\{ if\(typeof renderSolarEquipment==='function'\) renderSolarEquipment\(\); \}/.test(H) && !H.includes('id="ticker-solar"'));
 const et = H.slice(H.indexOf('// ==== ENERGY_TICKER BEGIN'), H.indexOf('// ==== ENERGY_TICKER END'));
 t('energy row: Brent USD/bbl + EIA RBRTE + market date + STALE flag', /USD\/bbl/.test(et) && /EIA RBRTE/.test(et) && /market date/.test(et) && /bl\.stale\?/.test(et));
-t('energy row: LPG PKR/kg with effective date + source, N/A when unavailable', /PKR\/kg · effective/.test(et) && /no official consumer price published/.test(et));
+t('energy row: LPG PKR/kg with effective date + source, N/A when unavailable', /PKR\/kg · effective/.test(et) && /no OGRA consumer price on record/.test(et) && /reported policy change since/.test(et) && /\(unverified\)/.test(et)); // 21 Dec 2026: N/A carries a dated reason and labels the policy change as reported/unverified
 t('energy row: solar kWh/m²/day, per-city name, observed date, NASA POWER, STALE', /kWh\/m²\/day · observed/.test(et) && /NASA POWER/.test(et) && /c\.latest\.stale/.test(et));
 t('energy row never says live/forecast for solar or Brent', !/\b(live|forecast|tomorrow|generation|generated)\b/i.test(et.replace(/not a forecast/g, '').replace(/never "live"/g, '')));
 t('uses textContent/escaping, no raw API strings in HTML', /function esc\(/.test(et) && /textContent/.test(et));

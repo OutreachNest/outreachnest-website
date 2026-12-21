@@ -154,5 +154,9 @@ t('everything after the Brent script (rest of page) is byte-identical', base.sli
 const lpgFn = (s, end) => s.slice(idx(s, '  function loadLpgConsumer(){'), idx(s, end));
 // Only deliberate difference: the empty-state shows the server's explanation (d.message) instead of a fixed sentence.
 const lpgBase = lpgFn(base, '  function loadBrent(){').replace("fail(box,'Consumer price not yet verified for this month. Last verified value will appear here once the OGRA notification is confirmed.')", "fail(box,(d&&d.message)||'No verified LPG consumer price is currently available.')");
-t('LPG consumer loader is byte-identical except the empty-state message', lpgBase === lpgFn(cur, "  window.addEventListener('load',function(){loadLpgConsumer();});"));
+// 18 Dec 2026 (intentional): the loader additionally renders status==='superseded'. The comparison stays EXACT: HEAD loader + exactly these approved edits must equal the current loader, byte for byte.
+const HEADL = "      var l=d.latest;\n      box.appendChild(row('🟠 LPG (consumer)',num(l.pricePerKg,2),'Rs./kg','Effective '+l.effective+' · '+l.source+(l.reference?' · Ref '+l.reference:'')));";
+const NEWL = "      var l=d.latest,old=d.status==='last-recorded';\n      if(old)box.appendChild(row('⚠ Last recorded OGRA consumer price (not current)','','','No newer consumer price is on record. Press reports say OGRA stopped notifying consumer prices from '+((d.policy&&d.policy.since)||'1 Dec 2026')+', but this has not been verified against the original OGRA notification.'));\n      box.appendChild(row(old?'🟠 LPG (last recorded, consumer)':'🟠 LPG (consumer)',num(l.pricePerKg,2),'Rs./kg','Effective '+l.effective+' · '+l.source+(l.reference?' · Ref '+l.reference:'')));";
+const lpgApproved = lpgBase.replace(HEADL, NEWL);
+t('LPG consumer loader is byte-identical to HEAD except the empty-state message and the approved last-recorded-status rendering', lpgApproved !== lpgBase && lpgApproved === lpgFn(cur, "  window.addEventListener('load',function(){loadLpgConsumer();});"));
 summary('brent-ui');

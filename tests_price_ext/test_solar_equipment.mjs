@@ -78,7 +78,7 @@ t('render: History column reserved as "Not yet"', h.includes('>History<') && h.i
 t('render: no averaging / market-price claim in the single-source note', h.includes('not a market average'));
 h = html([rec({ verificationStatus: 'Pending' })], 'panels', false);
 t('render: only unverified -> Unavailable, no price, no table', h.includes('Unavailable') && !h.includes('Rs ') && !h.includes('<table'));
-t('render: Unavailable message names the required fields', h.includes('brand, exact model, specifications, unit, source and verification date'));
+t('render: Unavailable message names the required fields', h.includes('brand, exact model, specifications, unit, source, verifier and verification date'));
 h = html([rec({})], 'inverters', false);
 t('render: category without records -> Unavailable for that tab only', h.includes('No verified inverter prices'));
 h = html([], 'panels', true);
@@ -111,16 +111,30 @@ if (process.env.HEAD_MARKET) {
   const cb = cnt(bl), cp = cnt(pl), added = [], removed = [];
   cp.forEach((n, l) => { const d = n - (cb.get(l) || 0); for (let i = 0; i < d; i++) added.push(l); });
   cb.forEach((n, l) => { const d = n - (cp.get(l) || 0); for (let i = 0; i < d; i++) removed.push(l); });
+  // 18 Dec 2026: the fixed KSE-100/KSE-30 index panel (mkt-fixed) is an intentional, owner-requested change. The old guards are kept in SCOPED form: the ONLY
+  // differences from HEAD that are tolerated are the approved fixed-panel lines/blocks below; everything else (Fuel row, Energy row, gold/silver, CSS, rendering) must stay byte-identical.
   const REDESIGN = /mkt-fixed|mkt-idx|ixFixedIndicator|KSE-100 and KSE-30 index indicators|\.mkt-stack|\.mkt-line|ticker-line-100|ticker-line-30|ixIdxLine|ixFixed/;
-  t('isolation: no added line touches the fixed MARKET / KSE redesign', !added.some(l => REDESIGN.test(l)));
+  const APPROVED_KSE = /mkt-fix|ixFixedIndex|ixSetFixed|ix-kse100|ix-kse30|mkt-fixed|#ticker-row-market \.ticker-label/;
+  t('isolation: no added line touches the fixed MARKET / KSE redesign except the approved fixed-index panel lines', added.filter(l => REDESIGN.test(l)).length > 0 && added.filter(l => REDESIGN.test(l)).every(l => APPROVED_KSE.test(l)));
   t('isolation: no removed line touches the fixed MARKET / KSE redesign', !removed.some(l => REDESIGN.test(l)));
   const slice = (src, a, z) => { const i = src.indexOf(a), j = src.indexOf(z, i); return i < 0 || j < 0 ? null : src.slice(i, j); };
   const T1 = slice(B, '<div class="ticker-wrap">', B.includes('<!-- SOLAR EQUIPMENT PRICE BOARD') ? '<!-- SOLAR EQUIPMENT PRICE BOARD' : '<!-- HERO -->'), T2 = slice(H, '<div class="ticker-wrap">', '<!-- SOLAR EQUIPMENT PRICE BOARD');
-  t('isolation: ticker markup (Market, Fuel, Energy rows) is byte-identical to HEAD', T1 !== null && T2 !== null && T1.trim() === T2.trim());
+  const T2n = T2 === null ? null : T2.replace(/<div class="mkt-fixed" id="mkt-fixed"[\s\S]*?<\/div>\s*<\/div>\s*(?=<div class="mkt-stack">)/, '');
+  t('isolation: ticker markup (Market, Fuel, Energy rows) is byte-identical to HEAD once the approved mkt-fixed block is removed', T1 !== null && T2 !== null && T2n !== T2 && T1.trim() === T2n.trim());
   const F1 = slice(B, 'function buildTicker()', '// Consumer-cost movement'), F2 = slice(H, 'function buildTicker()', '// Consumer-cost movement');
-  t('isolation: buildTicker() is byte-identical to HEAD', F1 !== null && F1 === F2);
+  const F1x = F1 === null ? null : F1
+    .replace("  var market = [];\n  market.push(ixIndexItem('KSE-100', p&&p.price?p:null, true));\n  var market30 = [ixIndexItem('KSE-30', _tickerData.kse30||null, true)];",
+             "  // Indices are NOT in the scrolling tracks any more: they live in the fixed left panel (ixSetFixed), so they stay visible while companies scroll.\n  ixSetFixed();\n  var market = [];\n  var market30 = [];")
+    .replace("  fillTrack('ticker-market', market);",
+             "  if(!market.length)market.push('<span class=\"tna\">Market prices unavailable</span>');\n  if(!market30.length)market30.push('<span class=\"tna\">KSE-30 company prices unavailable</span>');\n  fillTrack('ticker-market', market);");
+  t('isolation: buildTicker() (Fuel row, Energy hooks, gold/silver, rendering) is byte-identical to HEAD apart from the approved KSE-index move', F1 !== null && F2 !== null && F1x !== F1 && F1x === F2);
   const cssTouch = l => /^\s*\.(mkt|ix|ticker)[-\w]*|^\s*#mkt/.test(l);
-  t('isolation: ticker / market / index CSS lines are identical to HEAD', B.split('\n').filter(cssTouch).join('\n') === H.split('\n').filter(cssTouch).join('\n'));
+  const cssB = B.split('\n').filter(cssTouch), cssH = H.split('\n').filter(cssTouch);
+  t('isolation: every HEAD ticker / market / index CSS line is unchanged and in order; the only added lines are the approved .mkt-fix rules', cssH.length > cssB.length && cssH.filter(l => !/^\s*\.mkt-fix/.test(l)).join('\n') === cssB.join('\n'));
+  const E1 = slice(B, '// ==== ENERGY_TICKER BEGIN', '// ==== ENERGY_TICKER END'), E2 = slice(H, '// ==== ENERGY_TICKER BEGIN', '// ==== ENERGY_TICKER END');
+  const eL = x => x.split('\n'), eAdd = eL(E2).filter(l => !eL(E1).includes(l)), eRem = eL(E1).filter(l => !eL(E2).includes(l));
+  const GET_NEW = "    fetch(url).then(function(r){if(!r.ok)throw 0;return r.json();}).then(function(d){ST[key]=d&&d.ok?d:(ST[key]||null);},function(){ST[key]=(ST[key]||null);}).then(function(){window.renderEnergyTicker();if(key==='solar')renderSolarCard();});";
+  t('isolation: Energy ticker block differs from HEAD only in the LPG consumer lines and the exact approved last-valid-retention line in get() (Brent and solar-irradiation rows untouched)', E1 !== null && E2 !== null && eRem.every(l => /LPG Consumer|ST\[key\]=d&&d\.ok\?d:null/.test(l)) && eAdd.filter(l => l.trim() !== '}' && l !== GET_NEW).every(l => /lpgNoPriceText|lpgPolicyTail|Dated, explicit|var po=|verified===true|no OGRA consumer price on record|LPG Consumer|last-recorded/.test(l)) && eAdd.includes(GET_NEW) && eAdd.filter(l => l.trim() === '}').length <= 2);
   const L1 = slice(B, 'function loadKSE30()', 'loadKSE30();'), L2 = slice(H, 'function loadKSE30()', 'loadKSE30();');
   t('isolation: loadKSE30() is byte-identical to HEAD', L1 !== null && L1 === L2);
 }

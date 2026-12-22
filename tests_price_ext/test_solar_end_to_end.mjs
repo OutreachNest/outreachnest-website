@@ -21,19 +21,24 @@ class Sheet {
 const HEAD = ['Category', 'Name', 'Price', 'Unit', 'UpdatedAt'];
 const LEGACY = [['Panels', 'Longi 550W Mono PERC', 28500, 'per panel', '3 Dec 2026'], ['Inverters', 'Solis 5kW Hybrid', 85000, 'per unit', '3 Dec 2026']];
 const FUEL_SECRET = 'TEST_FUEL_SECRET';
-function script(patched) {
+// mode: 'v40' = patch + doPost routing edit; 'no-route' = patch pasted but routing edit forgotten; 'old' = live script before the patch
+function script(mode) {
   const sheet = new Sheet([HEAD.slice(), ...LEGACY.map((r) => r.slice())]);
   const c = { console, Date, Math, JSON, parseFloat, parseInt, isNaN, isFinite, String, Number, Object, Array, RegExp, Error,
     SpreadsheetApp: { openById: () => ({ getSpreadsheetTimeZone: () => 'Asia/Karachi', getSheetByName: (n) => (n === 'Solar Prices' ? sheet : null) }), flush() {} },
-    Utilities: { formatDate: (d) => d.toISOString().slice(0, 10) },
+    Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k === 'FUEL_API_SECRET' ? FUEL_SECRET : null) }) }, Logger: { log() {} } };
-  vm.createContext(c); vm.runInContext(fs.readFileSync(root + 'Code.gs', 'utf8'), c);
-  if (patched) vm.runInContext(fs.readFileSync(root + 'phase1b/apps_script_v40_solar.gs', 'utf8'), c);
+  let code = fs.readFileSync(root + 'Code.gs', 'utf8');
+  const OLD_ROUTE = "body.action === 'solar-upsert' || body.action === 'solar-delete'";
+  if (!code.includes(OLD_ROUTE)) throw new Error('doPost routing line moved');
+  if (mode === 'v40') code = code.replace(OLD_ROUTE, "/^solar-(upsert|delete)(-v2)?$/.test(body.action)");
+  vm.createContext(c); vm.runInContext(code, c);
+  if (mode !== 'old') vm.runInContext(fs.readFileSync(root + 'phase1b/apps_script_v40_solar.gs', 'utf8'), c);
   return { sheet, c };
 }
-let GS = script(true);
+let GS = script('v40');
 globalThis.fetch = async (u, o) => {
   u = String(u); if (!u.startsWith('https://script.test')) throw new Error('network blocked in test');
   const out = !o || !o.method || o.method === 'GET'
@@ -83,19 +88,89 @@ t('public API exposes no sheetRow and no legacy price', !/sheetRow|28500|85000/.
 t('board classifies the returned record as verified', seClassify(p.allItems[0], Date.now()).state === 'verified');
 t('legacy rows A-E unchanged by the verified save', snap() === before);
 
-// a price written without evidence must not stay verified
+// ---- incomplete evidence on a previously verified record
+const row = () => GS.sheet.rows[1];
+const frozen = () => JSON.stringify(GS.sheet.rows);
+let keep = frozen();
 r = await write('/api/solar-update', { ...legacy, price: 999 });
-p = await pub();
-t('four-field write still accepted (backward compatible)', r.s === 200);
-t('...and it drops the old verification, so the new price is not public', p.allItems.length === 0 && GS.sheet.rows[1][2] === 999 && GS.sheet.rows[1][12] === '' && !/999/.test(JSON.stringify(p)));
+t('four-field write onto a verified row is refused (409), sheet untouched', r.s === 409 && r.b.error === 'upstream_evidence_required' && frozen() === keep);
+t('...and the old verified price stays public', (await pub()).allItems[0]?.price === 100);
+r = await write('/api/solar-update', { ...full, price: 999, source: '' });
+t('partial evidence is rejected before the script is called', r.s === 400 && frozen() === keep);
+r = await write('/api/solar-update', { ...full, price: 101 });
+t('complete update is accepted and re-verified', r.s === 200 && r.b.verified === true && (await pub()).allItems[0].price === 101);
+r = await write('/api/solar-update', { ...full, price: 5, model: 'T9' });
+t('same name with a different model -> identity_conflict, nothing written', r.s === 409 && r.b.error === 'upstream_identity_conflict' && row()[2] === 101);
 
-// delete
+// ---- manual Sheet edits
+for (const [col, label, val] of [[2, 'price', 777], [8, 'source', 'typed by hand'], [10, 'verification date', day(1)], [1, 'name', 'Renamed'], [14, 'signature', 'forged']]) {
+  const orig = row()[col]; row()[col] = val; await kv.delete('solar_prices');
+  const hidden = (await pub()).allItems.length === 0, seen = (await priv()).allItems.find((i) => i.sheetRow === 2);
+  t('manual edit of ' + label + ' -> not public, verifier sees "modified"', hidden && seen.status === 'modified' && seClassify(seen, Date.now()).state !== 'verified');
+  row()[col] = orig;
+}
+await kv.delete('solar_prices');
+t('restoring the cells restores verification', (await pub()).allItems.length === 1);
+row()[2] = 777;
+r = await write('/api/solar-update', { ...full, price: 102 });
+t('a full re-verification repairs a modified row', r.s === 200 && (await pub()).allItems[0].price === 102);
+t('the signature never leaves the script (public or verifier)', !JSON.stringify([await pub(), await priv()]).includes(row()[14]));
+
+// ---- stale verification (14-day policy)
+const realNow = Date.now; const item = (await pub()).allItems[0];
+t('15 days later the same record is classified stale, not verified', seClassify(item, realNow() + 15 * 86400000).state !== 'verified');
+
+// ---- partial failure and rollback inside the script
+const realRange = GS.sheet.getRange.bind(GS.sheet);
+function failing(kind) {          // break only the 15-cell row write
+  let done = false;
+  GS.sheet.getRange = (...a) => { const g = realRange(...a); if (a[3] !== 15 || done) return g;
+    const set = g.setValues;
+    g.setValues = (v) => { done = true; if (kind === 'throw-half') { set([v[0].slice(0, 5).concat(realRange(a[0], 6, 1, 10).getValues()[0])]); throw new Error('Service Spreadsheets failed'); }
+      set([v[0].slice(0, 14).concat([''])]); return g; };
+    return g; };
+}
+for (const kind of ['throw-half', 'drop-cell']) {
+  await kv.delete('solar_prices'); keep = frozen(); failing(kind);
+  r = await write('/api/solar-update', { ...full, price: 555 });
+  GS.sheet.getRange = realRange;
+  t(kind + ' on update: not ok, previous row restored exactly', r.b.ok !== true && frozen() === keep);
+  t(kind + ' on update: unverified price is not public', !/555/.test(JSON.stringify(await pub())));
+  keep = frozen(); failing(kind);
+  r = await write('/api/solar-update', { ...full, name: 'ZZ-TEST New', price: 556 });
+  GS.sheet.getRange = realRange;
+  t(kind + ' on insert: not ok, inserted row removed', r.b.ok !== true && frozen() === keep);
+}
+
+// ---- duplicates and delete safety
+GS.sheet.rows.push(row().slice()); keep = frozen(); await kv.delete('solar_prices');
+r = await write('/api/solar-update', { ...full, price: 600 });
+t('duplicate category/name: update refused, nothing changed', r.s === 409 && r.b.error === 'upstream_duplicate_record' && frozen() === keep);
+r = await write('/api/solar-delete', { category: 'Panels', name: '  zz-test   PANEL ' });
+t('duplicate category/name: delete refused, no row removed', r.s === 409 && frozen() === keep);
+GS.sheet.rows.pop();
 r = await write('/api/solar-delete', { category: 'Panels', name: 'ZZ-TEST Panel' });
-t('delete removes the test row only', r.s === 200 && GS.sheet.rows.length === rowsBefore && snap() === before);
+t('delete removes exactly the test row', r.s === 200 && GS.sheet.rows.length === rowsBefore && snap() === before);
+r = await write('/api/solar-update', { ...legacy, name: 'ZZ-TEST Legacy' });
+t('four-field write on a row without evidence still works and stays unpublished', r.s === 200 && r.b.verified === false && (await pub()).allItems.length === 0);
+r = await write('/api/solar-delete', { category: 'Panels', name: 'ZZ-TEST Legacy' });
+t('legacy rows A-E unchanged after the whole run', r.s === 200 && snap() === before);
 
-// Worker deployed before the Apps Script patch: no false success, nothing shown as verified
-GS = script(false); await kv.delete('solar_prices');
+// ---- new Worker + script without the patch (or without the routing line): nothing may be written
+for (const mode of ['old', 'no-route']) {
+  GS = script(mode); await kv.delete('solar_prices'); keep = frozen();
+  for (const [label, path, body] of [['evidence write', '/api/solar-update', full], ['four-field write', '/api/solar-update', { ...legacy, name: LEGACY[0][1], price: 1 }], ['delete', '/api/solar-delete', { category: 'Panels', name: LEGACY[0][1] }]]) {
+    r = await write(path, body);
+    t(mode + ' script, ' + label + ' -> upstream_script_outdated, sheet unchanged', r.s === 502 && r.b.error === 'upstream_script_outdated' && frozen() === keep);
+  }
+}
+
+// ---- script rolled back after verified rows exist: stale status must not be trusted
+GS = script('v40'); await kv.delete('solar_prices');
 r = await write('/api/solar-update', full);
-t('unpatched Apps Script -> upstream_evidence_not_saved, not ok', r.s === 502 && r.b.error === 'upstream_evidence_not_saved');
-t('...and the public API still shows nothing', (await pub()).allItems.length === 0);
+const rowsV40 = GS.sheet.rows;
+GS = script('old'); GS.sheet.rows = rowsV40; rowsV40[1][2] = 888; await kv.delete('solar_prices');
+p = await pub();
+t('after script rollback nothing is published as verified', r.s === 200 && p.allItems.length === 0 && !/888/.test(JSON.stringify(p)));
+t('after script rollback the verifier sees the row without a status', (await priv()).allItems.some((i) => i.price === 888 && !i.status));
 summary('solar end-to-end');

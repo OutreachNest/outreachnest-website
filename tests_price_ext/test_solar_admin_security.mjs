@@ -42,13 +42,14 @@ globalThis.fetch = async (u, o) => {
   if (b.secret !== FUEL_SECRET) return new Response(JSON.stringify({ ok: false, error: 'Unauthorized' }));
   if (mode.post === 'html') return new Response('<html>You do not have permission</html>');
   if (mode.post === 'busy') return new Response(JSON.stringify({ ok: false, error: 'Server busy — lock timeout. Retry shortly.' }));
-  if (mode.post === 'tab') return new Response(JSON.stringify({ ok: false, error: 'Solar tab "Solar Prices" not found.' }));
+  if (mode.post === 'tab') return new Response(JSON.stringify({ ok: false, error: 'Solar tab "Solar Prices" not found.', solarSchema: 2 }));
   if (mode.post === 'throw') throw new Error('network down');
   let res;
-  if (b.action === 'solar-upsert') { const had = sheet.has(rk(b)); sheet.set(rk(b), { category: b.category, name: b.name, price: b.price, unit: b.unit }); res = { ok: true, status: had ? 'updated' : 'inserted' }; }
-  else if (b.action === 'solar-delete') { res = sheet.delete(rk(b)) ? { ok: true, status: 'deleted' } : { ok: false, error: 'No item found: ' + b.name }; }
+  if (b.action === 'solar-upsert-v2') { const had = sheet.has(rk(b)); sheet.set(rk(b), { category: b.category, name: b.name, price: b.price, unit: b.unit }); res = { ok: true, status: had ? 'updated' : 'inserted' }; }
+  else if (b.action === 'solar-delete-v2') { res = sheet.delete(rk(b)) ? { ok: true, status: 'deleted' } : { ok: false, error: 'No item found: ' + b.name }; }
   else res = { ok: false, error: 'bad action' };
   if (mode.post === 'timeout_after_apply') { const e = new Error('The operation timed out'); e.name = 'TimeoutError'; throw e; }   // applied, then the Worker gives up
+  res.solarSchema = 2;
   return new Response(JSON.stringify(res));
 };
 async function rec(id, name, role, pw, extra = {}) {
@@ -185,7 +186,7 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   calls = []; const nz = await write(env, UP, { ...good, name: '  Café   Panel   550W  ' }, { cookie: admin });
   const sent = posts()[0] && posts()[0].body;
   t('V normalisation: NFC, trim, collapsed spaces are what reaches Apps Script', nz.s === 200 && sent.name === 'Café Panel 550W');
-  t('V upstream payload shape is unchanged: {secret, action, category, name, price, unit}', JSON.stringify(Object.keys(sent)) === JSON.stringify(['secret', 'action', 'category', 'name', 'price', 'unit']) && sent.action === 'solar-upsert');
+  t('V upstream payload shape is unchanged: {secret, action, category, name, price, unit}', JSON.stringify(Object.keys(sent)) === JSON.stringify(['secret', 'action', 'category', 'name', 'price', 'unit']) && sent.action === 'solar-upsert-v2');
   calls = []; await write(env, DEL, { category: 'Panels', name: 'Café Panel 550W' }, { cookie: admin }); t('V delete payload shape: {secret, action, category, name}', JSON.stringify(Object.keys(posts()[0].body)) === JSON.stringify(['secret', 'action', 'category', 'name'])); }
 
 // ── R: idempotency, replay, concurrency ────────────────────────────────

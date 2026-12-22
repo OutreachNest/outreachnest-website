@@ -1815,8 +1815,11 @@ async function svLookupPrev(env, v) {
     return { prevPrice: isFinite(n) ? n : null, prevLookup: 'ok' };
   } catch (e) { return { prevPrice: null, prevLookup: 'unavailable' }; }
 }
+const SOLAR_SCHEMA = 2;   // must match SOLAR_SCHEMA_ in the Apps Script solar patch
 function svUpstreamCode(msg) {
   const m = String(msg || '');
+  const own = /^(duplicate_record|evidence_required|identity_conflict|write_not_verified)\b/.exec(m);
+  if (own) return ['upstream_' + own[1], own[1] === 'write_not_verified' ? 502 : 409];
   if (/busy|lock/i.test(m)) return ['upstream_busy', 503];
   if (/unauthori|secret|forbidden/i.test(m)) return ['upstream_unauthorized', 502];
   if (/tab .*not found|solar tab/i.test(m)) return ['upstream_sheet_unavailable', 502];
@@ -1872,7 +1875,8 @@ async function svHandleWrite(op, request, url, env) {
   rec.prevPrice = prev.prevPrice; rec.prevLookup = prev.prevLookup;
 
   // Upstream call (shape unchanged: {secret, action, category, name, price, unit}).
-  const payload = { secret: env.FUEL_API_SECRET, action: op, category: v.category, name: v.name };
+  // '-v2' action names: a script without the current solar patch has no route for them and rejects the request before writing anything.
+  const payload = { secret: env.FUEL_API_SECRET, action: op + '-v2', category: v.category, name: v.name };
   if (op === 'solar-upsert') { payload.price = v.price; payload.unit = v.unit; }
   if (op === 'solar-upsert' && v.brand) Object.assign(payload, { brand: v.brand, model: v.model, specs: v.specs, source: v.source, sourceCount: v.sourceCount, lastVerified: v.lastVerified, status: v.status, gstTreatment: v.gstTreatment, verifiedBy: verifier.name });   // verifiedBy is always the logged-in account, never client-supplied
   let shData;
@@ -1891,6 +1895,14 @@ async function svHandleWrite(op, request, url, env) {
     const fin = await svAuditFinalize(env, auditKey, rec, timedOut ? 'timeout_unknown' : 'upstream_unreachable', timedOut ? 'timeout' : 'network');
     return timedOut ? svErr(504, 'upstream_timeout', { retryable: true, auditFinalized: fin, ref: idemRef })
                     : svErr(502, 'upstream_unreachable', { retryable: true, auditFinalized: fin, ref: idemRef });
+  }
+
+  // Every reply from the current patch carries solarSchema 2. Without it the script is outdated (or failed before the solar handler).
+  if (shData.solarSchema !== SOLAR_SCHEMA && (shData.ok === true || !/busy|lock|unauthori|secret|forbidden/i.test(String(shData.error || '')))) {
+    try { await env.LICENSE_KV.delete('solar_prices'); } catch (e) {}
+    await setIdem('failed', 'script_outdated');
+    const fin = await svAuditFinalize(env, auditKey, rec, 'rejected_upstream', 'script_outdated');
+    return svErr(502, 'upstream_script_outdated', { retryable: false, auditFinalized: fin, ref: idemRef });
   }
 
   if (shData.ok !== true) {
@@ -1920,7 +1932,7 @@ async function svHandleWrite(op, request, url, env) {
   try { await env.LICENSE_KV.delete('solar_prices'); } catch (e) { cacheInvalidated = false; }
   await setIdem('done', cacheInvalidated ? 'ok' : 'cache_invalidation_failed');
   const fin = await svAuditFinalize(env, auditKey, rec, cacheInvalidated ? 'ok' : 'cache_invalidation_failed', 'ok');
-  return svJson(200, { ok: true, status: typeof shData.status === 'string' ? shData.status.slice(0, 40) : 'ok', cacheInvalidated, auditFinalized: fin, ref: idemRef });
+  return svJson(200, { ok: true, status: typeof shData.status === 'string' ? shData.status.slice(0, 40) : 'ok', verified: !!v.brand, cacheInvalidated, auditFinalized: fin, ref: idemRef });
 }
 
 // ── Login / logout / session ────────────────────────────────────────────
@@ -3463,7 +3475,12 @@ const __siteWorker = {
           const t = Date.parse(s);
           return isFinite(t) ? new Date(t + 5 * 3600000).toISOString().slice(0, 10) : '';
         };
-        const solarNormItem = (i) => Object.assign({}, i, { updatedAt: solarIsoDay(i && i.updatedAt) });
+        // A status is trusted only when the script that served the row checks its signature (solarSchema 2); otherwise it is dropped.
+        const solarNormItem = (i) => {
+          const o = Object.assign({}, i, { updatedAt: solarIsoDay(i && i.updatedAt) });
+          if (o.solarSchema !== SOLAR_SCHEMA) for (const k of Object.keys(o)) if (/^(verification)?status$/i.test(k.replace(/[^a-z]/gi, ''))) delete o[k];
+          return o;
+        };
 
         // ── Public verified-only filter ─────────────────────────────────────────────
         // The Sheet only carries Category|Name|Price|Unit|UpdatedAt, so every Sheet row is unverified until evidence fields exist. The public API must never publish

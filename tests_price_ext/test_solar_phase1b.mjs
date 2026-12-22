@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 // Phase 1B tests: Worker svValidate (evidence-record mode) + Apps Script v40 solar section against a fake sheet. No network.
 import fs from 'node:fs'; import vm from 'node:vm';
 const W = fs.readFileSync(process.env.PATCHED_WORKER, 'utf8'); const MK = fs.readFileSync(process.env.PATCHED_MARKET, 'utf8');
@@ -35,11 +36,11 @@ t('board reads gstTreatment', /gst:\['gsttreatment','gst'\]/.test(MK) && /GST st
 const gs = fs.readFileSync(new URL('../phase1b/apps_script_v40_solar.gs', import.meta.url), 'utf8');
 const rows = [['Category', 'Name', 'Price', 'Unit', 'UpdatedAt', 'Brand', 'Model', 'Specs', 'Source', 'SourceCount', 'LastVerified', 'VerifiedBy', 'Status', 'GSTTreatment'],
   ['Panels', 'Longi 550W Mono PERC', 28500, 'per panel', 'Thu Dec 03 2026']];
-const sheet = { getLastRow: () => rows.length, getLastColumn: () => 14, getMaxRows: () => 50,
+const sheet = { getLastRow: () => rows.length, getLastColumn: () => 15, getMaxRows: () => 50,
   getRange(r, c, nr = 1, nc = 1) { const self = this; return { getValues: () => Array.from({ length: nr }, (_, i) => Array.from({ length: nc }, (_, j) => (rows[r - 1 + i] || [])[c - 1 + j] ?? '')),
     setValues: (v) => { v.forEach((row, i) => { rows[r - 1 + i] = rows[r - 1 + i] || []; row.forEach((x, j) => { rows[r - 1 + i][c - 1 + j] = x; }); }); }, setNumberFormat() {}, getValue: () => (rows[r - 1] || [])[c - 1] ?? '', setValue: (x) => { rows[r - 1] = rows[r - 1] || []; rows[r - 1][c - 1] = x; } }; },
   insertRowBefore: (n) => rows.splice(n - 1, 0, []), deleteRow: (n) => rows.splice(n - 1, 1) };
-const ctx = { SpreadsheetApp: { flush() {} }, Utilities: { formatDate: (d) => d.toISOString().slice(0, 10) }, jsonOut_: (o) => o, getSolarSheet_: () => sheet, todayStr_: () => '17 Dec 2026',
+const ctx = { SpreadsheetApp: { flush() {} }, Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...createHmac('sha256', k).update(v).digest()] }, getSecret_: () => 'TEST_SECRET', Buffer, jsonOut_: (o) => o, getSolarSheet_: () => sheet, todayStr_: () => '17 Dec 2026',
   validSolarPrice_: (v) => { const n = parseFloat(v); if (!(n >= 1)) throw new Error('bad'); return n; }, validSolarCategory_: (v) => String(v).trim(), validSolarName_: (v) => String(v).trim(), Date, Object, String, Math, parseFloat, isNaN, Number };
 vm.createContext(ctx); vm.runInContext(gs, ctx);
 const h = (b) => vm.runInContext('handleSolarPost_', ctx)(b);
@@ -48,11 +49,11 @@ let r = h({ action: 'solar-upsert', category: 'Panels', name: 'Longi 550W Mono P
 t('v39-compatible legacy update works and leaves F–N untouched', r.ok && rows[1][2] === 29000 && !rows[1][5]);
 rows[1][2] = 28500; rows[1][4] = 'Thu Dec 03 2026';
 r = h({ action: 'solar-upsert', category: 'Panels', name: 'ZZ-TEST Panel', price: 100, unit: 'per panel', brand: 'ZZ', model: 'M', specs: '1W', source: 'S', sourceCount: 2, lastVerified: '2026-12-17', status: 'verified', gstTreatment: 'unknown', verifiedBy: 'Khurram' });
-t('full upsert inserts at row 2 with all 14 columns', r.ok && r.action === 'solar-inserted' && rows[1][5] === 'ZZ' && rows[1][9] === 2 && rows[1][10] === '2026-12-17' && rows[1][11] === 'Khurram' && rows[1][12] === 'verified' && rows[1][13] === 'unknown');
+t('full upsert inserts at row 2 with all 15 columns', r.ok && r.action === 'solar-inserted' && rows[1][5] === 'ZZ' && rows[1][9] === 2 && rows[1][10] === '2026-12-17' && rows[1][11] === 'Khurram' && rows[1][12] === 'verified' && rows[1][13] === 'unknown');
 t('legacy row preserved byte-for-byte after insert (shifted to row 3)', JSON.stringify(rows[2]) === legacyRowBefore);
-let threw = ''; try { h({ action: 'solar-upsert', category: 'Panels', name: 'X', price: 5, unit: 'per panel', brand: 'B', model: 'M', specs: 'S', source: 'S', sourceCount: 1, lastVerified: '2026-12-17', status: 'pending', gstTreatment: 'unknown', verifiedBy: 'K' }); } catch (e) { threw = e.message; }
+let threw = ''; try { threw = h({ action: 'solar-upsert', category: 'Panels', name: 'X', price: 5, unit: 'per panel', brand: 'B', model: 'M', specs: 'S', source: 'S', sourceCount: 1, lastVerified: '2026-12-17', status: 'pending', gstTreatment: 'unknown', verifiedBy: 'K' }).error; } catch (e) { threw = e.message; }
 t('non-verified status rejected by Apps Script too', /status/.test(threw));
-threw = ''; try { h({ action: 'solar-upsert', category: 'Panels', name: 'X', price: 5, unit: 'per panel', brand: 'B', model: 'M', specs: 'S', source: '=HYPERLINK()', sourceCount: 1, lastVerified: '2026-12-17', status: 'verified', gstTreatment: 'unknown', verifiedBy: 'K' }); } catch (e) { threw = e.message; }
+threw = ''; try { threw = h({ action: 'solar-upsert', category: 'Panels', name: 'X', price: 5, unit: 'per panel', brand: 'B', model: 'M', specs: 'S', source: '=HYPERLINK()', sourceCount: 1, lastVerified: '2026-12-17', status: 'verified', gstTreatment: 'unknown', verifiedBy: 'K' }).error; } catch (e) { threw = e.message; }
 t('formula-injection source rejected', /source/.test(threw));
 const read = vm.runInContext('readAllSolarRows_', ctx)(sheet);
 t('read returns evidence fields', read[0].brand === 'ZZ' && read[0].gstTreatment === 'unknown' && read[0].lastVerified === '2026-12-17' && read[1].brand === '');

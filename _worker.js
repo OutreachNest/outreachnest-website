@@ -1756,13 +1756,16 @@ function svValidate(op, body) {
   const base = op === 'solar-upsert' ? ['category', 'name', 'price', 'unit'] : ['category', 'name'];
   const full = op === 'solar-upsert' && Object.prototype.hasOwnProperty.call(body, 'brand');
   const allowed = full ? base.concat(SV_REC_FIELDS) : base;
-  const need = allowed;
+  const need = allowed.slice();
+  const cleanup = op === 'solar-delete' && Object.prototype.hasOwnProperty.call(body, 'cleanup');   // deliberate delete of a modified/incomplete row
+  if (cleanup) allowed.push('cleanup');
   for (const k of need) if (!Object.prototype.hasOwnProperty.call(body, k)) return { err: ['missing_field', 400] };
   for (const k of Object.keys(body)) if (allowed.indexOf(k) < 0) return { err: ['unexpected_field', 400] };
   if (typeof body.category !== 'string' || SV_CATEGORIES.indexOf(body.category) < 0) return { err: ['bad_category', 400] };
   const name = svNormName(body.name);
   if (name === null) return { err: ['bad_name', 400] };
   const v = { category: body.category, name };
+  if (cleanup) { if (body.cleanup !== true) return { err: ['bad_cleanup', 400] }; v.cleanup = true; }
   if (op === 'solar-upsert') {
     const p = body.price;
     if (typeof p !== 'number' || !isFinite(p) || p < 1 || p > 10000000 || Math.round(p * 100) / 100 !== p) return { err: ['bad_price', 400] };
@@ -1818,8 +1821,8 @@ async function svLookupPrev(env, v) {
 const SOLAR_SCHEMA = 2;   // must match SOLAR_SCHEMA_ in the Apps Script solar patch
 function svUpstreamCode(msg) {
   const m = String(msg || '');
-  const own = /^(duplicate_record|evidence_required|identity_conflict|write_not_verified)\b/.exec(m);
-  if (own) return ['upstream_' + own[1], own[1] === 'write_not_verified' ? 502 : 409];
+  const own = /^(duplicate_record|evidence_required|identity_conflict|unexpected_row_data|modified_row|cleanup_not_needed|signing_secret_missing|write_failed|readback_failed|write_not_verified|restore_failed|delete_failed|delete_unconfirmed)\b/.exec(m);
+  if (own) return ['upstream_' + own[1], /^(write|readback|restore|delete|signing)/.test(own[1]) ? 502 : 409];
   if (/busy|lock/i.test(m)) return ['upstream_busy', 503];
   if (/unauthori|secret|forbidden/i.test(m)) return ['upstream_unauthorized', 502];
   if (/tab .*not found|solar tab/i.test(m)) return ['upstream_sheet_unavailable', 502];
@@ -1846,7 +1849,7 @@ async function svHandleWrite(op, request, url, env) {
 
   const keyHash = await svSha256Hex(hd.key);
   const idemRef = keyHash.slice(0, 12);
-  const payloadHash = await svSha256Hex(JSON.stringify({ op, category: v.category, name: v.name, price: op === 'solar-upsert' ? v.price : null, unit: op === 'solar-upsert' ? v.unit : null, ...(v.brand ? { rec: [v.brand, v.model, v.specs, v.source, v.sourceCount, v.lastVerified, v.status, v.gstTreatment] } : {}) }));
+  const payloadHash = await svSha256Hex(JSON.stringify({ op, category: v.category, name: v.name, price: op === 'solar-upsert' ? v.price : null, unit: op === 'solar-upsert' ? v.unit : null, ...(v.cleanup ? { cleanup: true } : {}), ...(v.brand ? { rec: [v.brand, v.model, v.specs, v.source, v.sourceCount, v.lastVerified, v.status, v.gstTreatment] } : {}) }));
   const idemKey = `solar_idem:${verifier.id}:${keyHash}`;
 
   // Idempotency reservation: best-effort (KV has no compare-and-set); real safety is the idempotent Apps Script upsert.
@@ -1867,6 +1870,7 @@ async function svHandleWrite(op, request, url, env) {
   const rec = { ts: nowIso, verifierId: verifier.id, verifierName: verifier.name, op, category: v.category, name: v.name,
     prevPrice: null, prevLookup: 'pending', newPrice: op === 'solar-upsert' ? v.price : null, unit: op === 'solar-upsert' ? v.unit : null,
     idemRef, payloadHash, outcome: 'pending', upstreamStatus: null };
+  if (v.cleanup) rec.cleanup = true;
   if (v.brand) Object.assign(rec, { brand: v.brand, model: v.model, specs: v.specs, source: v.source, sourceCount: v.sourceCount, lastVerified: v.lastVerified, status: v.status, gstTreatment: v.gstTreatment });
   try { await svAuditPut(env, auditKey, rec); }
   catch (e) { try { await env.LICENSE_KV.delete(idemKey); } catch (e2) {} return svErr(503, 'audit_unavailable'); }
@@ -1878,6 +1882,7 @@ async function svHandleWrite(op, request, url, env) {
   // '-v2' action names: a script without the current solar patch has no route for them and rejects the request before writing anything.
   const payload = { secret: env.FUEL_API_SECRET, action: op + '-v2', category: v.category, name: v.name };
   if (op === 'solar-upsert') { payload.price = v.price; payload.unit = v.unit; }
+  if (v.cleanup) payload.cleanup = true;
   if (op === 'solar-upsert' && v.brand) Object.assign(payload, { brand: v.brand, model: v.model, specs: v.specs, source: v.source, sourceCount: v.sourceCount, lastVerified: v.lastVerified, status: v.status, gstTreatment: v.gstTreatment, verifiedBy: verifier.name });   // verifiedBy is always the logged-in account, never client-supplied
   let shData;
   try {
@@ -1913,8 +1918,12 @@ async function svHandleWrite(op, request, url, env) {
       return svJson(200, { ok: true, status: 'already_applied', auditFinalized: fin, ref: idemRef });
     }
     const [code, st] = svUpstreamCode(shData.error || shData.message);
-    await setIdem('failed', 'rejected_upstream');
-    const fin = await svAuditFinalize(env, auditKey, rec, 'rejected_upstream', 'rejected');
+    // The script's own diagnostics go to the audit record only, never to the client.
+    if (shData.originalError || shData.restoreError) rec.upstreamDetail = { cause: String(shData.cause || '').slice(0, 40), originalError: String(shData.originalError || '').slice(0, 200), restoreError: String(shData.restoreError || '').slice(0, 200), sheetRow: Number(shData.sheetRow) || null, quarantined: shData.quarantined === true };
+    const unsure = code === 'upstream_restore_failed' || code === 'upstream_delete_unconfirmed';   // the Sheet may have changed
+    if (unsure) { try { await env.LICENSE_KV.delete('solar_prices'); } catch (e) {} }
+    await setIdem(unsure ? 'unknown' : 'failed', unsure ? code : 'rejected_upstream');
+    const fin = await svAuditFinalize(env, auditKey, rec, unsure ? code.replace('upstream_', '') : 'rejected_upstream', 'rejected');
     return svErr(st, code, { retryable: code === 'upstream_busy', auditFinalized: fin, ref: idemRef });
   }
 

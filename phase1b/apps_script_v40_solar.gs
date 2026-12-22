@@ -1,18 +1,30 @@
 /**
- * OutreachNest Apps Script v40 (revision 2) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
+ * OutreachNest Apps Script v40 (revision 3) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
  * NOT DEPLOYED. Keep the current deployment version as rollback (deploy this as a NEW version of the SAME deployment).
  *
  * Owner steps in the live project (do NOT paste the repository Code.gs over it):
+ *  0. Project Settings > Script properties: add SOLAR_SIGNING_SECRET, a NEW random value of 32+ characters. It must differ from FUEL_API_SECRET.
+ *     Without it nothing can be saved as verified and no row reads as verified.
  *  1. Replace readAllSolarRows_ and handleSolarPost_ with everything below.
  *  2. In doPost, extend the one solar routing condition so it also matches 'solar-upsert-v2' and 'solar-delete-v2':
  *       if (/^solar-(upsert|delete)(-v2)?$/.test(body.action)) { return handleSolarPost_(body); }
  *     If step 2 is missed, v2 requests stop at the fuel path's date check and write nothing.
  *  3. Run setupSolarColumnsV40 once.
  *
+ * Row states (decided from columns F–O):
+ *   legacy        F–O all empty. Four-field update, full update and normal delete allowed.
+ *   verified      signature matches. Full update and normal delete allowed.
+ *   modified      was signed or says "verified" but the signature does not match. Full update (re-verification) or cleanup delete only.
+ *   incomplete    something in F–O, never signed. No update; cleanup delete only (or fix it in the Sheet).
+ *   unverifiable  claims verification but SOLAR_SIGNING_SECRET is missing. No delete until the property is restored.
+ *
+ * Writes are NOT a transaction: Google Sheets has none. A write is read back and, on failure, the previous cells are put back.
+ * If the script is stopped between those steps (time limit, outage), a row can stay partly written; its signature then fails.
+ *
  * Sheet "Solar Prices" columns:
  *  A Category | B Name | C Price | D Unit | E UpdatedAt            (unchanged)
  *  F Brand | G Model | H Specs | I Source | J SourceCount | K LastVerified (yyyy-mm-dd TEXT) | L VerifiedBy | M Status | N GSTTreatment | O VerifiedHash
- * VerifiedHash signs A–D and F–N with the script secret. A verified row whose cells no longer match it is read as status "modified".
+ * VerifiedHash signs A–N (including the UpdatedAt day) with SOLAR_SIGNING_SECRET. A verified row whose cells no longer match it reads as "modified".
  * Legacy rows keep A–E only and stay unverified until re-entered with evidence.
  */
 var SOLAR_SCHEMA_ = 2;
@@ -22,6 +34,8 @@ var SOLAR_GST_ = ['inclusive','exclusive','unknown'];
 
 function setupSolarColumnsV40() {            // owner runs once from the editor; writes ONLY header cells F1:O1 (never data rows)
   var sh = getSolarSheet_();
+  if (!solarSigningSecret_()) throw new Error('Add the SOLAR_SIGNING_SECRET script property (32+ characters, not the fuel secret) first.');
+  if (sh.getMaxColumns() < SOLAR_NCOL_) sh.insertColumnsAfter(sh.getMaxColumns(), SOLAR_NCOL_ - sh.getMaxColumns());
   for (var c = 6; c <= SOLAR_NCOL_; c++) {
     var cell = sh.getRange(1, c);
     if (String(cell.getValue() || '').trim() === '') cell.setValue(SOLAR_COLS_[c - 1]);
@@ -36,11 +50,39 @@ function solarIsoDate_(v) {
 
 function solarCell_(v) { return String(v === undefined || v === null ? '' : v).trim(); }
 
-// Signature over one row's cells (array A..O). UpdatedAt (E) is not signed: Sheets may re-type it as a date.
+// Dedicated signing key, separate from the API secret. Returns '' when unusable, so every caller fails closed. Never log it.
+function solarSigningSecret_() {
+  var p = PropertiesService.getScriptProperties();
+  var k = String(p.getProperty('SOLAR_SIGNING_SECRET') || '');
+  return (k.length >= 32 && k !== p.getProperty('FUEL_API_SECRET')) ? k : '';
+}
+
+// The day in column E, the same whether Sheets holds it as text ("23 Dec 2026") or as a date value.
+function solarDay_(v) {
+  var s = solarIsoDate_(v);
+  var m = /^(\d{1,2}) ([A-Za-z]{3})[a-z]* (\d{4})$/.exec(s);
+  var mon = m ? 'jan feb mar apr may jun jul aug sep oct nov dec'.split(' ').indexOf(m[2].toLowerCase()) : -1;
+  return mon < 0 ? s : m[3] + '-' + ('0' + (mon + 1)).slice(-2) + '-' + ('0' + m[1]).slice(-2);
+}
+
+// Signature over one row's cells (array A..N).
 function solarHash_(r) {
-  var parts = [solarCell_(r[0]), solarCell_(r[1]), String(Number(r[2])), solarCell_(r[3]), solarCell_(r[5]), solarCell_(r[6]), solarCell_(r[7]),
+  var key = solarSigningSecret_();
+  if (!key) throw new Error('signing_secret_missing: SOLAR_SIGNING_SECRET is not set.');
+  var parts = [solarCell_(r[0]), solarCell_(r[1]), String(Number(r[2])), solarCell_(r[3]), solarDay_(r[4]), solarCell_(r[5]), solarCell_(r[6]), solarCell_(r[7]),
                solarCell_(r[8]), String(Number(r[9])), solarIsoDate_(r[10]), solarCell_(r[11]), solarCell_(r[12]), solarCell_(r[13])];
-  return Utilities.base64Encode(Utilities.computeHmacSha256Signature('solar-evidence-v1' + JSON.stringify(parts), getSecret_(), Utilities.Charset.UTF_8));
+  return Utilities.base64Encode(Utilities.computeHmacSha256Signature('solar-evidence-v2' + JSON.stringify(parts), key, Utilities.Charset.UTF_8));
+}
+
+// r = array A..O (shorter rows are treated as empty on the right).
+function solarRowState_(r) {
+  var extra = false;
+  for (var c = 5; c < SOLAR_NCOL_; c++) if (solarCell_(r[c]) !== '') extra = true;
+  if (!extra) return 'legacy';
+  var claims = solarCell_(r[12]).toLowerCase() === 'verified';
+  if (!claims && solarCell_(r[14]) === '') return 'incomplete';
+  if (!solarSigningSecret_()) return 'unverifiable';
+  return (claims && solarCell_(r[14]) === solarHash_(r)) ? 'verified' : 'modified';
 }
 
 function readAllSolarRows_(sheet) {
@@ -54,12 +96,8 @@ function readAllSolarRows_(sheet) {
     var cat = solarCell_(r[0]), name = solarCell_(r[1]);
     if (!cat && !name) continue;
     var price = parseFloat(r[2]);
-    var status = solarCell_(r[12]);
-    if (status.toLowerCase() === 'verified') {
-      var ok = false;
-      try { ok = solarCell_(r[14]) !== '' && solarCell_(r[14]) === solarHash_(r); } catch (e) { ok = false; }
-      if (!ok) status = 'modified';
-    }
+    var state = solarRowState_(r);
+    var status = state === 'legacy' ? '' : state === 'verified' ? solarCell_(r[12]) : state;
     rows.push({
       sheetRow: i + 2, category: cat, name: name,
       price: isNaN(price) ? 0 : price,
@@ -100,12 +138,19 @@ function handleSolarWrite_(body) {
   if (existing.length > 1) {   // never guess which row was meant; the owner resolves it in the Sheet
     return solarReply_({ ok: false, error: 'duplicate_record: ' + existing.length + ' rows match (' + existing.map(function (r) { return r.sheetRow; }).join(', ') + ').' });
   }
+  var old = existing[0];
+  var ncol = Math.min(sheet.getMaxColumns(), SOLAR_NCOL_);
+  var cells = old ? sheet.getRange(old.sheetRow, 1, 1, ncol).getValues()[0] : null;
+  var state = old ? solarRowState_(cells) : 'none';
 
   if (isDelete) {
-    if (existing.length === 0) return solarReply_({ ok: false, error: 'No item found: "' + cat + ' / ' + name + '".' });
-    sheet.deleteRow(existing[0].sheetRow);
-    SpreadsheetApp.flush();
-    return solarReply_({ ok: true, action: 'solar-deleted', category: cat, name: name, rowsDeleted: 1 });
+    if (!old) return solarReply_({ ok: false, error: 'No item found: "' + cat + ' / ' + name + '".' });
+    var cleanup = body.cleanup === true;
+    if (state === 'unverifiable') return solarReply_({ ok: false, error: 'signing_secret_missing: restore SOLAR_SIGNING_SECRET before deleting this row.' });
+    var needsCleanup = state === 'modified' || state === 'incomplete';
+    if (needsCleanup && !cleanup) return solarReply_({ ok: false, error: 'modified_row: this row is ' + state + '; only a cleanup delete removes it.' });
+    if (!needsCleanup && cleanup) return solarReply_({ ok: false, error: 'cleanup_not_needed: this row is ' + state + '; use the normal delete.' });
+    return solarDeleteRow_(sheet, old.sheetRow, cat, name, key);
   }
 
   var price = validSolarPrice_(body.price);
@@ -122,37 +167,118 @@ function handleSolarWrite_(body) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(lv)) throw new Error('Invalid lastVerified.');
     values = values.concat([validSolarText_(body.brand, 'brand', 50), validSolarText_(body.model, 'model', 80), validSolarText_(body.specs, 'specs', 120),
       validSolarText_(body.source, 'source', 160), sc, lv, validSolarText_(body.verifiedBy, 'verifiedBy', 60), 'verified', String(body.gstTreatment)]);
-    values.push(solarHash_(values));
+    values.push(solarHash_(values));                          // throws before any write when the signing secret is missing
   }
 
-  var old = existing[0];
   if (old) {
-    var hasEvidence = !!(old.brand || old.model || old.source || old.status);
-    if (hasEvidence && !full) return solarReply_({ ok: false, error: 'evidence_required: this row has verification data; send the full record.' });
-    if (hasEvidence && (solarKey_(old.brand, old.model) !== solarKey_(values[5], values[6])))
+    if (!full && state !== 'legacy') return solarReply_({ ok: false, error: 'evidence_required: this row is ' + state + '; a four-field write is not allowed.' });
+    if (full && state === 'incomplete') return solarReply_({ ok: false, error: 'unexpected_row_data: row ' + old.sheetRow + ' has data in F-O that was never verified. Check it in the Sheet.' });
+    if ((old.brand || old.model) && solarKey_(old.brand, old.model) !== solarKey_(values[5], values[6]))
       return solarReply_({ ok: false, error: 'identity_conflict: same name but different brand/model.' });
   }
+  return solarWriteRow_(sheet, old ? old.sheetRow : null, values, full);
+}
 
-  var sheetRow, previous = null, width = values.length;
-  if (old) { sheetRow = old.sheetRow; previous = sheet.getRange(sheetRow, 1, 1, width).getValues(); }
-  else { sheet.insertRowBefore(2); sheetRow = 2; }
+function solarRowIsBlank_(sheet, row) {
+  var v = sheet.getRange(row, 1, 1, Math.min(sheet.getMaxColumns(), SOLAR_NCOL_)).getValues()[0];
+  return v.every(function (x) { return solarCell_(x) === ''; });
+}
 
-  var good = false, saved;
-  try {
-    if (full) {   // text columns stay text, so Sheets cannot turn a spec such as 1/2 into a date
-      [2, 6, 7, 8, 9, 11, 12, 13, 14, 15].forEach(function (c) { sheet.getRange(sheetRow, c).setNumberFormat('@'); });
-    }
-    sheet.getRange(sheetRow, 1, 1, width).setValues([values]);      // one call: price and evidence are written together
-    SpreadsheetApp.flush();
-    saved = sheet.getRange(sheetRow, 1, 1, width).getValues()[0];
-    good = Math.abs(parseFloat(saved[2]) - price) <= 0.01 && (!full || (solarCell_(saved[14]) === values[14] && solarHash_(saved) === values[14]));
-  } finally {
-    if (!good) {   // put the sheet back as it was; a half-written row also fails the signature check
-      if (previous) sheet.getRange(sheetRow, 1, 1, width).setValues(previous); else sheet.deleteRow(sheetRow);
-      SpreadsheetApp.flush();
+// Write one row, read it back, and on any failure put the previous state back. Each failure point has its own error code.
+function solarWriteRow_(sheet, oldRow, values, full) {
+  var width = values.length, sheetRow = oldRow || 2, before = null, lastBefore = sheet.getLastRow();
+
+  if (oldRow) {                       // snapshot first; if this fails nothing has been changed
+    var src = sheet.getRange(sheetRow, 1, 1, width);
+    before = { values: src.getValues(), formulas: src.getFormulas(), formats: src.getNumberFormats() };
+  } else {
+    try { sheet.insertRowBefore(2); SpreadsheetApp.flush(); }
+    catch (e) {
+      try {
+        if (sheet.getLastRow() > lastBefore && solarRowIsBlank_(sheet, 2)) { sheet.deleteRow(2); SpreadsheetApp.flush(); }
+      } catch (e2) {
+        return solarReply_({ ok: false, error: 'restore_failed: an empty row may be left at row 2.', cause: 'write_failed', originalError: String(e.message), restoreError: String(e2.message), sheetRow: 2, quarantined: false });
+      }
+      return solarReply_({ ok: false, error: 'write_failed: row could not be inserted.', originalError: String(e.message) });
     }
   }
-  if (!good) return solarReply_({ ok: false, error: 'write_not_verified: previous values restored.' });
-  return solarReply_({ ok: true, action: old ? 'solar-updated' : 'solar-inserted', sheetRow: sheetRow, evidence: full,
-    written: { category: String(saved[0]), name: String(saved[1]), price: parseFloat(saved[2]), unit: String(saved[3]), updatedAt: String(saved[4]) } });
+
+  var cause = '', original = '', saved = null;
+  try {
+    var range = sheet.getRange(sheetRow, 1, 1, width);
+    if (full) {   // text columns stay text, so Sheets cannot turn a date or a spec such as 1/2 into something else
+      [2, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15].forEach(function (c) { sheet.getRange(sheetRow, c).setNumberFormat('@'); });
+    }
+    range.setValues([values]);        // one call for price and evidence
+    SpreadsheetApp.flush();
+  } catch (e) { cause = 'write_failed'; original = String(e.message); }
+
+  if (!cause) {
+    try { saved = sheet.getRange(sheetRow, 1, 1, width).getValues()[0]; }
+    catch (e) { cause = 'readback_failed'; original = String(e.message); }
+  }
+  if (!cause) {
+    var match = Math.abs(parseFloat(saved[2]) - values[2]) <= 0.01 &&
+      [0, 1, 3].every(function (i) { return solarCell_(saved[i]) === solarCell_(values[i]); }) &&
+      (!full || (solarCell_(saved[14]) === values[14] && solarHash_(saved) === values[14]));
+    if (!match) { cause = 'write_not_verified'; original = 'read-back does not match what was written'; }
+  }
+
+  if (!cause) {
+    return solarReply_({ ok: true, action: oldRow ? 'solar-updated' : 'solar-inserted', sheetRow: sheetRow, evidence: full,
+      written: { category: String(saved[0]), name: String(saved[1]), price: parseFloat(saved[2]), unit: String(saved[3]), updatedAt: String(saved[4]) } });
+  }
+
+  var restoreError = solarRestore_(sheet, sheetRow, before, lastBefore);
+  if (!restoreError) {
+    return solarReply_({ ok: false, error: cause + ': not saved; previous state restored.', originalError: original });
+  }
+  // Restore failed. Best effort: remove the status and signature so the row cannot be published.
+  var quarantined = false;
+  try {
+    sheet.getRange(sheetRow, 13).setValue('');
+    sheet.getRange(sheetRow, 15).setValue('');
+    SpreadsheetApp.flush();
+    quarantined = true;
+  } catch (e3) {}
+  return solarReply_({ ok: false, error: 'restore_failed: check row ' + sheetRow + ' in the Sheet.', cause: cause, originalError: original, restoreError: restoreError, sheetRow: sheetRow, quarantined: quarantined });
+}
+
+// Returns '' when the previous state is confirmed back, otherwise the reason. Success is judged by reading, not by the absence of an exception.
+function solarRestore_(sheet, sheetRow, before, lastBefore) {
+  var error = '';
+  try {
+    if (!before) { sheet.deleteRow(sheetRow); }
+    else {
+      var range = sheet.getRange(sheetRow, 1, 1, before.values[0].length);
+      range.setNumberFormats(before.formats);
+      range.setValues([before.values[0].map(function (v, i) { return before.formulas[0][i] || v; })]);
+    }
+    SpreadsheetApp.flush();
+  } catch (e) { error = String(e.message); }
+  try {
+    var restored;
+    if (!before) restored = sheet.getLastRow() === lastBefore;
+    else {
+      var now = sheet.getRange(sheetRow, 1, 1, before.values[0].length);
+      var v = now.getValues()[0], f = now.getFormulas()[0];
+      restored = v.every(function (x, i) { return before.formulas[0][i] ? f[i] === before.formulas[0][i] : solarDay_(x) === solarDay_(before.values[0][i]); });
+    }
+    return restored ? '' : (error || 'previous values not confirmed');
+  } catch (e) { return error || String(e.message); }
+}
+
+function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
+  var original = '';
+  try { sheet.deleteRow(sheetRow); SpreadsheetApp.flush(); }
+  catch (e) { original = String(e.message); }
+  if (original) {        // find out what really happened before answering
+    try {
+      var still = readAllSolarRows_(sheet).some(function (r) { return solarKey_(r.category, r.name) === key; });
+      if (still) return solarReply_({ ok: false, error: 'delete_failed: the row was not removed.', originalError: original });
+    } catch (e2) {
+      return solarReply_({ ok: false, error: 'delete_unconfirmed: check the Sheet.', originalError: original, restoreError: String(e2.message) });
+    }
+  }
+  return solarReply_({ ok: true, action: 'solar-deleted', category: cat, name: name, rowsDeleted: 1 });
 }

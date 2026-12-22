@@ -2546,6 +2546,14 @@ function sadmMsg(code, status){
     upstream_evidence_required:'Kuch nahi badla: is row pe verification data hai, is liye poora record zaroori hai.',
     upstream_identity_conflict:'Kuch nahi badla: isi naam ki row ka brand/model mukhtalif hai. Naya naam dein ya purani row delete karein.',
     upstream_write_not_verified:'Save verify nahi hua, purani values wapas rakh di gayi hain.',
+    upstream_write_failed:'Save fail hua, purani values wapas rakh di gayi hain.',
+    upstream_readback_failed:'Save check nahi ho saka, purani values wapas rakh di gayi hain.',
+    upstream_restore_failed:'Save FAIL hua aur purani values wapas NAHI ho sakin. Aage edit na karein, Google Sheet mein is row ko check karein.',
+    upstream_delete_failed:'Delete nahi hua, row mojood hai.', upstream_delete_unconfirmed:'Delete ka nateeja maloom nahi. Google Sheet check karein.',
+    upstream_unexpected_row_data:'Kuch nahi badla: is row ke F-O columns mein ghair-tasdeeq shuda data hai. Sheet mein check karein.',
+    upstream_modified_row:'Delete nahi hua: ye row verification ke baad badli gayi ya adhoori hai. List reload kar ke Cleanup delete use karein.',
+    upstream_cleanup_not_needed:'Delete nahi hua: ye row normal hai. List reload kar ke normal Delete use karein.',
+    upstream_signing_secret_missing:'Kuch nahi badla: Apps Script mein SOLAR_SIGNING_SECRET set nahi hai.',
     upstream_evidence_not_saved:'Sirf price save hua, verification fields save NAHI hue (Apps Script update nahi hua). Record verified nahi hai.',
     bad_source_count:'Sources 1 se 5 ke darmiyan hon.', bad_last_verified:'Verified-on date theek nahi.', future_last_verified:'Verified-on date aane wali tareekh nahi ho sakti.', stale_last_verified:'Verified-on date 14 din se purani hai — taza verification chahiye.', bad_status:'Sirf verified record save ho sakta hai.', bad_gst_treatment:'GST treatment inclusive, exclusive ya unknown chunein.'
   };
@@ -2736,15 +2744,20 @@ function sadmBuildDelList(){
       left.appendChild(span('Rs ' + Number(item.price||0).toLocaleString(), 'color:#f59e0b'));
       left.appendChild(document.createTextNode(' '));
       left.appendChild(span(String(item.unit == null ? '' : item.unit), 'color:#6b8f72;font-size:10px'));
-      if(item.status === 'modified'){
+      var cleanup = item.status === 'modified' || item.status === 'incomplete';
+      var warn = item.status === 'modified' ? '⚠ Verification ke baad Sheet mein badla gaya — public board pe nahi dikhta'
+        : item.status === 'incomplete' ? '⚠ Adhoora verification data — public board pe nahi dikhta'
+        : item.status === 'unverifiable' ? '⚠ Signature check nahi ho sakta (signing secret missing)' : '';
+      if(warn){
         left.appendChild(document.createElement('br'));
-        left.appendChild(span('⚠ Verification ke baad Sheet mein badla gaya — public board pe nahi dikhta', 'color:#f59e0b;font-size:10px'));
+        left.appendChild(span(warn, 'color:#f59e0b;font-size:10px'));
       }
       var btn = document.createElement('button'); btn.type = 'button';
       btn.style.cssText = 'background:#3a1a1a;color:#f87171;border:none;padding:4px 10px;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer';
-      btn.textContent = '🗑️ Delete';
+      btn.textContent = cleanup ? '🧹 Cleanup delete' : '🗑️ Delete';
       if(sadmHasDeleteId(item)){
-        btn.addEventListener('click', function(){ sadmDeleteItem(item.category, item.name); });
+        if(cleanup){ btn.addEventListener('click', function(){ sadmDeleteItem(item.category, item.name, true); }); }
+        else { btn.addEventListener('click', function(){ sadmDeleteItem(item.category, item.name); }); }
         row.appendChild(left); row.appendChild(btn);
       } else {
         // No delete identifier: never offered as deletable. The record is left untouched; no new identifier is invented.
@@ -2759,13 +2772,15 @@ function sadmBuildDelList(){
   });
 }
 
-async function sadmDeleteItem(cat, name){
+async function sadmDeleteItem(cat, name, cleanup){
   if(sadmBusy) return;
-  if(!confirm('Delete karo: "'+name+'" ('+cat+')?\n\nYeh Google Sheet se permanently delete ho ga aur audit log mein aap ke naam se record hoga.')) return;
+  if(cleanup){ if(!confirm('CLEANUP delete (badli hui ya adhoori row): "'+name+'" ('+cat+')?\n\nPehle Google Sheet mein is row ko check karein. Delete permanent hai.')) return; }
+  else if(!confirm('Delete karo: "'+name+'" ('+cat+')?\n\nYeh Google Sheet se permanently delete ho ga aur audit log mein aap ke naam se record hoga.')) return;
   var st = document.getElementById('sadm-del-status');
   sadmBusy = true;
   st.style.color='#facc15'; st.textContent='⏳ Google Sheet se delete ho raha hai...';
   var body = { category: cat, name: name };
+  if(cleanup) body.cleanup = true;
   var kk = sadmKeyFor('/api/solar-delete', body);
   try {
     var r;

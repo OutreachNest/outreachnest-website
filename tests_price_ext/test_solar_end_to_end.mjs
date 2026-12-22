@@ -10,13 +10,13 @@ const seClassify = new Function(H.slice(H.indexOf('// ==== SOLAR_EQ BEGIN'), H.i
 
 class Sheet {
   constructor(rows) { this.rows = rows; }
-  getLastRow() { return this.rows.length; } getLastColumn() { return Math.max(...this.rows.map((r) => r.length)); } getMaxRows() { return 100; }
+  getLastRow() { return this.rows.length; } getLastColumn() { return Math.max(...this.rows.map((r) => r.length)); } getMaxRows() { return 100; } getMaxColumns() { return 26; }
   insertRowBefore(n) { this.rows.splice(n - 1, 0, []); } deleteRow(n) { this.rows.splice(n - 1, 1); } setFrozenRows() {}
   getRange(r, c, nr = 1, nc = 1) { const s = this; const self = {
     getValues: () => Array.from({ length: nr }, (_, i) => Array.from({ length: nc }, (_, j) => (s.rows[r - 1 + i] || [])[c - 1 + j] ?? '')),
     setValues: (v) => { v.forEach((row, i) => { s.rows[r - 1 + i] ||= []; row.forEach((x, j) => { s.rows[r - 1 + i][c - 1 + j] = x; }); }); return self; },
     getValue: () => (s.rows[r - 1] || [])[c - 1] ?? '', setValue: (x) => { s.rows[r - 1] ||= []; s.rows[r - 1][c - 1] = x; return self; },
-    setNumberFormat: () => self, setFontWeight: () => self }; return self; }
+    setNumberFormat: () => self, getNumberFormats: () => Array.from({ length: nr }, () => Array(nc).fill('General')), setNumberFormats: () => self, getFormulas: () => Array.from({ length: nr }, () => Array(nc).fill('')), setFontWeight: () => self }; return self; }
 }
 const HEAD = ['Category', 'Name', 'Price', 'Unit', 'UpdatedAt'];
 const LEGACY = [['Panels', 'Longi 550W Mono PERC', 28500, 'per panel', '3 Dec 2026'], ['Inverters', 'Solis 5kW Hybrid', 85000, 'per unit', '3 Dec 2026']];
@@ -29,7 +29,7 @@ function script(mode) {
     Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
-    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k === 'FUEL_API_SECRET' ? FUEL_SECRET : null) }) }, Logger: { log() {} } };
+    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k === 'FUEL_API_SECRET' ? FUEL_SECRET : k === 'SOLAR_SIGNING_SECRET' ? 'TEST_SIGNING_'.repeat(3) : null) }) }, Logger: { log() {} } };
   let code = fs.readFileSync(root + 'Code.gs', 'utf8');
   const OLD_ROUTE = "body.action === 'solar-upsert' || body.action === 'solar-delete'";
   if (!code.includes(OLD_ROUTE)) throw new Error('doPost routing line moved');

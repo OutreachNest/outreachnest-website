@@ -34,7 +34,7 @@ function script(mode) {
   const OLD_ROUTE = "body.action === 'solar-upsert' || body.action === 'solar-delete'";
   if (!code.includes(OLD_ROUTE)) throw new Error('doPost routing line moved');
   if (mode === 'v40') code = code.replace(OLD_ROUTE, "/^solar-(upsert|delete)(-v2)?$/.test(body.action)");
-  if (mode === 'v40') code = code.replace('var sRows  = readAllSolarRows_(sSheet);', "var sRows = params.solar === '2' ? readSolarRowsFull_(sSheet) : readAllSolarRows_(sSheet);");
+  if (mode === 'v40') code = code.replace('  // ── 3. Lock', "  if (body.action === 'solar-read-v2') { return handleSolarRead_(body); }\n  // ── 3. Lock");
   vm.createContext(c); vm.runInContext(code, c);
   if (mode !== 'old') vm.runInContext(fs.readFileSync(root + 'phase1b/apps_script_v40_solar.gs', 'utf8'), c);
   return { sheet, c };

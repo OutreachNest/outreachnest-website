@@ -33,20 +33,20 @@ class Sheet {
 const HEAD = ['Category', 'Name', 'Price', 'Unit', 'UpdatedAt', 'Brand', 'Model', 'Specs', 'Source', 'SourceCount', 'LastVerified', 'VerifiedBy', 'Status', 'GSTTreatment', 'VerifiedHash'];
 const LEGACY = () => [['Panels', 'Longi 550W', 28500, 'per panel', '3 Dec 2026'], ['Inverters', 'Solis 5kW', 85000, 'per unit', '3 Dec 2026']];
 const FUEL = 'TEST_FUEL_SECRET';
-function script(sheet = new Sheet([HEAD.slice(), ...LEGACY()]), { signing = 'S'.repeat(40), patched = true, getEdit = true } = {}) {
+function script(sheet = new Sheet([HEAD.slice(), ...LEGACY()]), { signing = 'S'.repeat(40), patched = true, readRoute = true } = {}) {
   const props = { FUEL_API_SECRET: FUEL, SOLAR_SIGNING_SECRET: signing };
   const c = { console, Date, Math, JSON, parseFloat, parseInt, isNaN, isFinite, String, Number, Object, Array, RegExp, Error,
     SpreadsheetApp: { openById: () => ({ getSpreadsheetTimeZone: () => 'Asia/Karachi', getSheetByName: (n) => (n === 'Solar Prices' ? sheet : null) }), flush() { if (sheet.hit('flush')) throw new Error('flush failed'); } },
     Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
-    LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
+    LockService: { getScriptLock: () => ({ waitLock() { if (sheet.lockBusy) throw new Error('lock'); }, releaseLock() {} }) },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] || null,
       setProperty: (k, v) => { if (sheet.hit('setProp')) throw new Error('property write failed'); props[k] = v; }, deleteProperty: (k) => { if (sheet.hit('delProp')) throw new Error('property delete failed'); delete props[k]; },
       getProperties: () => { if (sheet.hit('getProps')) throw new Error('properties unavailable'); return { ...props }; } }) }, Logger: { log() {} } };
   vm.createContext(c);
   let code = fs.readFileSync(root + 'Code.gs', 'utf8');
   if (patched) code = code.replace("body.action === 'solar-upsert' || body.action === 'solar-delete'", "/^solar-(upsert|delete)(-v2)?$/.test(body.action)");
-  if (patched && getEdit) code = code.replace('var sRows  = readAllSolarRows_(sSheet);', "var sRows = params.solar === '2' ? readSolarRowsFull_(sSheet) : readAllSolarRows_(sSheet);");
+  if (patched && readRoute) code = code.replace('  // ── 3. Lock', "  if (body.action === 'solar-read-v2') { return handleSolarRead_(body); }\n  // ── 3. Lock");
   vm.runInContext(code, c);
   if (patched) vm.runInContext(fs.readFileSync(root + 'phase1b/apps_script_v40_solar.gs', 'utf8'), c);
   return { sheet, props, c, post: (b) => JSON.parse(vm.runInContext('doPost', c)({ postData: { contents: JSON.stringify({ secret: FUEL, ...b }) } }).getContent()),
@@ -152,18 +152,21 @@ const PW = 'pw-' + crypto.randomBytes(9).toString('hex'), salt = crypto.randomBy
 const account = { id: 'admin-01', name: 'Test Admin', role: 'solar_admin', status: 'active', accountVersion: 1, salt: salt.toString('hex'), iterations: 10000, hash: crypto.pbkdf2Sync(PW, salt, 10000, 32, 'sha256').toString('hex') };
 const ORIGIN = 'https://getoutreachnest.com';
 let GS;
-globalThis.fetch = async (u, o) => { u = String(u); if (!u.startsWith('https://script.test')) throw new Error('network blocked in test');
+let CALLS = [], POST_DOWN = false;
+globalThis.fetch = async (u, o) => { u = String(u); CALLS.push({ url: u, method: (o && o.method) || 'GET', body: (o && o.body) || '' }); if (POST_DOWN && o && o.method === 'POST') throw new Error('network down'); if (!u.startsWith('https://script.test')) throw new Error('network blocked in test');
   const out = !o || !o.method || o.method === 'GET' ? vm.runInContext('doGet', GS.c)({ parameter: Object.fromEntries(new URL(u).searchParams) }) : vm.runInContext('doPost', GS.c)({ postData: { contents: o.body } });
   return new Response(out.getContent()); };
-async function worker(W) {
+async function worker(W, secret = FUEL) {
   const kv = new FakeKV(), LIM = lim.makeLimiterFactory(W.SvLimiter);
-  const env = { LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), SESSION_SECRET: 'TEST_NOT_REAL_' + 'x'.repeat(40), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: FUEL, SOLAR_VERIFIERS: JSON.stringify([account]), ASSETS: { fetch: async () => new Response('asset') } };
+  const env = { LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), SESSION_SECRET: 'TEST_NOT_REAL_' + 'x'.repeat(40), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: secret, SOLAR_VERIFIERS: JSON.stringify([account]), ASSETS: { fetch: async () => new Response('asset') } };
   const req = async (p, init = {}) => { const r = await W.default.fetch(new Request(ORIGIN + p, init), env, { waitUntil() {} }); return { s: r.status, b: await r.json(), h: r.headers }; };
   const base = { Origin: ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' };
   const li = await req('/api/verifier-login', { method: 'POST', headers: base, body: JSON.stringify({ id: 'admin-01', password: PW }) });
   const cookie = (li.h.get('Set-Cookie') || '').split(';')[0];
   return { kv, write: (p, body) => req(p, { method: 'POST', headers: { ...base, Cookie: cookie, 'Idempotency-Key': crypto.randomUUID(), 'X-Request-Time': String(Date.now()) }, body: JSON.stringify(body) }),
     pub: async () => { await kv.delete('solar_prices'); return (await req('/api/solar', { headers: { Referer: ORIGIN + '/market' } })).b; },
+    priv: async () => { await kv.delete('solar_prices'); return (await req('/api/solar', { headers: { Referer: ORIGIN + '/market', Cookie: cookie } })).b; },
+    pubCached: async () => (await req('/api/solar', { headers: { Referer: ORIGIN + '/market' } })).b,
     audits: async () => [...kv.m].filter(([k]) => k.startsWith('solar_audit:')).map(([, v]) => JSON.parse(v)) };
 }
 { // old Worker (production main) + new Script: the window between script deployment and merge
@@ -249,17 +252,63 @@ const PRIVATE = /verifiedBy|Tester|"source":"Test only"|brand|model|specs|source
   await n.kv.delete('solar_prices'); }
 { GS = seeded(); const w = await worker(NEW); const p = await w.pub();
   t('R3-3 new Worker still receives verified records', p.allItems.length === 1 && p.allItems[0].verifiedBy === 'Tester'); }
-{ const w = await worker(NEW); GS = script(undefined, { getEdit: false }); const r = await w.write('/api/solar-update', client); const p = await w.pub();
-  t('R3-3 doGet edit forgotten: the write works but nothing is published as verified', r.s === 200 && p.allItems.length === 0); }
+{ const w = await worker(NEW); GS = script(undefined, { readRoute: false }); const r = await w.write('/api/solar-update', client); const p = await w.pub();
+  t('R3-3 read route forgotten: the write works but nothing is published as verified', r.s === 200 && p.allItems.length === 0); }
 // ---- R3-4. behaviour assumed about real Sheets (still a FAKE)
 { const g = script(); g.sheet.formulas['2:3'] = '=28000+500';
   g.sheet.faults = { write: { n: 1, partial: 3 } }; let wrote; const real = g.sheet.getRange.bind(g.sheet);
   g.sheet.getRange = (...a) => { const x = real(...a), set = x.setValues; x.setValues = (v) => { wrote = v; return set(v); }; return x; };
   up(g, { ...four, name: 'Longi 550W', price: 1 });
   t('R3-4 a formula in a restored row is written back as its formula', wrote && wrote[0][2] === '=28000+500'); }
+{ const g = script(); g.sheet.rows[1][3] = '=abc';   // literal text, not a formula
+  g.sheet.faults = { write: { n: 1, partial: 3 } }; let wrote; const real = g.sheet.getRange.bind(g.sheet);
+  g.sheet.getRange = (...a) => { const x = real(...a), set = x.setValues; x.setValues = (v) => { wrote = v; return set(v); }; return x; };
+  up(g, { ...four, name: 'Longi 550W', price: 1 });
+  t('R3-4 literal text starting with = is written back as text, not as a formula', wrote && wrote[0][3] === "'=abc"); }
 { const g = script(); g.sheet.rows[1][4] = new Date('2026-12-03T00:00:00Z');
   g.sheet.faults = { write: { n: 1, partial: 3 } }; const r = up(g, { ...four, name: 'Longi 550W', price: 1 });
   t('R3-4 a date-typed UpdatedAt is restored and confirmed', r.sheetState === 'restored' && g.sheet.rows[1][4] instanceof Date); }
+
+// ================= ROUND 4: evidence read authorization =================
+const EVIDENCE = /verifiedBy|Tester|Test only|brand|model|specs|sourceCount|lastVerified|gstTreatment|solarSchema/;
+const SIX = ['sheetRow', 'category', 'name', 'price', 'unit', 'updatedAt'].join();
+const get = (g, parameter) => JSON.parse(vm.runInContext('doGet', g.c)({ parameter }).getContent());
+const read = (g, extra) => g.post({ action: 'solar-read-v2', ...extra });
+const rawPost = (g, body) => JSON.parse(vm.runInContext('doPost', g.c)({ postData: { contents: JSON.stringify(body) } }).getContent());
+{ const g = seeded(), before = snap(g);
+  for (const extra of [{}, { solar: '2' }, { solar: '2', secret: FUEL }, { action: 'solar-read-v2', secret: FUEL }, { full: '1', evidence: 'true' }]) {
+    const d = get(g, { type: 'solar', ...extra });
+    t('R4 direct public GET ' + JSON.stringify(Object.keys(extra)) + ' -> six legacy fields only', d.ok && d.items.every((i) => Object.keys(i).join() === SIX) && !EVIDENCE.test(JSON.stringify(d)));
+  }
+  for (const [label, body] of [['missing secret', {}], ['empty secret', { secret: '' }], ['wrong secret', { secret: 'x'.repeat(FUEL.length) }], ['wrong length', { secret: FUEL + 'x' }],
+    ['non-string secret', { secret: [FUEL] }], ['signing secret used as credential', { secret: g.props.SOLAR_SIGNING_SECRET }]]) {
+    const d = rawPost(g, { action: 'solar-read-v2', ...body });
+    t('R4 read with ' + label + ' -> refused, no rows', d.ok === false && d.items === undefined && !EVIDENCE.test(JSON.stringify(d)));
+    const direct = JSON.parse(vm.runInContext('handleSolarRead_', g.c)(body).getContent());
+    t('R4 handler itself refuses ' + label + ' (route placed before the secret check)', direct.ok === false && direct.items === undefined);
+  }
+  const d = rawPost(g, { action: 'solar-read-v2', secret: FUEL }), row1 = d.items.find((i) => i.name === 'ZZ-TEST');
+  t('R4 valid credential -> exactly the evidence fields, no signature', d.ok && d.solarSchema === 2 && Object.keys(row1).join() === SIX + ',brand,model,specs,source,sourceCount,lastVerified,verifiedBy,status,gstTreatment,solarSchema' && !JSON.stringify(d).includes(g.sheet.rows[1][14]));
+  t('R4 reading changes nothing', snap(g) === before);
+  g.sheet.lockBusy = true;
+  t('R4 read does not take the script lock', rawPost(g, { action: 'solar-read-v2', secret: FUEL }).ok === true);
+  g.sheet.lockBusy = false; g.props.FUEL_API_SECRET = '';
+  t('R4 API secret property unset -> refused', vm.runInContext('solarApiSecretOk_', g.c)('') === false && JSON.parse(vm.runInContext('handleSolarRead_', g.c)({ secret: '' }).getContent()).ok === false); }
+for (const [label, when] of [['set while the cells are read', 'after'], ['released while the cells are read', 'before']]) {
+  const g = seeded(), k = 'SOLAR_HOLD_panels|zz-test', real = g.sheet.getRange.bind(g.sheet);
+  if (when === 'before') g.props[k] = 'x';
+  g.sheet.getRange = (...a) => { const x = real(...a), gv = x.getValues; x.getValues = () => { const v = gv(); if (when === 'after') g.props[k] = 'x'; else delete g.props[k]; return v; }; return x; };
+  t('R4 hold ' + label + ' -> not verified', g.read()[0].status === 'unconfirmed'); }
+{ GS = seeded(); up(GS, { ...full, name: 'ZZ-HIDDEN' }); GS.sheet.rows[1][2] = 999; const w = await worker(NEW); CALLS = [];
+  const p = await w.pub(), e = await w.priv();
+  t('R4 Worker: public board gets the verified record only', p.allItems.length === 1 && p.allItems[0].verifiedBy === 'Tester');
+  t('R4 Worker: verifier session gets evidence for unverified rows too', e.allItems.length === 4 && e.allItems.some((i) => i.status === 'modified' && i.source === 'Test only'));
+  t('R4 Worker: the credential is never in a URL, a response or the KV copy', CALLS.every((c) => !c.url.includes(FUEL)) && !JSON.stringify([p, e]).includes(FUEL) && ![...w.kv.m.values()].join().includes(FUEL));
+  t('R4 Worker: evidence read is a POST with no public fallback call', CALLS.filter((c) => c.url.startsWith('https://script.test')).every((c) => c.method === 'POST' && JSON.parse(c.body).action === 'solar-read-v2'));
+  await w.pub(); POST_DOWN = true; const c = await w.pubCached(); POST_DOWN = false;
+  t('R4 Worker: script unreachable -> KV copy of verified records', c.source === 'kv-cache' && c.allItems.length === 1); }
+{ GS = seeded(); const w = await worker(NEW, 'W'.repeat(FUEL.length)); const p = await w.pub();
+  t('R4 Worker with a wrong credential publishes nothing as verified', p.allItems.length === 0 && !EVIDENCE.test(JSON.stringify(p.allItems))); }
 
 // ---- Fuel path is not changed by installing the patch
 { const names = (s) => [...s.matchAll(/^(?:function|var|const|let)\s+([A-Za-z0-9_]+)/gm)].map((m) => m[1]);

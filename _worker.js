@@ -3547,11 +3547,12 @@ const __siteWorker = {
         // Step 1: Try Google Sheet via Apps Script (PRIMARY)
         if (SOLAR_SHEET_APPS_URL) {
           try {
-            const shResp = await fetch(SOLAR_SHEET_APPS_URL + '?type=solar&solar=2', {   // solar=2 asks the patched script for evidence fields
-              method: 'GET',
-              signal: AbortSignal.timeout(8000)
-            });
-            const shData = JSON.parse(await shResp.text());
+            // Evidence fields come only from an authenticated POST (secret in the body, server side; never in a URL or a response).
+            const shCall = async (u, init) => JSON.parse(await (await fetch(u, Object.assign({ signal: AbortSignal.timeout(8000) }, init))).text());
+            let shData = env.FUEL_API_SECRET ? await shCall(SOLAR_SHEET_APPS_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ secret: env.FUEL_API_SECRET, action: 'solar-read-v2' }) }) : {};
+            // A reply without solarSchema means the script has no such route (or refused): use the public six-field read, which can verify nothing.
+            // A busy script or a network error goes to the KV copy instead.
+            if (shData.solarSchema !== SOLAR_SCHEMA && !/busy|lock/i.test(String(shData.error || ''))) shData = await shCall(SOLAR_SHEET_APPS_URL + '?type=solar', { method: 'GET' });
             if (shData.ok && Array.isArray(shData.items) && shData.items.length > 0) {
               // Build panels/inverters/batteries structure from Sheet items
               const items     = shData.items.map(solarNormItem);

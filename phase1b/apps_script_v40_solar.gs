@@ -1,17 +1,19 @@
 /**
- * OutreachNest Apps Script v40 (revision 4) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
+ * OutreachNest Apps Script v40 (revision 5) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
  * NOT DEPLOYED. Keep the current deployment version as rollback (deploy this as a NEW version of the SAME deployment).
  *
  * Owner steps in the live project (do NOT paste the repository Code.gs over it):
  *  0. Project Settings > Script properties: add SOLAR_SIGNING_SECRET, a NEW random value of 32+ characters. It must differ from FUEL_API_SECRET.
  *     Without it nothing can be saved as verified and no row reads as verified.
  *  1. Replace readAllSolarRows_ and handleSolarPost_ with everything below.
- *  1b. In doGet, solar branch, replace   var sRows  = readAllSolarRows_(sSheet);   with:
- *       var sRows = params.solar === '2' ? readSolarRowsFull_(sSheet) : readAllSolarRows_(sSheet);
- *     Without this edit the new Worker receives no evidence fields and shows nothing as verified (fail-closed).
+ *     doGet stays as it is: ?type=solar keeps returning the six legacy fields, to anyone, whatever parameters are added.
  *  2. In doPost, extend the one solar routing condition so it also matches 'solar-upsert-v2' and 'solar-delete-v2':
  *       if (/^solar-(upsert|delete)(-v2)?$/.test(body.action)) { return handleSolarPost_(body); }
  *     If step 2 is missed, v2 requests stop at the fuel path's date check and write nothing.
+ *  2b. In doPost, after the secret check and BEFORE the script lock, add:
+ *       if (body.action === 'solar-read-v2') { return handleSolarRead_(body); }
+ *     This is the only way to read evidence fields. It checks FUEL_API_SECRET itself (the credential the Worker already holds; no new secret).
+ *     If step 2b is missed, the new Worker publishes nothing as verified.
  *  3. Run setupSolarColumnsV40 once.
  *
  * Row states (decided from columns F–O):
@@ -111,13 +113,15 @@ function readAllSolarRows_(sheet) {
   });
 }
 
-// Full reader: the write handler, and doGet only for ?type=solar&solar=2.
+// Full reader: the write handler and the authenticated read. Holds are sampled before AND after the cells are read, so a
+// write that starts or finishes in between cannot slip through.
 function readSolarRowsFull_(sheet) {
-  var holds = solarHolds_();
+  var holdsBefore = solarHolds_();
   var last = sheet.getLastRow();
   if (last < 2) return [];
   var ncol = Math.min(Math.max(sheet.getLastColumn(), 5), SOLAR_NCOL_);
   var data = sheet.getRange(2, 1, last - 1, ncol).getValues();
+  var holdsAfter = solarHolds_();
   var rows = [];
   for (var i = 0; i < data.length; i++) {
     var r = data[i];
@@ -125,7 +129,7 @@ function readSolarRowsFull_(sheet) {
     if (!cat && !name) continue;
     var price = parseFloat(r[2]);
     var state = solarRowState_(r);
-    if (state === 'verified' && (!holds || holds[solarHoldKey_(solarKey_(cat, name))] !== undefined)) state = 'unconfirmed';
+    if (state === 'verified' && (!holdsBefore || !holdsAfter || holdsBefore[solarHoldKey_(solarKey_(cat, name))] !== undefined || holdsAfter[solarHoldKey_(solarKey_(cat, name))] !== undefined)) state = 'unconfirmed';
     var status = state === 'legacy' ? '' : state === 'verified' ? solarCell_(r[12]) : state;
     rows.push({
       sheetRow: i + 2, category: cat, name: name,
@@ -151,6 +155,28 @@ function validSolarText_(v, field, max) {
 function solarKey_(cat, name) { return (String(cat) + '|' + String(name)).replace(/\s+/g, ' ').trim().toLowerCase(); }
 
 function solarReply_(o) { o.solarSchema = SOLAR_SCHEMA_; return jsonOut_(o); }
+
+// The API credential (never the signing secret). Constant-time; false when the property is unset.
+function solarApiSecretOk_(given) {
+  var want = String(PropertiesService.getScriptProperties().getProperty('FUEL_API_SECRET') || '');
+  if (!want || typeof given !== 'string' || given.length !== want.length) return false;
+  var diff = 0;
+  for (var i = 0; i < want.length; i++) diff |= want.charCodeAt(i) ^ given.charCodeAt(i);
+  return diff === 0;
+}
+
+// Full evidence rows, for the Worker only. POST, so the credential is never in a URL. Reads only.
+function handleSolarRead_(body) {
+  try {
+    if (!body || !solarApiSecretOk_(body.secret)) return jsonOut_({ ok: false, error: 'Unauthorized.' });
+    var rows = readSolarRowsFull_(getSolarSheet_()), groups = {};
+    rows.forEach(function (r) {
+      var cat = r.category || 'Other';
+      (groups[cat] = groups[cat] || []).push({ name: r.name, price: r.price, unit: r.unit, updatedAt: r.updatedAt });
+    });
+    return solarReply_({ ok: true, count: rows.length, items: rows, groups: groups });
+  } catch (e) { return solarReply_({ ok: false, error: 'read_failed' }); }
+}
 
 function handleSolarPost_(body) {
   try { return handleSolarWrite_(body); }
@@ -309,7 +335,10 @@ function solarRestore_(sheet, sheetRow, before, lastBefore) {
     else {
       var range = sheet.getRange(sheetRow, 1, 1, before.values[0].length);
       range.setNumberFormats(before.formats);
-      range.setValues([before.values[0].map(function (v, i) { return before.formulas[0][i] || v; })]);
+      range.setValues([before.values[0].map(function (v, i) {
+        if (before.formulas[0][i]) return before.formulas[0][i];
+        return typeof v === 'string' && v.charAt(0) === '=' ? "'" + v : v;   // literal text must not come back as a formula
+      })]);
     }
   } catch (e) { error = String(e.message); }
   try { SpreadsheetApp.flush(); }

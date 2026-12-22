@@ -33,7 +33,7 @@ class Sheet {
 const HEAD = ['Category', 'Name', 'Price', 'Unit', 'UpdatedAt', 'Brand', 'Model', 'Specs', 'Source', 'SourceCount', 'LastVerified', 'VerifiedBy', 'Status', 'GSTTreatment', 'VerifiedHash'];
 const LEGACY = () => [['Panels', 'Longi 550W', 28500, 'per panel', '3 Dec 2026'], ['Inverters', 'Solis 5kW', 85000, 'per unit', '3 Dec 2026']];
 const FUEL = 'TEST_FUEL_SECRET';
-function script(sheet = new Sheet([HEAD.slice(), ...LEGACY()]), { signing = 'S'.repeat(40), patched = true } = {}) {
+function script(sheet = new Sheet([HEAD.slice(), ...LEGACY()]), { signing = 'S'.repeat(40), patched = true, getEdit = true } = {}) {
   const props = { FUEL_API_SECRET: FUEL, SOLAR_SIGNING_SECRET: signing };
   const c = { console, Date, Math, JSON, parseFloat, parseInt, isNaN, isFinite, String, Number, Object, Array, RegExp, Error,
     SpreadsheetApp: { openById: () => ({ getSpreadsheetTimeZone: () => 'Asia/Karachi', getSheetByName: (n) => (n === 'Solar Prices' ? sheet : null) }), flush() { if (sheet.hit('flush')) throw new Error('flush failed'); } },
@@ -46,7 +46,7 @@ function script(sheet = new Sheet([HEAD.slice(), ...LEGACY()]), { signing = 'S'.
   vm.createContext(c);
   let code = fs.readFileSync(root + 'Code.gs', 'utf8');
   if (patched) code = code.replace("body.action === 'solar-upsert' || body.action === 'solar-delete'", "/^solar-(upsert|delete)(-v2)?$/.test(body.action)");
-  if (patched) code = code.replace('var sRows  = readAllSolarRows_(sSheet);', "var sRows = params.solar === '2' ? readSolarRowsFull_(sSheet) : readAllSolarRows_(sSheet);");
+  if (patched && getEdit) code = code.replace('var sRows  = readAllSolarRows_(sSheet);', "var sRows = params.solar === '2' ? readSolarRowsFull_(sSheet) : readAllSolarRows_(sSheet);");
   vm.runInContext(code, c);
   if (patched) vm.runInContext(fs.readFileSync(root + 'phase1b/apps_script_v40_solar.gs', 'utf8'), c);
   return { sheet, props, c, post: (b) => JSON.parse(vm.runInContext('doPost', c)({ postData: { contents: JSON.stringify({ secret: FUEL, ...b }) } }).getContent()),
@@ -249,6 +249,8 @@ const PRIVATE = /verifiedBy|Tester|"source":"Test only"|brand|model|specs|source
   await n.kv.delete('solar_prices'); }
 { GS = seeded(); const w = await worker(NEW); const p = await w.pub();
   t('R3-3 new Worker still receives verified records', p.allItems.length === 1 && p.allItems[0].verifiedBy === 'Tester'); }
+{ const w = await worker(NEW); GS = script(undefined, { getEdit: false }); const r = await w.write('/api/solar-update', client); const p = await w.pub();
+  t('R3-3 doGet edit forgotten: the write works but nothing is published as verified', r.s === 200 && p.allItems.length === 0); }
 // ---- R3-4. behaviour assumed about real Sheets (still a FAKE)
 { const g = script(); g.sheet.formulas['2:3'] = '=28000+500';
   g.sheet.faults = { write: { n: 1, partial: 3 } }; let wrote; const real = g.sheet.getRange.bind(g.sheet);

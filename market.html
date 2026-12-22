@@ -2902,7 +2902,7 @@ window.addEventListener('load', function(){
     for(var j=0;j<rows.length;j++){var prev=rows[j+1];rows[j].change=null;
       if(prev){var gap=dayDiff(prev.marketDate,rows[j].marketDate);
         if(gap>=1&&gap<=MAX_GAP_DAYS){var diff=rows[j].price-prev.price;rows[j].change={diff:diff,pct:diff/prev.price*100};}}}
-    return {state:'ok',rows:rows,latestStale:latestStale,ageDays:Math.floor((nowMs-Date.parse(rows[0].marketDate+'T00:00:00Z'))/86400000)};
+    return {state:'ok',rows:rows,latestStale:latestStale,refreshFailing:!!(d.status&&d.status.sourceError),ageDays:Math.floor((nowMs-Date.parse(rows[0].marketDate+'T00:00:00Z'))/86400000)};
   }
   var HIST_INIT=5,histShowAll=false;   // Fuel Price History pattern: newest N by default, toggle for the complete available history
   function renderHistory(box,v){
@@ -2941,7 +2941,7 @@ window.addEventListener('load', function(){
       var sc=el('div','',r.source||'—');sc.style.cssText='font-size:11px;color:var(--dim);padding-top:2px';
       row.appendChild(dc);row.appendChild(pc);row.appendChild(mv);row.appendChild(sc);wrap.appendChild(row);});
     box.appendChild(wrap);
-    if(v.latestStale){var n=el('div','','⚠ Stale: the newest observation is '+v.ageDays+' days old and the source has not published a newer one.');n.style.cssText='font-size:11px;color:'+amber+';margin-top:8px';box.appendChild(n);}
+    if(v.latestStale){var n=el('div','','⚠ Stale: the newest observation is '+v.ageDays+' days old'+(v.refreshFailing?'. The most recent refresh attempt also failed, so a newer observation may exist.':' and the source has not published a newer one.'));n.style.cssText='font-size:11px;color:'+amber+';margin-top:8px';box.appendChild(n);}
   }
   function detailRow(label,value,last){
     var r=el('div','');r.style.cssText='display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:6px 0;'+(last?'':'border-bottom:1px solid var(--border)');
@@ -2983,7 +2983,8 @@ window.addEventListener('load', function(){
     det.appendChild(detailRow('Last fetched',(v.fetchedMs?fmtPkt(v.fetchedMs):null)||'Not available',true));
     box.appendChild(det);
     // notes
-    if(v.stale)box.appendChild(note('⚠ Stale: the latest market price is '+(v.ageDays!=null?v.ageDays+' days':'several days')+' old and the source has not published a newer one. Do not treat it as the current price.',amber));
+    // When the latest refresh attempt FAILED we must not claim the source has nothing newer: we do not know that.
+    if(v.stale)box.appendChild(note('⚠ Stale: the latest market price is '+(v.ageDays!=null?v.ageDays+' days':'several days')+' old'+(v.refreshFailing?'. The most recent refresh attempt also failed, so a newer observation may exist.':' and the source has not published a newer one.')+' Do not treat it as the current price.',amber));
     else if(v.ageDays!=null&&v.ageDays>=1)box.appendChild(note('Latest published market date (weekend/holiday or publication lag) — not a live quote.','var(--muted)'));
     if(v.refreshFailing&&!v.stale)box.appendChild(note('The most recent refresh attempt failed; showing the last stored price.','var(--muted)'));
   }

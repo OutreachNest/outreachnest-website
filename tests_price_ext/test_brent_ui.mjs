@@ -89,6 +89,15 @@ d = await show(api({ latest: latest({ ageDays: 2 }) }));
 t('weekend/holiday lag note shown for 1-5 day old data', /not a live quote/.test(d.text));
 d = await show(api({ status: { lastSuccess: Date.parse('2026-12-15T17:00:47Z'), sourceError: 'source temporarily unavailable' } }));
 t('failing refresh: neutral note, last stored price still labelled with its real market date', /most recent refresh attempt failed/.test(d.text) && /11 Dec 2026/.test(d.text));
+// Regression (live case 22 Dec 2026): stale price AND the latest refresh attempt failed. The card must not claim that the source has nothing newer.
+const STALE_FAIL = { latest: latest({ marketDate: '2026-12-04', ageDays: 11, stale: true }), history: [row('2026-12-04', 73.55), row('2026-12-03', 72.10)], status: { lastSuccess: Date.parse('2026-12-05T10:00:00Z'), sourceError: 'source temporarily unavailable' } };
+d = await show(api(STALE_FAIL));
+t('stale + failed refresh: says the refresh failed and a newer observation may exist', /most recent refresh attempt also failed/.test(d.text) && /newer observation may exist/.test(d.text));
+t('stale + failed refresh: does NOT claim the source has not published a newer one', !/has not published a newer one/.test(d.text));
+t('stale + failed refresh: stale chip, "not current" label, warning and real market date are all kept', /STALE · 11 days old/.test(d.text) && /Last available price — not current/.test(d.text) && /Do not treat it as the current price/.test(d.text) && /4 Dec 2026/.test(d.text));
+t('stale + failed refresh: no new price, no fetch time used as the market date', !/\$7[0-9]\.\d\d.*\$7[0-9]\.\d\d/.test(d.text.slice(0, 40)) && /Market date[\s\S]*4 Dec 2026/.test(d.text) && !/Market date[^A-Za-z]*05 Dec/.test(d.text));
+d = await show(api({ ...STALE_FAIL, status: { lastSuccess: Date.parse('2026-12-05T10:00:00Z'), sourceError: null } }));
+t('stale, refresh healthy: original wording kept (source genuinely has nothing newer)', /has not published a newer one/.test(d.text) && !/also failed/.test(d.text));
 
 // ── 4. no valid price -> "Data temporarily unavailable" (and never $0.00)
 const bad = [

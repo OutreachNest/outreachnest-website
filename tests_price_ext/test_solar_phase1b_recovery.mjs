@@ -223,7 +223,7 @@ for (const [label, extra, want] of [
 { const g = seeded(); g.sheet.faults = { write: { n: 1, partial: 4 } }; const r = up(g, { ...full, price: 555 });
   t('R3-2 confirmed restoration is reported as restored and releases the hold', r.sheetState === 'restored' && holds(g).length === 0 && verified(g).includes(100)); }
 { const g = script(); g.sheet.rows.splice(1, 0, ['Panels', 'Other', 5, 'per panel', '1 Dec 2026']); if (!up(g, { ...full, name: 'Other', price: 5 }).ok) throw new Error('seed');
-  g.sheet.faults = { write: { n: 1, partial: 4 }, delete: { n: 1, after: true }, flush: { n: 9, skip: 1 } };
+  g.sheet.faults = { write: { n: 1, partial: 4 }, flush: { n: 1, skip: 1 } };   // row removed, flush of the removal fails
   up(g, full); g.sheet.faults = {};
   t('R3-2 quarantine never clears a DIFFERENT row that moved into the position', row(g, 'Other').status === 'verified'); }
 { const g = script(), before = snap(g); g.sheet.faults = { setProp: { n: 1 } }; const r = up(g, full);

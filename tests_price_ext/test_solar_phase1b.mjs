@@ -40,7 +40,7 @@ const sheet = { getLastRow: () => rows.length, getLastColumn: () => 15, getMaxCo
   getRange(r, c, nr = 1, nc = 1) { const self = this; return { getValues: () => Array.from({ length: nr }, (_, i) => Array.from({ length: nc }, (_, j) => (rows[r - 1 + i] || [])[c - 1 + j] ?? '')),
     setValues: (v) => { v.forEach((row, i) => { rows[r - 1 + i] = rows[r - 1 + i] || []; row.forEach((x, j) => { rows[r - 1 + i][c - 1 + j] = x; }); }); }, setNumberFormat() {}, setNumberFormats() {}, getNumberFormats: () => Array.from({ length: nr }, () => Array(nc).fill('General')), getFormulas: () => Array.from({ length: nr }, () => Array(nc).fill('')), getValue: () => (rows[r - 1] || [])[c - 1] ?? '', setValue: (x) => { rows[r - 1] = rows[r - 1] || []; rows[r - 1][c - 1] = x; } }; },
   insertRowBefore: (n) => rows.splice(n - 1, 0, []), deleteRow: (n) => rows.splice(n - 1, 1) };
-const ctx = { SpreadsheetApp: { flush() {} }, Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...createHmac('sha256', k).update(v).digest()] }, PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k === 'SOLAR_SIGNING_SECRET' ? 'TEST_SIGNING_'.repeat(3) : 'TEST_FUEL') }) }, Buffer, jsonOut_: (o) => o, getSolarSheet_: () => sheet, todayStr_: () => '17 Dec 2026',
+const ctx = { SpreadsheetApp: { flush() {} }, Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...createHmac('sha256', k).update(v).digest()] }, PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k === 'SOLAR_SIGNING_SECRET' ? 'TEST_SIGNING_'.repeat(3) : /^SOLAR_HOLD_/.test(k) ? null : 'TEST_FUEL'), setProperty() {}, deleteProperty() {}, getProperties: () => ({}) }) }, Buffer, jsonOut_: (o) => o, getSolarSheet_: () => sheet, todayStr_: () => '17 Dec 2026',
   validSolarPrice_: (v) => { const n = parseFloat(v); if (!(n >= 1)) throw new Error('bad'); return n; }, validSolarCategory_: (v) => String(v).trim(), validSolarName_: (v) => String(v).trim(), Date, Object, String, Math, parseFloat, isNaN, Number };
 vm.createContext(ctx); vm.runInContext(gs, ctx);
 const h = (b) => vm.runInContext('handleSolarPost_', ctx)(b);
@@ -55,7 +55,7 @@ let threw = ''; try { threw = h({ action: 'solar-upsert', category: 'Panels', na
 t('non-verified status rejected by Apps Script too', /status/.test(threw));
 threw = ''; try { threw = h({ action: 'solar-upsert', category: 'Panels', name: 'X', price: 5, unit: 'per panel', brand: 'B', model: 'M', specs: 'S', source: '=HYPERLINK()', sourceCount: 1, lastVerified: '2026-12-17', status: 'verified', gstTreatment: 'unknown', verifiedBy: 'K' }).error; } catch (e) { threw = e.message; }
 t('formula-injection source rejected', /source/.test(threw));
-const read = vm.runInContext('readAllSolarRows_', ctx)(sheet);
+const read = vm.runInContext('readSolarRowsFull_', ctx)(sheet);
 t('read returns evidence fields', read[0].brand === 'ZZ' && read[0].gstTreatment === 'unknown' && read[0].lastVerified === '2026-12-17' && read[1].brand === '');
-r = h({ action: 'solar-delete', category: 'Panels', name: 'ZZ-TEST Panel' }); t('delete test row restores original sheet', r.ok && rows.length === 2 && JSON.stringify(rows[1]) === legacyRowBefore);
+r = h({ action: 'solar-delete-v2', category: 'Panels', name: 'ZZ-TEST Panel' }); t('delete test row restores original sheet', r.ok && rows.length === 2 && JSON.stringify(rows[1]) === legacyRowBefore);
 console.log(`solar phase1b: ${pass} passed, ${fail} failed`); if (fail) process.exit(1);

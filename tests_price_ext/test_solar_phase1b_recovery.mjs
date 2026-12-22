@@ -40,14 +40,17 @@ function script(sheet = new Sheet([HEAD.slice(), ...LEGACY()]), { signing = 'S'.
     Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
-    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] || null }) }, Logger: { log() {} } };
+    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] || null,
+      setProperty: (k, v) => { if (sheet.hit('setProp')) throw new Error('property write failed'); props[k] = v; }, deleteProperty: (k) => { if (sheet.hit('delProp')) throw new Error('property delete failed'); delete props[k]; },
+      getProperties: () => { if (sheet.hit('getProps')) throw new Error('properties unavailable'); return { ...props }; } }) }, Logger: { log() {} } };
   vm.createContext(c);
   let code = fs.readFileSync(root + 'Code.gs', 'utf8');
   if (patched) code = code.replace("body.action === 'solar-upsert' || body.action === 'solar-delete'", "/^solar-(upsert|delete)(-v2)?$/.test(body.action)");
+  if (patched) code = code.replace('var sRows  = readAllSolarRows_(sSheet);', "var sRows = params.solar === '2' ? readSolarRowsFull_(sSheet) : readAllSolarRows_(sSheet);");
   vm.runInContext(code, c);
   if (patched) vm.runInContext(fs.readFileSync(root + 'phase1b/apps_script_v40_solar.gs', 'utf8'), c);
   return { sheet, props, c, post: (b) => JSON.parse(vm.runInContext('doPost', c)({ postData: { contents: JSON.stringify({ secret: FUEL, ...b }) } }).getContent()),
-    read: () => vm.runInContext('readAllSolarRows_', c)(sheet) };
+    read: () => vm.runInContext(typeof c.readSolarRowsFull_ === 'function' ? 'readSolarRowsFull_' : 'readAllSolarRows_', c)(sheet) };
 }
 const id = { category: 'Panels', name: 'ZZ-TEST' };
 const four = { ...id, price: 100, unit: 'per panel' };
@@ -172,7 +175,7 @@ async function worker(W) {
   GS.sheet.rows[1][2] = 999; before = snap(GS); r = await w.write('/api/solar-delete', id);
   t('old Worker + new Script: cannot delete a modified row', r.b.ok !== true && snap(GS) === before);
   const p = await w.pub();
-  t('KNOWN: the production-main public API is unfiltered (returns every row, including evidence fields)', p.allItems.length === 3 && /verifiedBy/.test(JSON.stringify(p)));
+  t('production-main public API still returns every row, but the patched script sends it no evidence fields', p.allItems.length === 3 && !/verifiedBy/.test(JSON.stringify(p)));
 }
 { const w = await worker(NEW); GS = script(undefined, { patched: false }); const before = snap(GS);
   const r = await w.write('/api/solar-update', client);
@@ -187,6 +190,74 @@ async function worker(W) {
   const r = await w.write('/api/solar-update', { ...client, price: 555 });
   const a = (await w.audits())[0];
   t('new Worker: restore_failed is a distinct 502; diagnostics in the audit only', r.s === 502 && r.b.error === 'upstream_restore_failed' && a.outcome === 'restore_failed' && a.upstreamDetail.originalError === 'write failed' && !/write failed/.test(JSON.stringify(r.b))); }
+
+// ================= ROUND 3 =================
+const holds = (g) => Object.keys(g.props).filter((k) => k.startsWith('SOLAR_HOLD_'));
+const verified = (g) => g.read().filter((r) => r.status === 'verified').map((r) => r.price);
+// ---- R3-1. deployment window: old Worker + new Script
+{ const w = await worker(OLD); GS = seeded(); const before = snap(GS);
+  const r = await w.write('/api/solar-delete', id);
+  t('R3-1 old Worker cannot delete a VERIFIED row', r.b.ok !== true && snap(GS) === before && row(GS).status === 'verified');
+  const l = await w.write('/api/solar-delete', { ...id, name: 'Longi 550W' });
+  t('R3-1 old Worker can still delete a clean legacy row', l.s === 200 && !GS.sheet.rows.some((x) => x[1] === 'Longi 550W'));
+  const n = await worker(NEW); const d = await n.write('/api/solar-delete', id);
+  t('R3-1 new Worker deletes a verified row normally', d.s === 200 && !row(GS)); }
+// ---- R3-2. failed restore
+{ const g = seeded(); g.sheet.faults = { read: { n: 1, skip: 3 }, write: { n: 1, skip: 1 }, setValue: { n: 2 } };   // write lands, read-back fails, restore fails, both clears fail
+  const r = up(g, { ...full, price: 555 });
+  t('R3-2 new values + valid signature survive in the Sheet, but are NOT served as verified', g.sheet.rows[1][2] === 555 && !verified(g).includes(555));
+  t('R3-2 reply is not ok and says the state is unknown', r.ok === false && code(r) === 'restore_failed' && r.sheetState === 'unknown' && holds(g).length === 1);
+  g.sheet.faults = {}; const again = up(g, { ...full, price: 556 });
+  t('R3-2 a later complete, confirmed save clears the hold', again.ok && verified(g).includes(556) && holds(g).length === 0); }
+for (const [label, extra, want] of [
+  ['Status clear fails', { setValue: { n: 1 } }, 'quarantined'], ['signature clear fails', { setValue: { n: 1, skip: 1 } }, 'quarantined'],
+  ['both clears fail', { setValue: { n: 2 } }, 'unknown'], ['flush after clearing fails', { flush: { n: 1, skip: 1 } }, 'unknown'],
+]) {
+  const g = seeded(); g.sheet.faults = { write: { n: 2, partial: 3 }, ...extra };
+  const r = up(g, { ...full, price: 555 });
+  t('R3-2 ' + label + ' -> ' + want + ', never served as verified', r.ok === false && r.sheetState === want && !verified(g).includes(555));
+}
+{ const g = seeded(); g.sheet.faults = { write: { n: 1 }, flush: { n: 1 } };
+  const r = up(g, { ...full, price: 555 });
+  t('R3-2 restore whose flush fails is not called confirmed', r.ok === false && r.sheetState !== 'restored' && !verified(g).includes(555)); }
+{ const g = seeded(); g.sheet.faults = { write: { n: 1, partial: 4 } }; const r = up(g, { ...full, price: 555 });
+  t('R3-2 confirmed restoration is reported as restored and releases the hold', r.sheetState === 'restored' && holds(g).length === 0 && verified(g).includes(100)); }
+{ const g = script(); g.sheet.rows.splice(1, 0, ['Panels', 'Other', 5, 'per panel', '1 Dec 2026']); if (!up(g, { ...full, name: 'Other', price: 5 }).ok) throw new Error('seed');
+  g.sheet.faults = { write: { n: 1, partial: 4 }, delete: { n: 1, after: true }, flush: { n: 9, skip: 1 } };
+  up(g, full); g.sheet.faults = {};
+  t('R3-2 quarantine never clears a DIFFERENT row that moved into the position', row(g, 'Other').status === 'verified'); }
+{ const g = script(), before = snap(g); g.sheet.faults = { setProp: { n: 1 } }; const r = up(g, full);
+  t('R3-2 hold cannot be recorded -> nothing is written', code(r) === 'hold_unavailable' && snap(g) === before); }
+{ const g = script(); g.sheet.faults = { delProp: { n: 1 } }; const r = up(g, full);
+  t('R3-2 hold cannot be released -> not reported as success, row stays hidden', r.ok === false && code(r) === 'hold_not_cleared' && !verified(g).includes(100)); }
+{ const g = seeded(); g.sheet.faults = { getProps: { n: 9 } };
+  t('R3-2 holds unreadable -> nothing is served as verified', verified(g).length === 0); }
+{ const g = seeded(); g.props['SOLAR_HOLD_panels|zz-test'] = 'script killed mid-write';
+  t('R3-2 a hold left by a killed execution hides the row; delete releases it', row(g).status === 'unconfirmed' && del(g).ok && holds(g).length === 0); }
+{ const g = seeded(); g.sheet.faults = { flush: { n: 1 } }; const r = del(g);
+  t('R3-2 delete whose flush fails is not reported as success', r.ok === false && code(r) === 'delete_unconfirmed'); }
+// ---- R3-3. rollback exposure
+const PRIVATE = /verifiedBy|Tester|"source":"Test only"|brand|model|specs|sourceCount|lastVerified|gstTreatment|VerifiedHash|solarSchema/;
+{ const w = await worker(OLD); GS = seeded(); up(GS, { ...full, name: 'ZZ-2' }); GS.sheet.rows[1][2] = 999;
+  const p = await w.pub();
+  t('R3-3 rolled-back Worker: no evidence, verifier name or internal field from the script', p.allItems.length === 4 && !PRIVATE.test(JSON.stringify(p)));
+  t('R3-3 rolled-back Worker: item keys are exactly today\'s contract', p.allItems.every((i) => Object.keys(i).every((k) => ['sheetRow', 'category', 'name', 'price', 'unit', 'updatedAt'].includes(k)))); }
+{ GS = seeded(); up(GS, { ...full, name: 'ZZ-HIDDEN', source: 'private-note' }); GS.sheet.rows[1][2] = 999;   // ZZ-HIDDEN is now modified
+  const n = await worker(NEW), o = await worker(OLD); await n.pub();
+  const cached = await n.kv.get('solar_prices');
+  t('R3-3 cache written by the new Worker holds no sheetRow and no evidence of unverified rows', !!cached && !/sheetRow|private-note|ZZ-HIDDEN[^}]*brand/.test(cached));
+  await n.kv.delete('solar_prices'); }
+{ GS = seeded(); const w = await worker(NEW); const p = await w.pub();
+  t('R3-3 new Worker still receives verified records', p.allItems.length === 1 && p.allItems[0].verifiedBy === 'Tester'); }
+// ---- R3-4. behaviour assumed about real Sheets (still a FAKE)
+{ const g = script(); g.sheet.formulas['2:3'] = '=28000+500';
+  g.sheet.faults = { write: { n: 1, partial: 3 } }; let wrote; const real = g.sheet.getRange.bind(g.sheet);
+  g.sheet.getRange = (...a) => { const x = real(...a), set = x.setValues; x.setValues = (v) => { wrote = v; return set(v); }; return x; };
+  up(g, { ...four, name: 'Longi 550W', price: 1 });
+  t('R3-4 a formula in a restored row is written back as its formula', wrote && wrote[0][2] === '=28000+500'); }
+{ const g = script(); g.sheet.rows[1][4] = new Date('2026-12-03T00:00:00Z');
+  g.sheet.faults = { write: { n: 1, partial: 3 } }; const r = up(g, { ...four, name: 'Longi 550W', price: 1 });
+  t('R3-4 a date-typed UpdatedAt is restored and confirmed', r.sheetState === 'restored' && g.sheet.rows[1][4] instanceof Date); }
 
 // ---- Fuel path is not changed by installing the patch
 { const names = (s) => [...s.matchAll(/^(?:function|var|const|let)\s+([A-Za-z0-9_]+)/gm)].map((m) => m[1]);

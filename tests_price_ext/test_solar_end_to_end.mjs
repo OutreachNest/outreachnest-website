@@ -29,11 +29,12 @@ function script(mode) {
     Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
-    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k === 'FUEL_API_SECRET' ? FUEL_SECRET : k === 'SOLAR_SIGNING_SECRET' ? 'TEST_SIGNING_'.repeat(3) : null) }) }, Logger: { log() {} } };
+    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k === 'FUEL_API_SECRET' ? FUEL_SECRET : k === 'SOLAR_SIGNING_SECRET' ? 'TEST_SIGNING_'.repeat(3) : null), setProperty() {}, deleteProperty() {}, getProperties: () => ({}) }) }, Logger: { log() {} } };
   let code = fs.readFileSync(root + 'Code.gs', 'utf8');
   const OLD_ROUTE = "body.action === 'solar-upsert' || body.action === 'solar-delete'";
   if (!code.includes(OLD_ROUTE)) throw new Error('doPost routing line moved');
   if (mode === 'v40') code = code.replace(OLD_ROUTE, "/^solar-(upsert|delete)(-v2)?$/.test(body.action)");
+  if (mode === 'v40') code = code.replace('var sRows  = readAllSolarRows_(sSheet);', "var sRows = params.solar === '2' ? readSolarRowsFull_(sSheet) : readAllSolarRows_(sSheet);");
   vm.createContext(c); vm.runInContext(code, c);
   if (mode !== 'old') vm.runInContext(fs.readFileSync(root + 'phase1b/apps_script_v40_solar.gs', 'utf8'), c);
   return { sheet, c };

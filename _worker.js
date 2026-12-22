@@ -1821,8 +1821,8 @@ async function svLookupPrev(env, v) {
 const SOLAR_SCHEMA = 2;   // must match SOLAR_SCHEMA_ in the Apps Script solar patch
 function svUpstreamCode(msg) {
   const m = String(msg || '');
-  const own = /^(duplicate_record|evidence_required|identity_conflict|unexpected_row_data|modified_row|cleanup_not_needed|signing_secret_missing|write_failed|readback_failed|write_not_verified|restore_failed|delete_failed|delete_unconfirmed)\b/.exec(m);
-  if (own) return ['upstream_' + own[1], /^(write|readback|restore|delete|signing)/.test(own[1]) ? 502 : 409];
+  const own = /^(duplicate_record|evidence_required|identity_conflict|unexpected_row_data|modified_row|cleanup_not_needed|signing_secret_missing|write_failed|readback_failed|write_not_verified|restore_failed|delete_failed|delete_unconfirmed|hold_unavailable|hold_not_cleared)\b/.exec(m);
+  if (own) return ['upstream_' + own[1], /^(write|readback|restore|delete|signing|hold)/.test(own[1]) ? 502 : 409];
   if (/busy|lock/i.test(m)) return ['upstream_busy', 503];
   if (/unauthori|secret|forbidden/i.test(m)) return ['upstream_unauthorized', 502];
   if (/tab .*not found|solar tab/i.test(m)) return ['upstream_sheet_unavailable', 502];
@@ -1890,12 +1890,14 @@ async function svHandleWrite(op, request, url, env) {
     const text = await shResp.text();
     try { shData = JSON.parse(text); } catch (pe) { shData = null; }
     if (!shData || typeof shData !== 'object') {
+      try { await env.LICENSE_KV.delete('solar_prices'); } catch (e2) {}
       await setIdem('failed', 'bad_response');
       const fin = await svAuditFinalize(env, auditKey, rec, 'rejected_upstream', 'bad_response');
       return svErr(502, 'upstream_bad_response', { auditFinalized: fin, ref: idemRef });
     }
   } catch (e) {
     const timedOut = !!e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+    try { await env.LICENSE_KV.delete('solar_prices'); } catch (e2) {}   // the write may have landed
     await setIdem('unknown', timedOut ? 'timeout_unknown' : 'upstream_unreachable');
     const fin = await svAuditFinalize(env, auditKey, rec, timedOut ? 'timeout_unknown' : 'upstream_unreachable', timedOut ? 'timeout' : 'network');
     return timedOut ? svErr(504, 'upstream_timeout', { retryable: true, auditFinalized: fin, ref: idemRef })
@@ -1919,8 +1921,8 @@ async function svHandleWrite(op, request, url, env) {
     }
     const [code, st] = svUpstreamCode(shData.error || shData.message);
     // The script's own diagnostics go to the audit record only, never to the client.
-    if (shData.originalError || shData.restoreError) rec.upstreamDetail = { cause: String(shData.cause || '').slice(0, 40), originalError: String(shData.originalError || '').slice(0, 200), restoreError: String(shData.restoreError || '').slice(0, 200), sheetRow: Number(shData.sheetRow) || null, quarantined: shData.quarantined === true };
-    const unsure = code === 'upstream_restore_failed' || code === 'upstream_delete_unconfirmed';   // the Sheet may have changed
+    if (shData.originalError || shData.restoreError) rec.upstreamDetail = { cause: String(shData.cause || '').slice(0, 40), originalError: String(shData.originalError || '').slice(0, 200), restoreError: String(shData.restoreError || '').slice(0, 200), sheetRow: Number(shData.sheetRow) || null, quarantined: shData.quarantined === true, sheetState: String(shData.sheetState || '').slice(0, 20) };
+    const unsure = code === 'upstream_restore_failed' || code === 'upstream_delete_unconfirmed' || code === 'upstream_hold_not_cleared';   // the Sheet may have changed
     if (unsure) { try { await env.LICENSE_KV.delete('solar_prices'); } catch (e) {} }
     await setIdem(unsure ? 'unknown' : 'failed', unsure ? code : 'rejected_upstream');
     const fin = await svAuditFinalize(env, auditKey, rec, unsure ? code.replace('upstream_', '') : 'rejected_upstream', 'rejected');
@@ -3545,7 +3547,7 @@ const __siteWorker = {
         // Step 1: Try Google Sheet via Apps Script (PRIMARY)
         if (SOLAR_SHEET_APPS_URL) {
           try {
-            const shResp = await fetch(SOLAR_SHEET_APPS_URL + '?type=solar', {
+            const shResp = await fetch(SOLAR_SHEET_APPS_URL + '?type=solar&solar=2', {   // solar=2 asks the patched script for evidence fields
               method: 'GET',
               signal: AbortSignal.timeout(8000)
             });
@@ -3569,7 +3571,9 @@ const __siteWorker = {
                 updatedAt: items.map(i => i.updatedAt).filter(Boolean).sort().pop() || ''
               };
               // Sync to KV
-              try { await env.LICENSE_KV.put('solar_prices', JSON.stringify(solarData), {expirationTtl: 86400}); } catch(eS){}
+              // The KV copy can outlive a rollback to a Worker that does not filter: no sheetRow, and no evidence for unverified rows.
+              const solarCopy = (i) => { if (!solarVerifiedRecord(i)) return { category:i.category, name:i.name, price:i.price, unit:i.unit, updatedAt:i.updatedAt }; const o = Object.assign({}, i); delete o.sheetRow; return o; };
+              try { await env.LICENSE_KV.put('solar_prices', JSON.stringify(Object.assign({}, solarData, { allItems: items.map(solarCopy) })), {expirationTtl: 86400}); } catch(eS){}
             }
           } catch(shErr) {}
         }

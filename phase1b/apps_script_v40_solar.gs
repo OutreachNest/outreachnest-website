@@ -1,11 +1,14 @@
 /**
- * OutreachNest Apps Script v40 (revision 3) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
+ * OutreachNest Apps Script v40 (revision 4) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
  * NOT DEPLOYED. Keep the current deployment version as rollback (deploy this as a NEW version of the SAME deployment).
  *
  * Owner steps in the live project (do NOT paste the repository Code.gs over it):
  *  0. Project Settings > Script properties: add SOLAR_SIGNING_SECRET, a NEW random value of 32+ characters. It must differ from FUEL_API_SECRET.
  *     Without it nothing can be saved as verified and no row reads as verified.
  *  1. Replace readAllSolarRows_ and handleSolarPost_ with everything below.
+ *  1b. In doGet, solar branch, replace   var sRows  = readAllSolarRows_(sSheet);   with:
+ *       var sRows = params.solar === '2' ? readSolarRowsFull_(sSheet) : readAllSolarRows_(sSheet);
+ *     Without this edit the new Worker receives no evidence fields and shows nothing as verified (fail-closed).
  *  2. In doPost, extend the one solar routing condition so it also matches 'solar-upsert-v2' and 'solar-delete-v2':
  *       if (/^solar-(upsert|delete)(-v2)?$/.test(body.action)) { return handleSolarPost_(body); }
  *     If step 2 is missed, v2 requests stop at the fuel path's date check and write nothing.
@@ -17,6 +20,11 @@
  *   modified      was signed or says "verified" but the signature does not match. Full update (re-verification) or cleanup delete only.
  *   incomplete    something in F–O, never signed. No update; cleanup delete only (or fix it in the Sheet).
  *   unverifiable  claims verification but SOLAR_SIGNING_SECRET is missing. No delete until the property is restored.
+ *
+ * Hold marker: before a full write the script records SOLAR_HOLD_<category|name> in Script Properties and removes it only after a
+ * confirmed save, confirmed restoration or confirmed quarantine. A held row is never reported as verified (status "unconfirmed").
+ * A complete, confirmed re-save of the record, or deleting it, releases a left-over hold.
+ * Delete actions without "-v2" (the Worker on main) can only delete legacy rows.
  *
  * Writes are NOT a transaction: Google Sheets has none. A write is read back and, on failure, the previous cells are put back.
  * If the script is stopped between those steps (time limit, outage), a row can stay partly written; its signature then fails.
@@ -85,7 +93,27 @@ function solarRowState_(r) {
   return (claims && solarCell_(r[14]) === solarHash_(r)) ? 'verified' : 'modified';
 }
 
+function solarHoldKey_(key) { return 'SOLAR_HOLD_' + key; }
+
+// All hold markers, or null when they cannot be read (callers then treat every row as held).
+function solarHolds_() {
+  try { return PropertiesService.getScriptProperties().getProperties(); } catch (e) { return null; }
+}
+
+function solarRelease_(key) {
+  try { PropertiesService.getScriptProperties().deleteProperty(solarHoldKey_(key)); return true; } catch (e) { return false; }
+}
+
+// Default reader: exactly the fields the production reader returns today, so a Worker that does not filter cannot publish evidence.
 function readAllSolarRows_(sheet) {
+  return readSolarRowsFull_(sheet).map(function (r) {
+    return { sheetRow: r.sheetRow, category: r.category, name: r.name, price: r.price, unit: r.unit, updatedAt: r.updatedAt };
+  });
+}
+
+// Full reader: the write handler, and doGet only for ?type=solar&solar=2.
+function readSolarRowsFull_(sheet) {
+  var holds = solarHolds_();
   var last = sheet.getLastRow();
   if (last < 2) return [];
   var ncol = Math.min(Math.max(sheet.getLastColumn(), 5), SOLAR_NCOL_);
@@ -97,6 +125,7 @@ function readAllSolarRows_(sheet) {
     if (!cat && !name) continue;
     var price = parseFloat(r[2]);
     var state = solarRowState_(r);
+    if (state === 'verified' && (!holds || holds[solarHoldKey_(solarKey_(cat, name))] !== undefined)) state = 'unconfirmed';
     var status = state === 'legacy' ? '' : state === 'verified' ? solarCell_(r[12]) : state;
     rows.push({
       sheetRow: i + 2, category: cat, name: name,
@@ -130,7 +159,7 @@ function handleSolarPost_(body) {
 
 function handleSolarWrite_(body) {
   var sheet = getSolarSheet_();
-  var rows = readAllSolarRows_(sheet);
+  var rows = readSolarRowsFull_(sheet);
   var isDelete = body.action === 'solar-delete' || body.action === 'solar-delete-v2';
   var cat = validSolarCategory_(body.category), name = validSolarName_(body.name);
   var key = solarKey_(cat, name);
@@ -150,6 +179,7 @@ function handleSolarWrite_(body) {
     var needsCleanup = state === 'modified' || state === 'incomplete';
     if (needsCleanup && !cleanup) return solarReply_({ ok: false, error: 'modified_row: this row is ' + state + '; only a cleanup delete removes it.' });
     if (!needsCleanup && cleanup) return solarReply_({ ok: false, error: 'cleanup_not_needed: this row is ' + state + '; use the normal delete.' });
+    if (state !== 'legacy' && body.action !== 'solar-delete-v2') return solarReply_({ ok: false, error: 'legacy_action: this row is ' + state + '; delete it after the new Worker is deployed.' });
     return solarDeleteRow_(sheet, old.sheetRow, cat, name, key);
   }
 
@@ -176,7 +206,24 @@ function handleSolarWrite_(body) {
     if ((old.brand || old.model) && solarKey_(old.brand, old.model) !== solarKey_(values[5], values[6]))
       return solarReply_({ ok: false, error: 'identity_conflict: same name but different brand/model.' });
   }
-  return solarWriteRow_(sheet, old ? old.sheetRow : null, values, full);
+  return full ? solarHeldWrite_(sheet, old ? old.sheetRow : null, values, key) : solarWriteRow_(sheet, old ? old.sheetRow : null, values, full).reply;
+}
+
+// A full write under a hold marker, which survives a failed restore or a killed execution.
+function solarHeldWrite_(sheet, oldRow, values, key) {
+  var wasHeld = false;
+  try {
+    var p = PropertiesService.getScriptProperties();
+    wasHeld = p.getProperty(solarHoldKey_(key)) !== null;
+    p.setProperty(solarHoldKey_(key), new Date().toISOString());
+  } catch (e) { return solarReply_({ ok: false, error: 'hold_unavailable: the safety marker could not be recorded; nothing was written.' }); }
+  var out = solarWriteRow_(sheet, oldRow, values, true);
+  // Putting back a row that was already held brings back unconfirmed cells, so that hold stays.
+  var release = out.state === 'saved' || out.state === 'quarantined' || (out.state === 'restored' && !wasHeld);
+  if (release && !solarRelease_(key) && out.state === 'saved') {
+    return solarReply_({ ok: false, error: 'hold_not_cleared: saved, but still marked unconfirmed. Save the record again.' });
+  }
+  return out.reply;
 }
 
 function solarRowIsBlank_(sheet, row) {
@@ -197,9 +244,9 @@ function solarWriteRow_(sheet, oldRow, values, full) {
       try {
         if (sheet.getLastRow() > lastBefore && solarRowIsBlank_(sheet, 2)) { sheet.deleteRow(2); SpreadsheetApp.flush(); }
       } catch (e2) {
-        return solarReply_({ ok: false, error: 'restore_failed: an empty row may be left at row 2.', cause: 'write_failed', originalError: String(e.message), restoreError: String(e2.message), sheetRow: 2, quarantined: false });
+        return { state: 'unknown', reply: solarReply_({ ok: false, error: 'restore_failed: an empty row may be left at row 2.', cause: 'write_failed', originalError: String(e.message), restoreError: String(e2.message), sheetRow: 2, quarantined: false, sheetState: 'unknown' }) };
       }
-      return solarReply_({ ok: false, error: 'write_failed: row could not be inserted.', originalError: String(e.message) });
+      return { state: 'restored', reply: solarReply_({ ok: false, error: 'write_failed: row could not be inserted.', originalError: String(e.message), sheetState: 'restored' }) };
     }
   }
 
@@ -225,23 +272,33 @@ function solarWriteRow_(sheet, oldRow, values, full) {
   }
 
   if (!cause) {
-    return solarReply_({ ok: true, action: oldRow ? 'solar-updated' : 'solar-inserted', sheetRow: sheetRow, evidence: full,
-      written: { category: String(saved[0]), name: String(saved[1]), price: parseFloat(saved[2]), unit: String(saved[3]), updatedAt: String(saved[4]) } });
+    return { state: 'saved', reply: solarReply_({ ok: true, action: oldRow ? 'solar-updated' : 'solar-inserted', sheetRow: sheetRow, evidence: full,
+      written: { category: String(saved[0]), name: String(saved[1]), price: parseFloat(saved[2]), unit: String(saved[3]), updatedAt: String(saved[4]) } }) };
   }
 
   var restoreError = solarRestore_(sheet, sheetRow, before, lastBefore);
   if (!restoreError) {
-    return solarReply_({ ok: false, error: cause + ': not saved; previous state restored.', originalError: original });
+    return { state: 'restored', reply: solarReply_({ ok: false, error: cause + ': not saved; previous state restored.', originalError: original, sheetState: 'restored' }) };
   }
-  // Restore failed. Best effort: remove the status and signature so the row cannot be published.
-  var quarantined = false;
+  var state = solarQuarantine_(sheet, sheetRow, values) ? 'quarantined' : 'unknown';
+  return { state: state, reply: solarReply_({ ok: false, error: 'restore_failed: check row ' + sheetRow + ' in the Sheet.', cause: cause, originalError: original, restoreError: restoreError, sheetRow: sheetRow, quarantined: state === 'quarantined', sheetState: state }) };
+}
+
+// Restore failed: clear Status and signature, independently, and only on the row that still carries this record's name.
+// True only when the flush succeeded AND reading back shows the row is no longer verified.
+function solarQuarantine_(sheet, sheetRow, values) {
+  function mine() {
+    var v = sheet.getRange(sheetRow, 1, 1, SOLAR_NCOL_).getValues()[0];
+    return solarKey_(v[0], v[1]) === solarKey_(values[0], values[1]) ? v : null;
+  }
+  try { if (!mine()) return false; } catch (e) { return false; }   // another row may have moved here: touch nothing
+  try { sheet.getRange(sheetRow, 13).setValue(''); } catch (e1) {}
+  try { sheet.getRange(sheetRow, 15).setValue(''); } catch (e2) {}
   try {
-    sheet.getRange(sheetRow, 13).setValue('');
-    sheet.getRange(sheetRow, 15).setValue('');
     SpreadsheetApp.flush();
-    quarantined = true;
-  } catch (e3) {}
-  return solarReply_({ ok: false, error: 'restore_failed: check row ' + sheetRow + ' in the Sheet.', cause: cause, originalError: original, restoreError: restoreError, sheetRow: sheetRow, quarantined: quarantined });
+    var now = mine();
+    return !!now && (solarCell_(now[12]) === '' || solarCell_(now[14]) === '');
+  } catch (e3) { return false; }
 }
 
 // Returns '' when the previous state is confirmed back, otherwise the reason. Success is judged by reading, not by the absence of an exception.
@@ -254,8 +311,9 @@ function solarRestore_(sheet, sheetRow, before, lastBefore) {
       range.setNumberFormats(before.formats);
       range.setValues([before.values[0].map(function (v, i) { return before.formulas[0][i] || v; })]);
     }
-    SpreadsheetApp.flush();
   } catch (e) { error = String(e.message); }
+  try { SpreadsheetApp.flush(); }
+  catch (e) { return error || String(e.message); }   // unflushed cells can read back correctly: never call that confirmed
   try {
     var restored;
     if (!before) restored = sheet.getLastRow() === lastBefore;
@@ -270,8 +328,10 @@ function solarRestore_(sheet, sheetRow, before, lastBefore) {
 
 function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
   var original = '';
-  try { sheet.deleteRow(sheetRow); SpreadsheetApp.flush(); }
+  try { sheet.deleteRow(sheetRow); }
   catch (e) { original = String(e.message); }
+  try { SpreadsheetApp.flush(); }
+  catch (e) { return solarReply_({ ok: false, error: 'delete_unconfirmed: check the Sheet.', originalError: original || String(e.message), restoreError: String(e.message) }); }
   if (original) {        // find out what really happened before answering
     try {
       var still = readAllSolarRows_(sheet).some(function (r) { return solarKey_(r.category, r.name) === key; });
@@ -280,5 +340,6 @@ function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
       return solarReply_({ ok: false, error: 'delete_unconfirmed: check the Sheet.', originalError: original, restoreError: String(e2.message) });
     }
   }
+  solarRelease_(key);
   return solarReply_({ ok: true, action: 'solar-deleted', category: cat, name: name, rowsDeleted: 1 });
 }

@@ -2651,6 +2651,16 @@ async function sadmSave(){
   }
 }
 
+// Display-only label for the admin delete list. Evidence-format records carry no `name`, so fall back to brand + model.
+// The delete button below still passes the record's own category and name exactly as before (identifier and delete semantics unchanged).
+function sadmLabel(i){
+  var n = (i && i.name != null) ? String(i.name).trim() : '';
+  if(n) return n;
+  var bm = [i && i.brand, i && i.model].filter(function(x){ return x != null && String(x).trim(); }).join(' ');
+  return bm || '(unnamed record)';
+}
+// A record can only be deleted through its `name` (the delete API identifies rows by category + name). No name = no delete id.
+function sadmHasDeleteId(i){ return !!(i && typeof i.name === 'string' && i.name.trim() !== ''); }
 function sadmBuildDelList(){
   var allItems = (SOLAR && SOLAR.allItems) ? SOLAR.allItems : [];
   // If no allItems, build from panels/inverters/batteries
@@ -2683,7 +2693,7 @@ function sadmBuildDelList(){
     grouped[cat].forEach(function(item){
       var row = document.createElement('div'); row.className = 'sadm-item-row';
       var left = document.createElement('div');
-      left.appendChild(span(String(item.name), 'color:#a3c4a8;font-weight:700'));
+      left.appendChild(span(sadmLabel(item), 'color:#a3c4a8;font-weight:700'));
       left.appendChild(document.createTextNode('  '));
       left.appendChild(span('Rs ' + Number(item.price||0).toLocaleString(), 'color:#f59e0b'));
       left.appendChild(document.createTextNode(' '));
@@ -2691,8 +2701,18 @@ function sadmBuildDelList(){
       var btn = document.createElement('button'); btn.type = 'button';
       btn.style.cssText = 'background:#3a1a1a;color:#f87171;border:none;padding:4px 10px;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer';
       btn.textContent = '🗑️ Delete';
-      btn.addEventListener('click', function(){ sadmDeleteItem(item.category, item.name); });
-      row.appendChild(left); row.appendChild(btn); box.appendChild(row);
+      if(sadmHasDeleteId(item)){
+        btn.addEventListener('click', function(){ sadmDeleteItem(item.category, item.name); });
+        row.appendChild(left); row.appendChild(btn);
+      } else {
+        // No delete identifier: never offered as deletable. The record is left untouched; no new identifier is invented.
+        btn.disabled = true; btn.setAttribute('aria-disabled', 'true'); btn.style.opacity = '.45'; btn.style.cursor = 'not-allowed';
+        btn.title = 'Not deletable \u2014 missing delete ID';
+        left.appendChild(document.createElement('br'));
+        left.appendChild(span('Not deletable \u2014 missing delete ID', 'color:#f59e0b;font-size:10px'));
+        row.appendChild(left); row.appendChild(btn);
+      }
+      box.appendChild(row);
     });
   });
 }

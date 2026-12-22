@@ -3412,6 +3412,54 @@ const __siteWorker = {
         };
         const solarNormItem = (i) => Object.assign({}, i, { updatedAt: solarIsoDay(i && i.updatedAt) });
 
+        // ── Public verified-only filter ─────────────────────────────────────────────
+        // The Sheet only carries Category|Name|Price|Unit|UpdatedAt, so every Sheet row is unverified until evidence fields exist. The public API must never publish
+        // unverified prices. This predicate mirrors the page's seClassify() (market.html SOLAR_EQ block) minus its display-only rules (14-day staleness, future-date
+        // rejection and the owner-set panel price band), so the Worker never hides a record the page would draw (verified OR stale). The page still re-classifies everything.
+        const SOLAR_ALIAS = { brand:['brand'], model:['model'], category:['category'], specs:['specs','specifications','specification'], price:['price'], unit:['unit'],
+          source:['source'], count:['sourcecount','sources'], date:['lastverified','verifiedon','verifieddate'], status:['verificationstatus','status'], verifier:['verifiedby','verifier'] };
+        const solarStr = (v) => (typeof v === 'string' || typeof v === 'number') ? String(v).trim() : '';
+        const solarKeyMap = (it) => { const m = {}; if (it && typeof it === 'object') Object.keys(it).forEach((k) => { m[String(k).toLowerCase().replace(/[^a-z0-9]/g, '')] = it[k]; }); return m; };
+        const solarField = (m, f) => { const a = SOLAR_ALIAS[f]; for (let i = 0; i < a.length; i++) { if (m[a[i]] !== undefined && m[a[i]] !== null) { const s = solarStr(m[a[i]]); if (s) return s; } } return ''; };
+        const solarVerifiedRecord = (it) => {
+          const m = solarKeyMap(it);
+          if (!/^(panel|inverter|batter)/i.test(solarField(m, 'category'))) return false;
+          for (const f of ['brand', 'model', 'specs', 'unit', 'source', 'verifier']) if (!solarField(m, f)) return false;
+          const c = solarField(m, 'count'); if (!/^\d+$/.test(c) || +c < 1) return false;
+          const d = /^(\d{4})-(\d{2})-(\d{2})$/.exec(solarField(m, 'date')); if (!d) return false;
+          const dt = new Date(Date.UTC(+d[1], +d[2] - 1, +d[3]));
+          if (dt.getUTCFullYear() !== +d[1] || dt.getUTCMonth() !== +d[2] - 1 || dt.getUTCDate() !== +d[3]) return false;
+          if (solarField(m, 'status').toLowerCase() !== 'verified') return false;
+          const ps = solarStr(m.price); if (!ps || !/^(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$/.test(ps)) return false;
+          const pn = parseFloat(ps.replace(/,/g, '')); return isFinite(pn) && pn > 0 && pn < 1e9;
+        };
+        // Full payload only for a VALID, UNEXPIRED verifier session (existing svVerifyToken: HMAC + expiry + account still configured). A cookie merely being present proves nothing.
+        const solarIsVerifierSession = async () => {
+          try {
+            const sfs = request.headers.get('Sec-Fetch-Site'); if (sfs && sfs !== 'same-origin') return false;
+            const cfg = svConfig(env); if (!cfg) return false;
+            return !!(await svVerifyToken(env, svGetCookie(request, SV_COOKIE), cfg.accounts));
+          } catch (eV) { return false; }
+        };
+        const solarPublicView = (d) => {
+          const items = (Array.isArray(d.allItems) ? d.allItems : []).filter(solarVerifiedRecord).map((i) => { const o = Object.assign({}, i); delete o.sheetRow; return o; });
+          const cat = (i) => solarField(solarKeyMap(i), 'category');   // same header aliasing the predicate used
+          // Evidence-format records identify themselves by brand + model, not by a 'name' column; keep the legacy array/group entries identifiable (never invented: both parts come from the record itself).
+          const nm = (i) => solarStr(i.name) || [solarField(solarKeyMap(i), 'brand'), solarField(solarKeyMap(i), 'model')].filter(Boolean).join(' ');
+          const cut = (i) => ({ name: nm(i), price: i.price, unit: i.unit, category: i.category, updatedAt: i.updatedAt });
+          const groups = {};
+          items.forEach((i) => { const c = cat(i) || 'Other'; (groups[c] = groups[c] || []).push({ name: nm(i), price: i.price, unit: i.unit, updatedAt: i.updatedAt }); });
+          return Object.assign({}, d, {
+            panels:    items.filter((i) => /panel/i.test(cat(i))).map(cut),
+            inverters: items.filter((i) => /inverter/i.test(cat(i))).map(cut),
+            batteries: items.filter((i) => /batter/i.test(cat(i))).map(cut),
+            others:    items.filter((i) => !(/panel|inverter|batter/i.test(cat(i)))).map(cut),
+            allItems:  items,
+            groups:    groups,
+            updatedAt: items.map((i) => i.updatedAt).filter(Boolean).sort().pop() || ''
+          });
+        };
+
         let solarData = null;
 
         // Step 1: Try Google Sheet via Apps Script (PRIMARY)
@@ -3467,6 +3515,9 @@ const __siteWorker = {
 
         // Step 3: nothing available — say so (no invented prices)
         if (!solarData) solarData = SOLAR_UNAVAILABLE;
+
+        // Public callers get verified records only; a valid verifier session keeps the full payload (the admin editor lists/deletes unverified rows).
+        if (solarData !== SOLAR_UNAVAILABLE && !(await solarIsVerifierSession())) solarData = solarPublicView(solarData);
 
         return new Response(JSON.stringify(solarData), {
           status: 200,

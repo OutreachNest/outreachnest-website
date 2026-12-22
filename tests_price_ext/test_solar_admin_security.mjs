@@ -282,13 +282,16 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   const mkKv = async () => { const k = new FakeKV(); await k.put('solar_prices', JSON.stringify(solarRec)); await k.put('fuel_rates', JSON.stringify({ petrol: 313, diesel: 328, ldo: 193.61, kerosene: 241.41, lpg: 211.96, effective: '2026-12-12' })); return k; };
   const ref = { headers: { Referer: ORIGIN + '/market' } };
   mode.lookup = 'fail';                                          // Apps Script unreachable: GET /api/solar must fall back to KV exactly as before
+  const gA = await fresh(); mode.lookup = 'fail';                // 21 Dec 2026: a valid verifier session is needed for the unfiltered payload (fresh() resets mode.lookup, so it is set again)
+  const refV = { headers: { Referer: ORIGIN + '/market', Cookie: gA.admin } };
   { // 18 Dec 2026 (intentional): the kv-cache response additionally carries allItems (+ contract 2). EVERY field 7cf416f served must be unchanged (deep-equal, nothing exempt), and nothing else may be added.
-    const o = await j(await W(OLD, '/api/solar', ref, mkEnv(kvSync(solarRec)))), n = await j(await W(NEW, '/api/solar', ref, mkEnv(kvSync(solarRec))));
+    // 21 Dec 2026 (intentional): since the public /api/solar is verified-only, this unfiltered comparison is made WITH a valid verifier session; the public (cookie-less) view is asserted in test_solar_public_filter.mjs.
+    const o = await j(await W(OLD, '/api/solar', ref, mkEnv(kvSync(solarRec)))), n = await j(await W(NEW, '/api/solar', refV, mkEnv(kvSync(solarRec))));
     const added = Object.keys(n.b).filter(k => !(k in o.b)).sort().join(',');
     t('G1 GET /api/solar (kv-cache path): every field served by 7cf416f is deep-equal; the only added fields are allItems and contract', o.s === n.s && Object.keys(o.b).length > 0 && Object.keys(o.b).every(k => JSON.stringify(o.b[k]) === JSON.stringify(n.b[k])) && added === 'allItems,contract' && n.b.contract === 2 && n.b.allItems.length === o.b.panels.length + o.b.inverters.length + o.b.batteries.length); }
   function kvSync(rec) { const k = new FakeKV(); k.m.set('solar_prices', JSON.stringify(rec)); return k; }
   t('G1 GET /api/solar without Referer -> 403, identical to 7cf416f', await sameBody('/api/solar', {}, () => mkEnv(kvSync(solarRec))));
-  const g1 = await j(await W(NEW, '/api/solar', ref, mkEnv(kvSync(solarRec)))); t('G1 response keys/types: panels, inverters, batteries, source kv-cache, savedAt, updatedAt, plus allItems/contract added 18 Dec 2026', g1.s === 200 && g1.b.source === 'kv-cache' && Array.isArray(g1.b.panels) && Array.isArray(g1.b.allItems) && 'savedAt' in g1.b && 'updatedAt' in g1.b);
+  const g1 = await j(await W(NEW, '/api/solar', refV, mkEnv(kvSync(solarRec)))); t('G1 response keys/types: panels, inverters, batteries, source kv-cache, savedAt, updatedAt, plus allItems/contract added 18 Dec 2026', g1.s === 200 && g1.b.source === 'kv-cache' && Array.isArray(g1.b.panels) && Array.isArray(g1.b.allItems) && 'savedAt' in g1.b && 'updatedAt' in g1.b);
   mode.lookup = 'ok';
   for (const p of ['/api/fuel', '/api/fuel-history', '/api/brent', '/robots.txt', '/api/psx-status']) t(`G3 ${p} identical to 7cf416f`, await sameBody(p, ref, () => mkEnv(kvSync(solarRec), { APPS_SCRIPT_URL: '' })));
   { // 21 Dec 2026 (intentional): /api/lpg-consumer adds exactly policy + status, and its empty-state `message` no longer asserts the policy as fact (hedged, unverified). Every other field is deep-equal.

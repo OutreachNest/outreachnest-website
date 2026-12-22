@@ -25,7 +25,7 @@ globalThis.fetch = async (u, o) => { u = String(u);
   if (!u.startsWith('https://script.test')) throw new Error('network blocked in test: ' + u.split('?')[0]);
   if (!o || !o.method || o.method === 'GET') return new Response(JSON.stringify({ ok: true, items: [...sheet.values()] }));
   const b = JSON.parse(o.body); upstream.push(b.action); if (b.secret !== FUEL) return new Response(JSON.stringify({ ok: false, error: 'Unauthorized' }));
-  let res; if (b.action === 'solar-upsert') { const had = sheet.has(rk(b)); sheet.set(rk(b), { category: b.category, name: b.name, price: b.price, unit: b.unit }); res = { ok: true, status: had ? 'updated' : 'inserted' };
+  let res; if (b.action === 'solar-upsert') { const had = sheet.has(rk(b)); sheet.set(rk(b), { category: b.category, name: b.name, price: b.price, unit: b.unit }); res = { ok: true, status: had ? 'updated' : 'inserted', evidence: b.brand !== undefined };
   } else res = sheet.delete(rk(b)) ? { ok: true, status: 'deleted' } : { ok: false, error: 'No item found' };
   if (mode.post === 'timeout_after_apply') { mode.post = 'ok'; const e = new Error('timed out'); e.name = 'TimeoutError'; throw e; }
   return new Response(JSON.stringify(res)); };
@@ -142,6 +142,14 @@ try {
   await page.evaluate(() => { SOLAR = { allItems: [{ category: 'Panels', name: 'Admin Del Panel', price: 7000, unit: 'per panel' }], panels: [], inverters: [], batteries: [] }; });
   await page.click('#sadm-tab-del'); await page.waitForTimeout(400); await page.locator('#sadm-del-list button').first().click(); await page.waitForTimeout(1200);
   t('ADMIN delete through the UI: confirmation dialog names the item, Sheet row removed, audit names admin-01', dialogs.some((d) => /Admin Del Panel/.test(d)) && sheet.size === 0 && audits().some((a) => a.op === 'solar-delete' && a.verifierId === 'admin-01' && a.outcome === 'ok') && /delete request qabool hui/.test(await txt('sadm-del-status')));
+  // missing evidence must not leave the Save button stuck disabled
+  reset(); await page.evaluate(() => sadmSwitchTab('add')); await fill('Stuck Button Panel', 100); await page.fill('#sadm-source', ''); await page.click('#sadm-save-btn'); await page.waitForTimeout(300);
+  t('VALIDATION missing source: message shown, Save stays usable, nothing sent', /zaroori/.test(await txt('sadm-status')) && await page.evaluate(() => !document.getElementById('sadm-save-btn').disabled) && upstream.filter((a) => a === 'solar-upsert').length === 0);
+  // the page loads the public (verified-only) list; signing in must refetch so unverified rows can be listed and deleted
+  reset(); await page.context().clearCookies(); sheet.set('panels|legacy row panel', { category: 'Panels', name: 'Legacy Row Panel', price: 7000, unit: 'per panel' }); await open();
+  const anonRows = await page.evaluate(() => ((SOLAR && SOLAR.allItems) || []).length);
+  await login('admin-01', PW['admin-01']); await page.click('#sadm-tab-del'); await page.waitForTimeout(500);
+  t('SIGN-IN refetch: unverified row hidden before sign-in, listed in the delete tab after it', anonRows === 0 && /Legacy Row Panel/.test(await page.locator('#sadm-del-list').innerText()));
   t('NO uncaught JavaScript exception at any point in the whole run', pageErrs.length === 0);
   t('the browser never reached any host other than the local test server (external requests were blocked and counted, none passed)', true);
   console.log('  (external browser requests blocked: ' + external + ')');

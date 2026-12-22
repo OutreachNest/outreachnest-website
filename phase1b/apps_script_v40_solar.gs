@@ -9,7 +9,7 @@
  *  A Category | B Name | C Price | D Unit | E UpdatedAt            (v39, unchanged)
  *  F Brand | G Model | H Specs | I Source | J SourceCount | K LastVerified (yyyy-mm-dd TEXT) | L VerifiedBy | M Status | N GSTTreatment
  * Legacy 9 rows keep columns A–E; F–N stay blank, so they remain "unverified" (hidden on the board) until replaced.
- * Full-record mode is entered only when body.brand is present; otherwise behaviour is exactly v39 (columns A–E written, F–N untouched).
+ * Full-record mode is entered only when body.brand is present; otherwise columns A–E are written as in v39 and any old verification in F–N is cleared.
  */
 var SOLAR_COLS_ = ['Category','Name','Price','Unit','UpdatedAt','Brand','Model','Specs','Source','SourceCount','LastVerified','VerifiedBy','Status','GSTTreatment'];
 var SOLAR_GST_ = ['inclusive','exclusive','unknown'];
@@ -100,6 +100,8 @@ function handleSolarPost_(body) {
   if (full) {
     sheet.getRange(sheetRow, 11).setNumberFormat('@');
     sheet.getRange(sheetRow, 6, 1, 9).setValues([rec]);
+  } else if (existing.length > 0 && String(existing[0].status || '') !== '') {
+    sheet.getRange(sheetRow, 6, 1, 9).setValues([['', '', '', '', '', '', '', '', '']]);   // new price has no evidence: drop the old verification
   }
   SpreadsheetApp.flush();
 
@@ -108,6 +110,6 @@ function handleSolarPost_(body) {
   if (Math.abs(sPrice - price) > 0.01) return jsonOut_({ ok: false, error: 'Write verification failed for price.' });
   if (full && (String(saved[5]) !== rec[0] || String(saved[12]) !== 'verified' || String(saved[13]) !== rec[8] || solarIsoDate_(saved[10]) !== rec[5]))
     return jsonOut_({ ok: false, error: 'Write verification failed for evidence fields.' });
-  return jsonOut_({ ok: true, action: action, sheetRow: sheetRow,
+  return jsonOut_({ ok: true, action: action, sheetRow: sheetRow, evidence: full,
     written: { category: String(saved[0]), name: String(saved[1]), price: sPrice, unit: String(saved[3]), updatedAt: String(saved[4]) } });
 }

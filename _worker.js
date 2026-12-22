@@ -1906,6 +1906,15 @@ async function svHandleWrite(op, request, url, env) {
     return svErr(st, code, { retryable: code === 'upstream_busy', auditFinalized: fin, ref: idemRef });
   }
 
+  // An Apps Script without the v40 solar patch answers ok but drops the evidence fields: never report that as a verified save.
+  if (op === 'solar-upsert' && v.brand && shData.evidence !== true) {
+    let invalidated = true;
+    try { await env.LICENSE_KV.delete('solar_prices'); } catch (e) { invalidated = false; }
+    await setIdem('failed', 'evidence_not_saved');
+    const fin = await svAuditFinalize(env, auditKey, rec, 'evidence_not_saved', 'ok_without_evidence');
+    return svErr(502, 'upstream_evidence_not_saved', { retryable: false, cacheInvalidated: invalidated, auditFinalized: fin, ref: idemRef });
+  }
+
   // Write applied: invalidate the Worker cache (existing key, same call as before), then finalise the audit.
   let cacheInvalidated = true;
   try { await env.LICENSE_KV.delete('solar_prices'); } catch (e) { cacheInvalidated = false; }
@@ -3473,6 +3482,7 @@ const __siteWorker = {
           const d = /^(\d{4})-(\d{2})-(\d{2})$/.exec(solarField(m, 'date')); if (!d) return false;
           const dt = new Date(Date.UTC(+d[1], +d[2] - 1, +d[3]));
           if (dt.getUTCFullYear() !== +d[1] || dt.getUTCMonth() !== +d[2] - 1 || dt.getUTCDate() !== +d[3]) return false;
+          if (dt.getTime() > Date.now() + 5 * 3600000) return false;   // future date (PKT) is not a verification
           if (solarField(m, 'status').toLowerCase() !== 'verified') return false;
           const ps = solarStr(m.price); if (!ps || !/^(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$/.test(ps)) return false;
           const pn = parseFloat(ps.replace(/,/g, '')); return isFinite(pn) && pn > 0 && pn < 1e9;

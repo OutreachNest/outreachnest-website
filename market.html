@@ -2475,7 +2475,7 @@ async function fadmSave(){
         </div>
         <button onclick="sadmSave()" id="sadm-save-btn" class="fadm-btn" style="background:#3a2d10;color:#f59e0b">💾 Save to Sheet</button>
         <div id="sadm-status" style="margin-top:10px;font-size:12px;text-align:center"></div>
-        <a href="https://docs.google.com/spreadsheets/d/19YkxmNTe3xK3wgCL3g5YFTUV3nPy1dfw5ptdm-0bxNA/edit" target="_blank" rel="noopener" class="fadm-btn" style="display:block;margin-top:10px;text-align:center;text-decoration:none;background:#0f3460;color:#60a5fa;padding:12px;border-radius:10px;font-size:14px;font-weight:700;">📊 Open Solar Sheet</a>
+        <a href="https://docs.google.com/spreadsheets/d/15Qzjr9tgA5gYz3QnHBuhEJPp9VGyu6hgNaG1pV7m2fk/edit" target="_blank" rel="noopener" class="fadm-btn" style="display:block;margin-top:10px;text-align:center;text-decoration:none;background:#0f3460;color:#60a5fa;padding:12px;border-radius:10px;font-size:14px;font-weight:700;">📊 Open Solar Sheet</a>
       </div>
 
       <!-- TAB: DELETE -->
@@ -2513,6 +2513,8 @@ function sadmShowSignedIn(info){
     var canDel = (info.permissions||[]).indexOf('solar:delete') >= 0;
     document.getElementById('sadm-tab-del').style.display = canDel ? '' : 'none';
     sadmSwitchTab('add');
+    // The public /api/solar carries verified records only; a signed-in verifier gets every row, so refetch for the delete list.
+    sadmReloadSolar().then(function(){ var p=document.getElementById('sadm-panel-del'); if(p && p.style.display!=='none') sadmBuildDelList(); });
   }
 }
 function sadmMsg(code, status){
@@ -2539,6 +2541,7 @@ function sadmMsg(code, status){
     bad_name:'Item name theek nahi (2-100 characters; sirf huroof, hindsay, space aur . , - _ / + ( ) & % # \' ; shuru mein = + - @ nahi).',
     bad_price:'Price 1 se 10,000,000 ke darmiyan, ziyada se ziyada 2 decimal.',
     bad_brand:'Brand theek nahi (1-50 characters).', bad_model:'Model theek nahi (1-80 characters).', bad_specs:'Specs theek nahi (1-120 characters).', bad_source:'Source theek nahi (1-160 characters; shuru mein = + - @ nahi).',
+    upstream_evidence_not_saved:'Sirf price save hua, verification fields save NAHI hue (Apps Script update nahi hua). Record verified nahi hai.',
     bad_source_count:'Sources 1 se 5 ke darmiyan hon.', bad_last_verified:'Verified-on date theek nahi.', future_last_verified:'Verified-on date aane wali tareekh nahi ho sakti.', stale_last_verified:'Verified-on date 14 din se purani hai — taza verification chahiye.', bad_status:'Sirf verified record save ho sakta hai.', bad_gst_treatment:'GST treatment inclusive, exclusive ya unknown chunein.'
   };
   return m[code] || ('Request fail hui (' + (code || status) + ')');
@@ -2648,14 +2651,13 @@ async function sadmSave(){
   if(!name){ st.style.color='#f87171'; st.textContent='⚠️ Item name zaroori hai'; return; }
   if(!isFinite(price) || price < 1){ st.style.color='#f87171'; st.textContent='⚠️ Price zaroori hai (1 se zyada)'; return; }
 
-  var btn = document.getElementById('sadm-save-btn');
-  sadmBusy = true; btn.textContent='Saving…'; btn.disabled=true;
-  st.style.color='#facc15'; st.textContent='⏳ Google Sheet mein save ho raha hai...';
   var brand=document.getElementById('sadm-brand').value.trim(), model=document.getElementById('sadm-model').value.trim(), specs=document.getElementById('sadm-specs').value.trim();
   var source=document.getElementById('sadm-source').value.trim(), sdate=document.getElementById('sadm-date').value, gst=document.getElementById('sadm-gst').value;
   var srcCount=Number(document.getElementById('sadm-srccount').value);
   if(!brand||!model||!specs||!source||!sdate||!gst){ st.style.color='#f87171'; st.textContent='⚠️ Brand, model, specs, source, date aur GST zaroori hain (verified record ke liye)'; return; }
   var btn = document.getElementById('sadm-save-btn');
+  sadmBusy = true; btn.textContent='Saving…'; btn.disabled=true;
+  st.style.color='#facc15'; st.textContent='⏳ Google Sheet mein save ho raha hai...';
   var body = { category: cat, name: name, price: price, unit: unit, brand: brand, model: model, specs: specs, source: source, sourceCount: srcCount, lastVerified: sdate, status: 'verified', gstTreatment: gst };
   var kk = sadmKeyFor('/api/solar-update', body);
   var keepDisabled = false;

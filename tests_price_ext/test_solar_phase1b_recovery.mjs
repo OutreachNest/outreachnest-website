@@ -73,7 +73,7 @@ for (const [label, faults, want] of [
   const r = up(g, { ...full, price: 555 });
   t('update, ' + label + ' -> ' + want + ', row restored', !r.ok && code(r) === want && snap(g) === before && row(g).status === 'verified');
 }
-{ const g = seeded(), before = snap(g); g.sheet.faults = { read: { n: 1, skip: 4 } };   // reads before the read-back: rows, state cells, snapshot, pre-write check
+{ const g = seeded(), before = snap(g); g.sheet.faults = { read: { n: 1, skip: 5 } };   // reads before the read-back: rows, state cells, snapshot, pre-write check
   const r = up(g, { ...full, price: 555 }); t('update, read-back throws -> readback_failed, row restored', code(r) === 'readback_failed' && snap(g) === before); }
 { const g = seeded(), before = snap(g); g.sheet.faults = { read: { n: 1, skip: 2 } };
   const r = up(g, { ...full, price: 555 }); t('update, snapshot read throws -> nothing written', !r.ok && snap(g) === before); }
@@ -89,7 +89,7 @@ for (const [label, faults, want] of [
 for (const [label, faults, want] of [
   ['insert throws', { insert: F() }, 'write_failed'], ['insert throws after adding the row', { insert: F(1, { after: true }) }, 'write_failed'],
   ['write throws half-way', { write: F(1, { partial: 4 }) }, 'write_failed'], ['write silently dropped', { write: F(1, { silent: true }) }, 'write_not_verified'],
-  ['read-back throws', { read: { n: 1, skip: 2 } }, 'readback_failed'], ['flush throws after write', { flush: { n: 1, skip: 1 } }, 'write_failed'],
+  ['read-back throws', { read: { n: 1, skip: 3 } }, 'readback_failed'], ['flush throws after write', { flush: { n: 1, skip: 1 } }, 'write_failed'],
 ]) {
   const g = script(), before = snap(g); g.sheet.faults = faults; const r = up(g, full);
   t('insert, ' + label + ' -> ' + want + ', no row left', !r.ok && code(r) === want && snap(g) === before);
@@ -206,7 +206,7 @@ const verified = (g) => g.read().filter((r) => r.status === 'verified').map((r) 
   const n = await worker(NEW); const d = await n.write('/api/solar-delete', id);
   t('R3-1 new Worker deletes a verified row normally', d.s === 200 && !row(GS)); }
 // ---- R3-2. failed restore
-{ const g = seeded(); g.sheet.faults = { read: { n: 1, skip: 4 }, write: { n: 1, skip: 1 }, setValue: { n: 2 } };   // write lands, read-back fails, restore fails, both clears fail
+{ const g = seeded(); g.sheet.faults = { read: { n: 1, skip: 5 }, write: { n: 1, skip: 1 }, setValue: { n: 2 } };   // write lands, read-back fails, restore fails, both clears fail
   const r = up(g, { ...full, price: 555 });
   t('R3-2 new values + valid signature survive in the Sheet, but are NOT served as verified', g.sheet.rows[1][2] === 555 && !verified(g).includes(555));
   t('R3-2 reply is not ok and says the state is unknown', r.ok === false && code(r) === 'restore_failed' && r.sheetState === 'unknown' && holds(g).length === 1);
@@ -501,4 +501,26 @@ const onCall = (g, match, fn) => { const real = g.sheet.getRange.bind(g.sheet); 
   t('R9 ...an old hold under the old key blocks nothing: saving again verifies', up(g, { ...full, name: 'ZZ|PIPE' }).ok === true && st('ZZ|PIPE') === 'verified');
   vm.runInContext('solarPruneRegistry()', g.c);
   t('R9 ...pruning removes the old-format entries and keeps the current ones', g.props['SOLAR_HOLD_panels|zz|pipe'] === undefined && g.props['SOLAR_REC_panels|zz|pipe'] === undefined && st('ZZ|PIPE') === 'verified' && st('ZZ-TEST') === 'verified'); }
+// ---- R10: no change at all to a row that moved; a registry entry that cannot be put back is reported
+{ const g = seeded(); const other = ['Panels', 'Hand Added', 1, 'per panel', '3 Dec 2026']; let moved = false; const formatted = [];
+  const real = g.sheet.getRange.bind(g.sheet);
+  g.sheet.getRange = (...a) => { const x = real(...a), gf = x.getNumberFormats, sf = x.setNumberFormat, sfs = x.setNumberFormats;
+    x.getNumberFormats = () => { const out = gf(); if (!moved && a[3] > 1) { moved = true; g.sheet.rows.splice(1, 0, other.slice()); } return out; };   // right after the snapshot
+    x.setNumberFormat = (v) => { if (moved) formatted.push(a[0]); return sf(v); }; x.setNumberFormats = (v) => { if (moved) formatted.push(a[0]); return sfs(v); }; return x; };
+  const r = up(g, { ...full, price: 999 });
+  t('R10 row moved after the snapshot: no format or value change at all', !r.ok && r.recoveryRequired === true && moved && formatted.length === 0 && JSON.stringify(g.sheet.rows[1]) === JSON.stringify(other)); }
+const moveOnUnregister = (g) => { const real = g.c.PropertiesService.getScriptProperties(); let done = false;
+  g.c.PropertiesService = { getScriptProperties: () => Object.assign({}, real, { deleteProperty: (k) => { real.deleteProperty(k); if (!done && k.startsWith('SOLAR_REC_')) { done = true; g.sheet.rows.splice(1, 0, ['Panels', 'Hand Added', 1, 'per panel', '3 Dec 2026']); } } }) }; };
+{ const g = seeded(); moveOnUnregister(g); g.sheet.faults = { setProp: { n: 1 } }; const r = del(g); g.sheet.faults = {};
+  t('R10 delete: row moved and registry restore fails -> reported, not swallowed', !r.ok && code(r) === 'record_not_registered' && r.cause === 'row_moved' && r.registryRestored === false && !!r.restoreError);
+  t('R10 ...the row is kept, not verified, and a re-save recovers it', row(g).status === 'superseded' && up(g, full).ok === true && row(g).status === 'verified'); }
+{ const g = seeded(); g.sheet.faults = { delete: { n: 1 }, setProp: { n: 1 } }; const r = del(g); g.sheet.faults = {};
+  t('R10 delete fails and registry restore fails -> reported with both errors', !r.ok && code(r) === 'record_not_registered' && r.cause === 'delete_failed' && /delete failed/.test(r.originalError) && /property write failed/.test(r.restoreError) && row(g).status === 'superseded'); }
+{ const g = seeded(), before = snap(g); const real = g.c.PropertiesService.getScriptProperties();
+  g.c.PropertiesService = { getScriptProperties: () => Object.assign({}, real, { getProperty: (k) => { if (k.startsWith('SOLAR_REC_')) throw new Error('property read failed'); return real.getProperty(k); } }) };
+  const r = del(g); g.c.PropertiesService = { getScriptProperties: () => real };
+  t('R10 delete is refused, changing nothing, when the registry entry cannot be read', !r.ok && code(r) === 'record_not_removed' && snap(g) === before && row(g).status === 'verified'); }
+{ const w = await worker(NEW); GS = seeded(); GS.sheet.faults = { delete: { n: 1 }, setProp: { n: 1 } };
+  const r = await w.write('/api/solar-delete', id); GS.sheet.faults = {};
+  t('R10 the Worker reports it as not registered, not as a plain delete failure', r.b.ok !== true && r.b.error === 'upstream_record_not_registered'); }
 summary('solar recovery and compatibility');

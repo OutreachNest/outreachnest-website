@@ -44,6 +44,9 @@ Stop all Solar editing until step 7 is done.
 ## Hand edits are not locked out
 `LockService` only makes script executions wait for each other. It does not block a person, or another tool, editing the spreadsheet, and Apps Script offers no transaction or compare-and-write. The script looks at a row immediately before writing, restoring or deleting it; an edit landing between that look and the change is not detected. The only safeguard for that instant is the operating rule: do not edit the "Solar Prices" tab while the editor is in use. Limiting who can edit the spreadsheet helps; sheet protection cannot exclude the owner.
 
+## A delete that does not happen
+The registry entry is cleared before the row is deleted. If the delete then does not happen and the entry cannot be put back, the reply is `record_not_registered`: the row is still there and is not public. Save the record again.
+
 ## Registry keys from earlier revisions
 Revision 9 changed how the `SOLAR_REC_` / `SOLAR_HOLD_` key is built. No revision was installed in production, so no migration is expected. Confirm this in the inspection below: there must be no property name starting with `SOLAR_`.
 If a project did run revision 8 or earlier: names without `|` or `\`, already in normal Unicode form and without invisible characters, keep the same key. For any other name the old entries are ignored, so the row is not public (`superseded`) until saved again; `solarPruneRegistry` removes the old entries.

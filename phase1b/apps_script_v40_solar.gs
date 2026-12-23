@@ -1,5 +1,5 @@
 /**
- * OutreachNest Apps Script v40 (revision 10) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
+ * OutreachNest Apps Script v40 (revision 11) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
  * NOT DEPLOYED. Keep the current deployment version as rollback (deploy this as a NEW version of the SAME deployment).
  *
  * Owner steps in the live project (do NOT paste the repository Code.gs over it):
@@ -339,10 +339,12 @@ function solarWriteRow_(sheet, oldRow, values, full) {
   var cause = '', original = '', saved = null;
   try {
     var range = sheet.getRange(sheetRow, 1, 1, width);
+    // Each Sheet call is separate and hand edits are not locked out: check the row before the first change to it (formats)...
+    if (!solarOwnsRow_(sheet, sheetRow, values, !!oldRow)) throw new Error('row_moved: the Sheet changed before the write.');
     if (full) {   // text columns stay text, so Sheets cannot turn a date or a spec such as 1/2 into something else
       [2, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15].forEach(function (c) { sheet.getRange(sheetRow, c).setNumberFormat('@'); });
     }
-    // Each Sheet call is separate and hand edits are not locked out: look at the row again immediately before writing it.
+    // ...and again immediately before the values are written.
     if (!solarOwnsRow_(sheet, sheetRow, values, !!oldRow)) throw new Error('row_moved: the Sheet changed before the write.');
     range.setValues([values]);        // one call for price and evidence
     SpreadsheetApp.flush();
@@ -460,13 +462,25 @@ function solarRestore_(sheet, sheetRow, before, lastBefore) {
 function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
   var original = '';
   var registered = null;
-  try { registered = solarProps_().getProperty(solarRecKey_(key)); } catch (e) {}
+  // Without the current entry it could not be put back if the delete did not happen.
+  try { registered = solarProps_().getProperty(solarRecKey_(key)); }
+  catch (e) { return solarReply_({ ok: false, error: 'record_not_removed: the safety record could not be read; nothing was deleted.' }); }
+  // Puts the entry back after a delete that did not happen. Returns null, or the reply that says it could not be done.
+  function reRegister(cause, original) {
+    if (!registered) return null;
+    try { solarProps_().setProperty(solarRecKey_(key), registered); return null; }
+    catch (e) {
+      return solarReply_({ ok: false, error: 'record_not_registered: the row was not removed, and its safety record could not be put back, so it is not public. Save the record again.',
+        cause: cause, originalError: original || cause, restoreError: String(e.message), registryRestored: false });
+    }
+  }
   if (!solarUnregister_(key)) return solarReply_({ ok: false, error: 'record_not_removed: the safety record could not be cleared; nothing was deleted.' });
   // Looked at last, with no property call in between: never delete whatever moved into this position.
   var at = null;
   try { at = sheet.getRange(sheetRow, 1, 1, 2).getValues()[0]; } catch (e) {}
   if (!at || solarKey_(at[0], at[1]) !== key) {
-    if (registered) { try { solarProps_().setProperty(solarRecKey_(key), registered); } catch (e4) {} }
+    var lost = reRegister('row_moved', '');
+    if (lost) return lost;
     return solarReply_({ ok: false, error: 'row_moved: the Sheet changed while deleting; nothing was removed.' });
   }
   try { sheet.deleteRow(sheetRow); }
@@ -477,7 +491,8 @@ function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
     try {
       var still = readAllSolarRows_(sheet).some(function (r) { return solarKey_(r.category, r.name) === key; });
       if (still) {   // the row is intact: register it again, or it stays unverified until re-saved
-        if (registered) { try { solarProps_().setProperty(solarRecKey_(key), registered); } catch (e3) {} }
+        var unrestored = reRegister('delete_failed', original);
+        if (unrestored) return unrestored;
         return solarReply_({ ok: false, error: 'delete_failed: the row was not removed.', originalError: original });
       }
     } catch (e2) {

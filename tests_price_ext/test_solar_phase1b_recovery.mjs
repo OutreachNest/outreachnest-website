@@ -463,8 +463,9 @@ for (const [label, fn] of [
 { const g = script(); const key = (c, n) => vm.runInContext(`solarKey_(${JSON.stringify(c)}, ${JSON.stringify(n)})`, g.c);
   t('R8 "|" cannot make two identities collide', key('a|b', 'c') !== key('a', 'b|c') && key('a\\', '|b') !== key('a\\|', 'b'));
   t('R8 look-alike spellings are one identity', key('Panels', 'Longi  550W') === key(' panels ', 'longi 550w\u200b') && key('Panels', '\uff2congi 550W') === key('Panels', 'longi\u00a0550w') && key('Panels', 'Cafe\u0301') === key('Panels', 'Caf\u00e9')); }
-{ const g = seeded(); g.sheet.faults = { getProps: { n: 99 } }; const rows = vm.runInContext('readAllSolarRows_(SHEET)', Object.assign(g.c, { SHEET: g.sheet }));
-  g.sheet.faults = {}; t('R8 legacy six-field read does not depend on Script Properties', rows.length === g.sheet.rows.length - 1 && Object.keys(rows[0]).join() === 'sheetRow,category,name,price,unit,updatedAt'); }
+{ const g = seeded(); g.c.PropertiesService = { getScriptProperties: () => { throw new Error('properties service down'); } };
+  let rows = []; try { rows = vm.runInContext('readAllSolarRows_(SHEET)', Object.assign(g.c, { SHEET: g.sheet })); } catch (e) {}
+  t('R8 legacy six-field read does not depend on Script Properties', rows.length === g.sheet.rows.length - 1 && Object.keys(rows[0] || {}).join() === 'sheetRow,category,name,price,unit,updatedAt'); }
 { const w = await worker(NEW); GS = seeded(); const fresh = await w.pubCached();
   const c = JSON.parse(await w.kv.get('solar_prices')); c.sheetAt = Date.now() - 3600000; await w.kv.put('solar_prices', JSON.stringify(c)); POST_DOWN = true;
   const old = await w.pubCached(); POST_DOWN = false;

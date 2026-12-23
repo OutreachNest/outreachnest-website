@@ -1,5 +1,5 @@
 /**
- * OutreachNest Apps Script v40 (revision 9) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
+ * OutreachNest Apps Script v40 (revision 10) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
  * NOT DEPLOYED. Keep the current deployment version as rollback (deploy this as a NEW version of the SAME deployment).
  *
  * Owner steps in the live project (do NOT paste the repository Code.gs over it):
@@ -32,6 +32,10 @@
  * holds the signature of the CURRENT saved version; an older or deleted version put back (e.g. from version history) is "superseded".
  * Delete actions without "-v2" (the Worker on main) can only delete legacy rows.
  *
+ * Hand edits: the script lock only serialises script executions. It does not stop a person, or another tool, editing the Sheet.
+ * The script checks a row's identity immediately before writing, restoring or deleting it, which narrows but cannot close the gap
+ * between that check and the change. Do not edit the tab while the editor is in use.
+ *
  * Writes are NOT a transaction: Google Sheets has none. A write is read back and, on failure, the previous cells are put back.
  * If the script is stopped between those steps (time limit, outage), a row can stay partly written; its signature then fails.
  *
@@ -45,6 +49,9 @@ var SOLAR_SCHEMA_ = 2;
 var SOLAR_NCOL_ = 15;
 var SOLAR_COLS_ = ['Category','Name','Price','Unit','UpdatedAt','Brand','Model','Specs','Source','SourceCount','LastVerified','VerifiedBy','Status','GSTTreatment','VerifiedHash'];
 var SOLAR_GST_ = ['inclusive','exclusive','unknown'];
+
+// The one place the script reaches Script Properties (the self-test replaces it to inject failures).
+function solarProps_() { return PropertiesService.getScriptProperties(); }
 
 function setupSolarColumnsV40() {            // owner runs once from the editor; writes ONLY header cells F1:O1 (never data rows)
   var sh = getSolarSheet_();
@@ -71,7 +78,7 @@ function solarCell_(v) { return String(v === undefined || v === null ? '' : v).t
 
 // Dedicated signing key, separate from the API secret. Returns '' when unusable, so every caller fails closed. Never log it.
 function solarSigningSecret_() {
-  var p = PropertiesService.getScriptProperties();
+  var p = solarProps_();
   var k = String(p.getProperty('SOLAR_SIGNING_SECRET') || '');
   return (k.length >= 32 && k !== p.getProperty('FUEL_API_SECRET')) ? k : '';
 }
@@ -109,16 +116,16 @@ function solarRecKey_(key) { return 'SOLAR_REC_' + key; }
 
 // Forget the registered version, so no copy of this record can read as verified. False when it could not be removed.
 function solarUnregister_(key) {
-  try { PropertiesService.getScriptProperties().deleteProperty(solarRecKey_(key)); return true; } catch (e) { return false; }
+  try { solarProps_().deleteProperty(solarRecKey_(key)); return true; } catch (e) { return false; }
 }
 
 // All hold markers, or null when they cannot be read (callers then treat every row as held).
 function solarHolds_() {
-  try { return PropertiesService.getScriptProperties().getProperties(); } catch (e) { return null; }
+  try { return solarProps_().getProperties(); } catch (e) { return null; }
 }
 
 function solarRelease_(key) {
-  try { PropertiesService.getScriptProperties().deleteProperty(solarHoldKey_(key)); return true; } catch (e) { return false; }
+  try { solarProps_().deleteProperty(solarHoldKey_(key)); return true; } catch (e) { return false; }
 }
 
 // Default reader: exactly the fields the production reader returns today, so a Worker that does not filter cannot publish evidence.
@@ -189,7 +196,7 @@ function solarReply_(o) { o.solarSchema = SOLAR_SCHEMA_; return jsonOut_(o); }
 
 // The API credential (never the signing secret). Constant-time; false when the property is unset.
 function solarApiSecretOk_(given) {
-  var want = String(PropertiesService.getScriptProperties().getProperty('FUEL_API_SECRET') || '');
+  var want = String(solarProps_().getProperty('FUEL_API_SECRET') || '');
   if (!want || typeof given !== 'string' || given.length !== want.length) return false;
   var diff = 0;
   for (var i = 0; i < want.length; i++) diff |= want.charCodeAt(i) ^ given.charCodeAt(i);
@@ -285,13 +292,13 @@ function handleSolarWrite_(body) {
 function solarHeldWrite_(sheet, oldRow, values, key) {
   var wasHeld = false;
   try {
-    var p = PropertiesService.getScriptProperties();
+    var p = solarProps_();
     wasHeld = p.getProperty(solarHoldKey_(key)) !== null;
     p.setProperty(solarHoldKey_(key), new Date().toISOString());
   } catch (e) { return solarReply_({ ok: false, error: 'hold_unavailable: the safety marker could not be recorded; nothing was written.' }); }
   var out = solarWriteRow_(sheet, oldRow, values, true);
   if (out.state === 'saved') {
-    try { PropertiesService.getScriptProperties().setProperty(solarRecKey_(key), values[14]); }
+    try { solarProps_().setProperty(solarRecKey_(key), values[14]); }
     catch (e) { return solarReply_({ ok: false, error: 'record_not_registered: saved, but not public yet. Save the record again.' }); }   // hold stays
   }
   if (out.state === 'quarantined' || out.state === 'unknown') solarUnregister_(key);
@@ -335,6 +342,8 @@ function solarWriteRow_(sheet, oldRow, values, full) {
     if (full) {   // text columns stay text, so Sheets cannot turn a date or a spec such as 1/2 into something else
       [2, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15].forEach(function (c) { sheet.getRange(sheetRow, c).setNumberFormat('@'); });
     }
+    // Each Sheet call is separate and hand edits are not locked out: look at the row again immediately before writing it.
+    if (!solarOwnsRow_(sheet, sheetRow, values, !!oldRow)) throw new Error('row_moved: the Sheet changed before the write.');
     range.setValues([values]);        // one call for price and evidence
     SpreadsheetApp.flush();
   } catch (e) { cause = 'write_failed'; original = String(e.message); }
@@ -450,11 +459,16 @@ function solarRestore_(sheet, sheetRow, before, lastBefore) {
 
 function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
   var original = '';
-  var at = sheet.getRange(sheetRow, 1, 1, 2).getValues()[0];      // never delete whatever moved into this position
-  if (solarKey_(at[0], at[1]) !== key) return solarReply_({ ok: false, error: 'row_moved: the Sheet changed while deleting; nothing was removed.' });
   var registered = null;
-  try { registered = PropertiesService.getScriptProperties().getProperty(solarRecKey_(key)); } catch (e) {}
+  try { registered = solarProps_().getProperty(solarRecKey_(key)); } catch (e) {}
   if (!solarUnregister_(key)) return solarReply_({ ok: false, error: 'record_not_removed: the safety record could not be cleared; nothing was deleted.' });
+  // Looked at last, with no property call in between: never delete whatever moved into this position.
+  var at = null;
+  try { at = sheet.getRange(sheetRow, 1, 1, 2).getValues()[0]; } catch (e) {}
+  if (!at || solarKey_(at[0], at[1]) !== key) {
+    if (registered) { try { solarProps_().setProperty(solarRecKey_(key), registered); } catch (e4) {} }
+    return solarReply_({ ok: false, error: 'row_moved: the Sheet changed while deleting; nothing was removed.' });
+  }
   try { sheet.deleteRow(sheetRow); }
   catch (e) { original = String(e.message); }
   try { SpreadsheetApp.flush(); }
@@ -463,7 +477,7 @@ function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
     try {
       var still = readAllSolarRows_(sheet).some(function (r) { return solarKey_(r.category, r.name) === key; });
       if (still) {   // the row is intact: register it again, or it stays unverified until re-saved
-        if (registered) { try { PropertiesService.getScriptProperties().setProperty(solarRecKey_(key), registered); } catch (e3) {} }
+        if (registered) { try { solarProps_().setProperty(solarRecKey_(key), registered); } catch (e3) {} }
         return solarReply_({ ok: false, error: 'delete_failed: the row was not removed.', originalError: original });
       }
     } catch (e2) {
@@ -478,7 +492,7 @@ function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
 
 // Read-only: how much of the 500 KB property store the solar entries use (characters, so an estimate for non-Latin names).
 function solarRegistryReport() {
-  var all = PropertiesService.getScriptProperties().getProperties(), out = { records: 0, holds: 0, approxChars: 0, allProperties: 0 };
+  var all = solarProps_().getProperties(), out = { records: 0, holds: 0, approxChars: 0, allProperties: 0 };
   Object.keys(all).forEach(function (k) {
     out.allProperties += k.length + String(all[k]).length;
     var rec = k.indexOf('SOLAR_REC_') === 0, hold = k.indexOf('SOLAR_HOLD_') === 0;
@@ -501,7 +515,7 @@ function solarPruneRegistry() {
       throw new Error('The Solar tab is empty or its headers differ. Nothing was removed.');
     var present = {};
     sh.getRange(2, 1, last - 1, 2).getValues().forEach(function (r) { present['#' + solarKey_(solarCell_(r[0]), solarCell_(r[1]))] = true; });
-    var props = PropertiesService.getScriptProperties(), keys = Object.keys(props.getProperties()), removed = 0;
+    var props = solarProps_(), keys = Object.keys(props.getProperties()), removed = 0;
     ['SOLAR_REC_', 'SOLAR_HOLD_'].forEach(function (prefix) {      // records first: a leftover hold alone is harmless
       keys.forEach(function (k) {
         if (k.indexOf(prefix) === 0 && !present['#' + k.substring(prefix.length)]) { props.deleteProperty(k); removed++; }

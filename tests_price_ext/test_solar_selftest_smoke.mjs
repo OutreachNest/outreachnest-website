@@ -41,7 +41,11 @@ let pass = 0, fail = 0; const t = (n, ok) => { if (ok) pass++; else { fail++; co
 t('self-test script runs to the end with every check passing on the stand-in', /ALL CHECKS PASSED/.test(out)); if (fail) console.log(out);
 // manual checks, driven against the stand-in: a thrown sleep plays the part of the killed execution
 rows.length = 0; maxCols = 5; for (const k in formulas) delete formulas[k]; for (const k in formats) delete formats[k];
-const realRelease = c.solarRelease_; logs = []; vm.runInContext('selftestInterrupt()', c); c.solarRelease_ = realRelease; vm.runInContext('selftestAfterInterrupt()', c);
+const realRelease = c.solarRelease_; logs = []; vm.runInContext('selftestInterrupt()', c); c.solarRelease_ = realRelease; logs = []; vm.runInContext('selftestAfterInterrupt()', c);
+t('interruption check refuses to judge while the first execution could still be running', logs.some((m) => /^TOO EARLY/.test(m)) && !logs.some((m) => /^PASS/.test(m)));
+props.SELFTEST_NOT_KILLED = 'yes'; logs = []; vm.runInContext('selftestAfterInterrupt()', c);
+t('interruption check fails when the execution was not killed', logs.some((m) => /^FAIL: the execution was NOT interrupted/.test(m)));
+delete props.SELFTEST_NOT_KILLED; props.SELFTEST_STALL_AT = String(Date.now() - 600000); logs = []; vm.runInContext('selftestAfterInterrupt()', c);
 t('interruption check passes on the stand-in', logs.some((m) => /^PASS interrupted row: unconfirmed, hold present/.test(m)));
 c.LockService = { getScriptLock: () => ({ tryLock: () => false, releaseLock() {} }) }; logs = []; vm.runInContext('selftestWhileLocked()', c);
 t('concurrency check reports PASS when the lock is held', logs.some((m) => /^PASS write: Server busy/.test(m)));

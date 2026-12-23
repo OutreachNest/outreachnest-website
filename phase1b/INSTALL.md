@@ -25,6 +25,7 @@ Change nothing else. The old solar route lower down becomes unreachable. Fuel, B
    - Which line parses the request, and is the variable named `body`?
    - Does anything before or at that line already handle `solar-` actions or return early?
    - Which Script Property name does the secret check read? It must be `FUEL_API_SECRET`.
+   - Under Project Settings > Script properties, do any names start with `SOLAR_`? (names only)
    - Is there one `getSolarSheet_`, `jsonOut_`, `todayStr_`, `validSolarCategory_`, `validSolarName_`, `validSolarPrice_` each? The patch calls all six.
    - Does any live function other than `readAllSolarRows_` and `handleSolarPost_` share a name with a function or `var` in the patch?
 5. Any unexpected answer: stop and share the `doPost` code (with secrets removed) for review.
@@ -37,7 +38,15 @@ Stop all Solar editing until step 7 is done.
 4. Replace `readAllSolarRows_` and `handleSolarPost_` with the whole of `apps_script_v40_solar.gs`. Check no other live function has a name used in the patch. Do not paste the repository `Code.gs`.
 5. Add the two lines above, then run `setupSolarColumnsV40` once; confirm existing rows are unchanged.
 6. Deploy a new version of the **existing** deployment.
+   Before merging, check with the current Worker: `?type=solar` returns the six fields, the public page is unchanged, and the Script's execution log shows no errors.
 7. Merge the PR (deploys the Worker). Test with a `ZZ-TEST` row: save, change its price by hand, confirm it leaves the public board, cleanup delete.
+
+## Hand edits are not locked out
+`LockService` only makes script executions wait for each other. It does not block a person, or another tool, editing the spreadsheet, and Apps Script offers no transaction or compare-and-write. The script looks at a row immediately before writing, restoring or deleting it; an edit landing between that look and the change is not detected. The only safeguard for that instant is the operating rule: do not edit the "Solar Prices" tab while the editor is in use. Limiting who can edit the spreadsheet helps; sheet protection cannot exclude the owner.
+
+## Registry keys from earlier revisions
+Revision 9 changed how the `SOLAR_REC_` / `SOLAR_HOLD_` key is built. No revision was installed in production, so no migration is expected. Confirm this in the inspection below: there must be no property name starting with `SOLAR_`.
+If a project did run revision 8 or earlier: names without `|` or `\`, already in normal Unicode form and without invisible characters, keep the same key. For any other name the old entries are ignored, so the row is not public (`superseded`) until saved again; `solarPruneRegistry` removes the old entries.
 
 ## Recovery required
 A save can answer `restore_failed: recovery required`. The script could not prove that the row at that position is still the one it wrote (rows were moved or edited during the save), so it changed nothing there. The record is held and is not public.
@@ -46,10 +55,20 @@ A save can answer `restore_failed: recovery required`. The script could not prov
 
 This check and the following write are two separate calls: a hand edit made in the instant between them cannot be excluded. Do not edit the tab while the editor is in use.
 
-## Rollback
+## Order, and why
+The script goes first, the Worker second. Merging the PR **is** the production Worker deploy (`deploy.yml` runs `wrangler deploy` on every push to `main`). The new script works with the current Worker; the new Worker with the old script rejects verified saves and publishes nothing as verified.
+
+## Rollback: Worker only (script stays)
 1. Stop Solar editing.
-2. Revert the merge on `main` and confirm the deploy. Keep the new script: it protects verified rows from the old Worker.
-3. Only if the script is at fault, point the deployment back to the previous version. The old script does not maintain `SOLAR_REC_*`; before installing the patch again, delete all `SOLAR_REC_*` properties and re-save each record.
+2. Revert the merge commit through a pull request to `main`; merging it deploys the previous Worker. Confirm the workflow run succeeded.
+3. Open the public board once (refreshes the stored copy). Keep the new script: it blocks the old Worker from changing or deleting verified rows.
+The old Worker shows all rows again, including unverified and held ones (today's behaviour).
+
+## Rollback: Apps Script only (or after the Worker rollback)
+1. Stop Solar editing.
+2. Deploy > Manage deployments > edit the existing deployment > select the version noted before installation. The URL does not change.
+3. Roll the Worker back first if possible: the new Worker with the old script shows no verified records.
+4. Leave columns F-O in place; do not edit evidence rows with the old script. Before installing the patch again, delete all `SOLAR_REC_*` and `SOLAR_HOLD_*` properties and save each record again.
 
 ## Replay protection and its limits
 The registry `SOLAR_REC_<category|name>` holds the signature of the current saved version. An older, or deleted-through-the-editor, version put back in the Sheet shows as `superseded` and is not public. No migration is needed because production has no signed rows yet; there is deliberately no bulk "register existing rows" function.

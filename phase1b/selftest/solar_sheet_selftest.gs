@@ -28,7 +28,7 @@ function selftestGuard_() {
   var props = PropertiesService.getScriptProperties(), all = props.getProperties();
   Object.keys(all).forEach(function (k) {
     var ours = (k === 'FUEL_API_SECRET' || k === 'SOLAR_SIGNING_SECRET') ? String(all[k]).indexOf('SELFTEST-') === 0
-      : (k.indexOf('SOLAR_HOLD_') === 0 || k.indexOf('SOLAR_REC_') === 0 || k === 'SELFTEST_SHEET_ID');
+      : (k.indexOf('SOLAR_HOLD_') === 0 || k.indexOf('SOLAR_REC_') === 0 || k.indexOf('SELFTEST_') === 0);
     if (!ours) stop('Unexpected script property "' + k + '".');
   });
   ['FUEL_API_SECRET', 'SOLAR_SIGNING_SECRET'].forEach(function (k) {
@@ -73,23 +73,38 @@ function selftestInterrupt() {
   SELFTEST_SHEET_.getRange(1, 1, 1, 5).setValues([['Category', 'Name', 'Price', 'Unit', 'UpdatedAt']]);
   setupSolarColumnsV40();
   props.setProperty('SELFTEST_SHEET_ID', ss.getId());
+  props.deleteProperty('SELFTEST_STALL_AT'); props.deleteProperty('SELFTEST_NOT_KILLED');
   // Stalls at the last step: row written and registered, hold not yet released. Only the hold keeps it from reading as verified.
-  solarRelease_ = function () { Utilities.sleep(240000); Utilities.sleep(240000); return true; };
+  // The two markers prove that the stall was reached, and that the execution did not simply carry on past it.
+  solarRelease_ = function () {
+    props.setProperty('SELFTEST_STALL_AT', String(Date.now()));
+    Utilities.sleep(240000); Utilities.sleep(240000);
+    props.setProperty('SELFTEST_NOT_KILLED', 'yes');
+    return true;
+  };
   handleSolarPost_(selftestRecord_());
   Logger.log('FAIL: the execution was not interrupted.');
 }
+// Run at least 9 minutes after selftestInterrupt started.
 function selftestAfterInterrupt() {
   var props = selftestGuard_();
+  var stalledAt = Number(props.getProperty('SELFTEST_STALL_AT'));
+  if (!stalledAt) { Logger.log('FAIL: selftestInterrupt never reached the stall point.'); return; }
+  if (props.getProperty('SELFTEST_NOT_KILLED')) { Logger.log('FAIL: the execution was NOT interrupted (both waits finished). Nothing is proven.'); return; }
+  var wait = Math.ceil((540000 - (Date.now() - stalledAt)) / 1000);
+  if (wait > 0) { Logger.log('TOO EARLY: the first execution may still be running. Run this again in ' + wait + ' seconds.'); return; }
   var ss = SpreadsheetApp.openById(props.getProperty('SELFTEST_SHEET_ID'));
-  var rows = readSolarRowsFull_(SELFTEST_SHEET_ = ss.getSheets()[0]);
-  var row = rows.filter(function (r) { return r.name === 'ZZ-TEST'; })[0];
+  var sh = SELFTEST_SHEET_ = ss.getSheets()[0];
+  var row = readSolarRowsFull_(sh).filter(function (r) { return r.name === 'ZZ-TEST'; })[0];
   var held = props.getProperty('SOLAR_HOLD_panels|zz-test') !== null;
-  var ok = !!row && held && row.status === 'unconfirmed';
-  if (ok) {   // recovery: saving the record again makes it verified and releases the hold
+  var registered = !!row && props.getProperty('SOLAR_REC_panels|zz-test') === String(sh.getRange(row.sheetRow, 15).getValue());
+  var status = row ? row.status : 'not written';
+  var ok = !!row && held && registered && status === 'unconfirmed';
+  if (ok) {   // recovery, in this separate execution: saving the record again makes it verified and releases the hold
     var again = JSON.parse(handleSolarPost_(selftestRecord_()).getContent());
-    ok = again.ok === true && readSolarRowsFull_(SELFTEST_SHEET_).filter(function (r) { return r.name === 'ZZ-TEST'; })[0].status === 'verified' && props.getProperty('SOLAR_HOLD_panels|zz-test') === null;
+    ok = again.ok === true && readSolarRowsFull_(sh).filter(function (r) { return r.name === 'ZZ-TEST'; })[0].status === 'verified' && props.getProperty('SOLAR_HOLD_panels|zz-test') === null;
   }
-  Logger.log((ok ? 'PASS' : 'FAIL') + ' interrupted row: ' + (row ? row.status : 'not written') + ', hold ' + (held ? 'present' : 'missing') + '. Delete the spreadsheet: ' + ss.getUrl());
+  Logger.log((ok ? 'PASS' : 'FAIL') + ' interrupted row: ' + status + ', hold ' + (held ? 'present' : 'missing') + ', registry ' + (registered ? 'matches row' : 'does not match') + '. Delete the spreadsheet: ' + ss.getUrl());
 }
 
 function runSolarSheetSelfTest() {
@@ -188,6 +203,36 @@ function runSolarSheetSelfTest() {
     check('the moved new row is kept, held and not verified', row('ZZ-MOVE').status === 'unconfirmed' && holds().length === 1, row('ZZ-MOVE').status);
     sh.deleteRow(2);
     check('it can then be removed', post({ action: 'solar-delete-v2', category: 'Panels', name: 'ZZ-MOVE' }).ok === true && holds().length === 0);
+  });
+  step('identity spelling and separator', function () {
+    check('"|" cannot merge two identities', solarKey_('a|b', 'c') !== solarKey_('a', 'b|c'));
+    check('Unicode forms and invisible characters are one identity', solarKey_('Panels', 'Cafe\u0301 X') === solarKey_('panels', 'Caf\u00e9\u200b  x'));
+    var r = post(copy(full, { name: 'ZZ\u200b-TEST' }));   // looks the same as ZZ-TEST, so it must update that record, not add one
+    check('a look-alike name updates the same record', r.ok === true && r.action === 'solar-updated' && sh.getLastRow() === 3, r.error || r.action);
+    check('and that record verifies', post(full).ok === true && row('ZZ-TEST').status === 'verified');
+  });
+  step('registry write and read failure (injected)', function () {
+    var real = solarProps_;
+    function failing(method, prefix) {
+      return function () {
+        var p = real(), o = {};
+        ['getProperty', 'setProperty', 'deleteProperty', 'getProperties'].forEach(function (m) {
+          o[m] = function (a, b) {
+            if (m === method && (!prefix || String(a).indexOf(prefix) === 0)) throw new Error('injected ' + m + ' failure');
+            return m === 'setProperty' ? p.setProperty(a, b) : m === 'getProperties' ? p.getProperties() : p[m](a);
+          };
+        });
+        return o;
+      };
+    }
+    var r;
+    try { solarProps_ = failing('setProperty', 'SOLAR_REC_'); r = post(copy(full, { price: 166 })); } finally { solarProps_ = real; }
+    check('a failed registry write is reported', r.ok === false && /record_not_registered/.test(r.error), r.error);
+    check('and the row is not verified', row('ZZ-TEST').status !== 'verified', row('ZZ-TEST').status);
+    var reply;
+    try { solarProps_ = failing('getProperties'); reply = JSON.parse(handleSolarRead_({ secret: secret }).getContent()); } finally { solarProps_ = real; }
+    check('unreadable properties fail the evidence read', reply.ok === false && reply.items === undefined, reply.error);
+    check('saving again recovers', post(full).ok === true && row('ZZ-TEST').status === 'verified' && holds().length === 0);
   });
   step('quarantine', function () {
     var realHash = solarHash_, realRestore = solarRestore_, n = 0;

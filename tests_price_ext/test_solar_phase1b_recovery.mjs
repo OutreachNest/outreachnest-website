@@ -73,7 +73,7 @@ for (const [label, faults, want] of [
   const r = up(g, { ...full, price: 555 });
   t('update, ' + label + ' -> ' + want + ', row restored', !r.ok && code(r) === want && snap(g) === before && row(g).status === 'verified');
 }
-{ const g = seeded(), before = snap(g); g.sheet.faults = { read: { n: 1, skip: 3 } };   // reads before the read-back: rows, state cells, snapshot
+{ const g = seeded(), before = snap(g); g.sheet.faults = { read: { n: 1, skip: 4 } };   // reads before the read-back: rows, state cells, snapshot, pre-write check
   const r = up(g, { ...full, price: 555 }); t('update, read-back throws -> readback_failed, row restored', code(r) === 'readback_failed' && snap(g) === before); }
 { const g = seeded(), before = snap(g); g.sheet.faults = { read: { n: 1, skip: 2 } };
   const r = up(g, { ...full, price: 555 }); t('update, snapshot read throws -> nothing written', !r.ok && snap(g) === before); }
@@ -89,7 +89,7 @@ for (const [label, faults, want] of [
 for (const [label, faults, want] of [
   ['insert throws', { insert: F() }, 'write_failed'], ['insert throws after adding the row', { insert: F(1, { after: true }) }, 'write_failed'],
   ['write throws half-way', { write: F(1, { partial: 4 }) }, 'write_failed'], ['write silently dropped', { write: F(1, { silent: true }) }, 'write_not_verified'],
-  ['read-back throws', { read: { n: 1, skip: 1 } }, 'readback_failed'], ['flush throws after write', { flush: { n: 1, skip: 1 } }, 'write_failed'],
+  ['read-back throws', { read: { n: 1, skip: 2 } }, 'readback_failed'], ['flush throws after write', { flush: { n: 1, skip: 1 } }, 'write_failed'],
 ]) {
   const g = script(), before = snap(g); g.sheet.faults = faults; const r = up(g, full);
   t('insert, ' + label + ' -> ' + want + ', no row left', !r.ok && code(r) === want && snap(g) === before);
@@ -206,7 +206,7 @@ const verified = (g) => g.read().filter((r) => r.status === 'verified').map((r) 
   const n = await worker(NEW); const d = await n.write('/api/solar-delete', id);
   t('R3-1 new Worker deletes a verified row normally', d.s === 200 && !row(GS)); }
 // ---- R3-2. failed restore
-{ const g = seeded(); g.sheet.faults = { read: { n: 1, skip: 3 }, write: { n: 1, skip: 1 }, setValue: { n: 2 } };   // write lands, read-back fails, restore fails, both clears fail
+{ const g = seeded(); g.sheet.faults = { read: { n: 1, skip: 4 }, write: { n: 1, skip: 1 }, setValue: { n: 2 } };   // write lands, read-back fails, restore fails, both clears fail
   const r = up(g, { ...full, price: 555 });
   t('R3-2 new values + valid signature survive in the Sheet, but are NOT served as verified', g.sheet.rows[1][2] === 555 && !verified(g).includes(555));
   t('R3-2 reply is not ok and says the state is unknown', r.ok === false && code(r) === 'restore_failed' && r.sheetState === 'unknown' && holds(g).length === 1);
@@ -475,4 +475,30 @@ for (const [label, fn] of [
 { const page = fs.readFileSync(root + 'market.html', 'utf8'); const src = /function seStaleNote\(\)\{[\s\S]*?\n\}/.exec(page)[0];
   const note = (SOLAR) => vm.runInNewContext(src + '\nseStaleNote()', { SOLAR, Date, isFinite });
   t('R8 board shows a notice for an old copy, with its time, and none for a live answer', /last saved copy from .*PKT/.test(note({ stale: true, asOf: '2026-12-23T05:00:00Z' })) && note({ stale: false }) === '' && /el\.innerHTML=seStaleNote\(\)\+/.test(page)); }
+// ---- R9: a row that moves between the check and the change; identity keys written by the previous revision
+const onCall = (g, match, fn) => { const real = g.sheet.getRange.bind(g.sheet); let done = false;
+  g.sheet.getRange = (...a) => { const x = real(...a); for (const m of Object.keys(match)) { const f = x[m]; x[m] = (v) => { if (!done && match[m](a, v)) { done = true; fn(g.sheet); } return f(v); }; } return x; }; };
+{ const g = seeded(); const other = ['Panels', 'Hand Added', 1, 'per panel', '3 Dec 2026'];
+  onCall(g, { setNumberFormat: () => true }, (s) => s.rows.splice(1, 0, other.slice()));   // lands after the snapshot, before the write
+  const r = up(g, { ...full, price: 999 });
+  t('R9 row inserted just before the write is not overwritten', !r.ok && r.recoveryRequired === true && JSON.stringify(g.sheet.rows[1]) === JSON.stringify(other) && holds(g).length === 1 && !g.read().some((x) => x.price === 999)); }
+{ const g = seeded(); const other = ['Panels', 'Hand Added', 1, 'per panel', '3 Dec 2026'];
+  const realProps = g.c.PropertiesService.getScriptProperties(); let done = false;   // lands while the registry entry is being cleared
+  g.c.PropertiesService = { getScriptProperties: () => Object.assign({}, realProps, { deleteProperty: (k) => { realProps.deleteProperty(k); if (!done && k.startsWith('SOLAR_REC_')) { done = true; g.sheet.rows.splice(1, 0, other.slice()); } } }) };
+  const r = del(g);
+  t('R9 delete re-checks the row after clearing the registry', !r.ok && code(r) === 'row_moved' && g.sheet.rows.some((x) => x[1] === 'Hand Added') && g.sheet.rows.some((x) => x[1] === 'ZZ-TEST'));
+  t('R9 ...and the record stays registered and verified', row(g).status === 'verified'); }
+{ const patch = fs.readFileSync(root + 'phase1b/apps_script_v40_solar.gs', 'utf8');
+  const rev8 = execFileSync('git', ['show', '482bb81f96fe5c8e8c25fc183f90794e31327d1c:phase1b/apps_script_v40_solar.gs'], { cwd: root, encoding: 'utf8' });
+  const g = script(); vm.runInContext(rev8, g.c);
+  const names = ['ZZ-TEST', 'ZZ|PIPE', 'ZZ\u200bHIDDEN'];
+  const saved = names.every((name) => up(g, { ...full, name }).ok);
+  vm.runInContext('solarHoldKey_', g.c); g.props['SOLAR_HOLD_panels|zz|pipe'] = 'left by the previous revision';
+  vm.runInContext(patch, g.c);
+  const st = (n) => g.read().find((r) => r.name === n).status;
+  t('R9 keys from the previous revision: an ordinary name stays verified', saved && st('ZZ-TEST') === 'verified');
+  t('R9 ...a name whose key changed is not verified (fails closed)', st('ZZ|PIPE') === 'superseded' && st('ZZ\u200bHIDDEN') === 'superseded');
+  t('R9 ...an old hold under the old key blocks nothing: saving again verifies', up(g, { ...full, name: 'ZZ|PIPE' }).ok === true && st('ZZ|PIPE') === 'verified');
+  vm.runInContext('solarPruneRegistry()', g.c);
+  t('R9 ...pruning removes the old-format entries and keeps the current ones', g.props['SOLAR_HOLD_panels|zz|pipe'] === undefined && g.props['SOLAR_REC_panels|zz|pipe'] === undefined && st('ZZ|PIPE') === 'verified' && st('ZZ-TEST') === 'verified'); }
 summary('solar recovery and compatibility');

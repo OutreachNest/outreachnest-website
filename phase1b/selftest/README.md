@@ -22,7 +22,17 @@ Run `runSolarSheetSelfTest`. Every line must be PASS and the last line `ALL CHEC
 Run `selftestHoldLock`. Within 60 seconds run `selftestWhileLocked` from a second tab. Expect PASS (write and read both busy).
 
 ## Manual interruption
-Run `selftestInterrupt` and wait about 6 minutes. "Exceeded maximum execution time" is expected. Then run `selftestAfterInterrupt`. Expect PASS: the row reads `unconfirmed`, the hold is present, and a re-save recovers it.
+1. Run `selftestInterrupt`. It should end with "Exceeded maximum execution time" after about 6 minutes.
+2. At least 9 minutes after starting it, run `selftestAfterInterrupt`. Do not run anything else in between.
+
+| Last log line | Meaning |
+|---|---|
+| `PASS interrupted row: unconfirmed, hold present, registry matches row` | The execution stopped after the row was written and registered, before the hold was released, and a re-save recovered it |
+| `TOO EARLY` | Wait the stated time and run it again |
+| `FAIL: the execution was NOT interrupted` | Both waits finished (a longer time limit). Nothing is proven; report it |
+| `FAIL: selftestInterrupt never reached the stall point` | Report it with the first run's log |
+
+This covers one stopping point only. A stop in the middle of writing the cells cannot be produced on demand.
 
 ## Not covered; needs a test copy of the live project with its own test deployment
 1. `doPost` order: secret check, then the two solar lines, then the script lock.

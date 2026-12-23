@@ -14,7 +14,7 @@ For Mariyam. Nothing here changes production. Merge stays blocked until parts A 
 
 | # | Function | Expected |
 |---|---|---|
-| 1 | `runSolarSheetSelfTest` | No `FAIL` line. Last line starts `ALL CHECKS PASSED` |
+| 1 | `runSolarSheetSelfTest` | 58 `PASS` lines, no `FAIL` line, last line starts `ALL CHECKS PASSED` |
 | 2 | `selftestHoldLock` in tab 1, then within 60 s `selftestWhileLocked` in a second tab | Tab 2: `PASS write: Server busy … \| read: Server busy …` |
 | 3 | `selftestInterrupt` | Ends with "Exceeded maximum execution time" after about 6 minutes (expected) |
 | 4 | `selftestAfterInterrupt`, at least 9 minutes after starting step 3 | `PASS interrupted row: unconfirmed, hold present, registry matches row` |

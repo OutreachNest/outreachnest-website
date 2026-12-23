@@ -417,4 +417,25 @@ for (const [label, run] of [['delete', (g) => del(g)], ['update', (g) => up(g, {
   t('R6 ...one lock taken and released (no outer lock on solar actions)', c.sheet.locks === 1 && c.sheet.releases === 1);
   const base = script(undefined, { patched: false });
   t('R6 ...fuel and unknown actions answer as before', [{ date: '2026-12-22', petrol: 1, diesel: 1 }, { action: 'delete', date: '2026-12-22' }, { action: 'nope' }].every((b) => JSON.stringify(base.post(b)) === JSON.stringify(c.post(b)))); }
+
+// ---- R7. unreadable properties, text units, registry maintenance
+{ GS = seeded(); const w = await worker(NEW); await w.pub(); const st = JSON.parse(await w.kv.get('solar_prices')); st.sheetAt -= 61000; const aged = JSON.stringify(st); await w.kv.put('solar_prices', aged);
+  GS.sheet.faults = { getProps: { n: 99 } };
+  const reply = rawPost(GS, { action: 'solar-read-v2', secret: FUEL }), p = await w.pubCached(); GS.sheet.faults = {};
+  t('R7 properties unreadable -> read fails instead of answering "nothing verified"', reply.ok === false && reply.error === 'read_failed' && reply.items === undefined);
+  t('R7 ...so the board keeps the last verified copy and the cache is not emptied', p.source === 'kv-cache' && p.allItems.length === 1 && (await w.kv.get('solar_prices')) === aged); }
+{ const g = seeded(), formats = []; const real = g.sheet.getRange.bind(g.sheet);
+  g.sheet.getRange = (r, c, ...a) => { const x = real(r, c, ...a); const f = x.setNumberFormat; x.setNumberFormat = (v) => { formats.push([c, v]); return f.call(x, v); }; return x; };
+  up(g, { ...full, unit: '1-2' });
+  t('R7 unit column is forced to text on a full write', formats.some(([c, v]) => c === 4 && v === '@')); }
+{ const g = seeded(), prune = () => vm.runInContext('solarPruneRegistry', g.c)();
+  g.c.Logger = { log() {} };
+  g.props['SOLAR_REC_panels|gone'] = 'x'; g.props['SOLAR_HOLD_panels|gone'] = 'x'; const kept = Object.keys(g.props).filter((k) => k.startsWith('SOLAR_REC_') && !k.endsWith('gone'));
+  t('R7 report counts registry entries', vm.runInContext('solarRegistryReport', g.c)().records === kept.length + 1);
+  t('R7 prune removes only entries without a row', prune() === 2 && kept.every((k) => k in g.props) && row(g).status === 'verified' && 'FUEL_API_SECRET' in g.props);
+  const saved = g.sheet.rows[1].slice(); g.sheet.rows.splice(1, 1); prune(); g.sheet.rows.splice(1, 0, saved);
+  t('R7 row removed by hand, pruned, then put back -> superseded', row(g).status === 'superseded');
+  const head = g.sheet.rows[0].slice(), before = JSON.stringify(g.props); g.sheet.rows[0][14] = 'Other'; let a = false; try { prune(); } catch (e) { a = true; }
+  g.sheet.rows[0] = head; g.sheet.rows.length = 1; let b = false; try { prune(); } catch (e) { b = true; }
+  t('R7 prune refuses a wrong or empty tab and removes nothing', a && b && JSON.stringify(g.props) === before); }
 summary('solar recovery and compatibility');

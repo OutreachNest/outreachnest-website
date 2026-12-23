@@ -32,7 +32,7 @@ const c = { console,
   Utilities: { sleep() { throw new Error('killed'); }, getUuid: () => crypto.randomUUID(), formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
   PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] ?? null, setProperty: (k, v) => { props[k] = v; }, deleteProperty: (k) => { delete props[k]; }, getProperties: () => ({ ...props }) }) },
   ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
-  LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) }, Buffer,
+  LockService: { getScriptLock: () => ({ waitLock() {}, tryLock: () => true, releaseLock() {} }) }, Buffer,
 };
 vm.createContext(c);
 vm.runInContext(fs.readFileSync(new URL('apps_script_v40_solar.gs', dir), 'utf8') + '\n' + fs.readFileSync(new URL('selftest/solar_sheet_selftest.gs', dir), 'utf8'), c);
@@ -45,7 +45,7 @@ const realRelease = c.solarRelease_; logs = []; vm.runInContext('selftestInterru
 t('interruption check passes on the stand-in', logs.some((m) => /^PASS interrupted row: unconfirmed, hold present/.test(m)));
 c.LockService = { getScriptLock: () => ({ tryLock: () => false, releaseLock() {} }) }; logs = []; vm.runInContext('selftestWhileLocked()', c);
 t('concurrency check reports PASS when the lock is held', logs.some((m) => /^PASS write: Server busy/.test(m)));
-c.LockService = { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) };
+c.LockService = { getScriptLock: () => ({ waitLock() {}, tryLock: () => true, releaseLock() {} }) };
 props.FUEL_API_SECRET = 'something-real';
 let refused = false; try { vm.runInContext('runSolarSheetSelfTest()', c); } catch (e) { refused = /new empty project/.test(e.message); }
 t('self-test refuses to run in a project that already has a real secret', refused);
@@ -55,4 +55,10 @@ t('self-test refuses a project holding any other script property', refused2 && !
 delete props.OTHER_SERVICE_KEY; c.doPost = () => {};
 let refused3 = false; try { vm.runInContext('runSolarSheetSelfTest()', c); } catch (e) { refused3 = /web app handlers/.test(e.message); }
 t('self-test refuses a project with web app handlers', refused3);
+{ // loading the test file must not define any name the live script has
+  const bare = vm.createContext({});
+  vm.runInContext(fs.readFileSync(new URL('selftest/solar_sheet_selftest.gs', dir), 'utf8'), bare);
+  const live = [...fs.readFileSync(new URL('../Code.gs', dir), 'utf8').matchAll(/^(?:function|var|const|let) (\w+)/gm)].map((m) => m[1]);
+  t('loading the self-test file replaces no live function', live.length > 20 && live.every((n) => vm.runInContext(`typeof ${n}`, bare) === 'undefined'));
+}
 console.log(`solar self-test smoke (stand-in only): ${pass} passed, ${fail} failed`); if (fail) process.exitCode = 1;

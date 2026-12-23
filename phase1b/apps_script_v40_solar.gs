@@ -1,5 +1,5 @@
 /**
- * OutreachNest Apps Script v40 (revision 7) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
+ * OutreachNest Apps Script v40 (revision 8) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
  * NOT DEPLOYED. Keep the current deployment version as rollback (deploy this as a NEW version of the SAME deployment).
  *
  * Owner steps in the live project (do NOT paste the repository Code.gs over it):
@@ -130,13 +130,15 @@ function readAllSolarRows_(sheet) {
 
 // Full reader: the write handler and the authenticated read. Holds are sampled before AND after the cells are read, so a
 // write that starts or finishes in between cannot slip through.
-function readSolarRowsFull_(sheet) {
+function readSolarRowsFull_(sheet, strict) {
   var holdsBefore = solarHolds_();
   var last = sheet.getLastRow();
   if (last < 2) return [];
   var ncol = Math.min(Math.max(sheet.getLastColumn(), 5), SOLAR_NCOL_);
   var data = sheet.getRange(2, 1, last - 1, ncol).getValues();
   var holdsAfter = solarHolds_();
+  // An evidence read must not answer "nothing is verified" just because the properties could not be read.
+  if (strict && (!holdsBefore || !holdsAfter)) throw new Error('properties_unreadable');
   var rows = [], seen = {};
   data.forEach(function (r) { var k = '#' + solarKey_(solarCell_(r[0]), solarCell_(r[1])); seen[k] = (seen[k] || 0) + 1; });
   for (var i = 0; i < data.length; i++) {
@@ -199,7 +201,7 @@ function handleSolarRead_(body) {
 }
 
 function solarReadLocked_() {
-    var rows = readSolarRowsFull_(getSolarSheet_()), groups = {};
+    var rows = readSolarRowsFull_(getSolarSheet_(), true), groups = {};
     rows.forEach(function (r) {
       var cat = r.category || 'Other';
       (groups[cat] = groups[cat] || []).push({ name: r.name, price: r.price, unit: r.unit, updatedAt: r.updatedAt });
@@ -320,7 +322,7 @@ function solarWriteRow_(sheet, oldRow, values, full) {
   try {
     var range = sheet.getRange(sheetRow, 1, 1, width);
     if (full) {   // text columns stay text, so Sheets cannot turn a date or a spec such as 1/2 into something else
-      [2, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15].forEach(function (c) { sheet.getRange(sheetRow, c).setNumberFormat('@'); });
+      [2, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15].forEach(function (c) { sheet.getRange(sheetRow, c).setNumberFormat('@'); });
     }
     range.setValues([values]);        // one call for price and evidence
     SpreadsheetApp.flush();
@@ -419,4 +421,42 @@ function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
   }
   solarRelease_(key);
   return solarReply_({ ok: true, action: 'solar-deleted', category: cat, name: name, rowsDeleted: 1 });
+}
+
+// ── Registry maintenance. Owner runs these from the editor; no web request reaches them.
+
+// Read-only: how much of the 500 KB property store the solar entries use (characters, so an estimate for non-Latin names).
+function solarRegistryReport() {
+  var all = PropertiesService.getScriptProperties().getProperties(), out = { records: 0, holds: 0, approxChars: 0, allProperties: 0 };
+  Object.keys(all).forEach(function (k) {
+    out.allProperties += k.length + String(all[k]).length;
+    var rec = k.indexOf('SOLAR_REC_') === 0, hold = k.indexOf('SOLAR_HOLD_') === 0;
+    if (!rec && !hold) return;
+    out[rec ? 'records' : 'holds']++;
+    out.approxChars += k.length + String(all[k]).length;
+  });
+  Logger.log(JSON.stringify(out));
+  return out;
+}
+
+// Removes entries only for records that have no row at all (rows removed by hand). It can never make a row verified:
+// without its registry entry a row put back later reads "superseded" until it is saved again.
+function solarPruneRegistry() {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var sh = getSolarSheet_(), last = sh.getLastRow();
+    if (last < 2 || sh.getRange(1, 1, 1, SOLAR_NCOL_).getValues()[0].join() !== SOLAR_COLS_.join())
+      throw new Error('The Solar tab is empty or its headers differ. Nothing was removed.');
+    var present = {};
+    sh.getRange(2, 1, last - 1, 2).getValues().forEach(function (r) { present['#' + solarKey_(solarCell_(r[0]), solarCell_(r[1]))] = true; });
+    var props = PropertiesService.getScriptProperties(), keys = Object.keys(props.getProperties()), removed = 0;
+    ['SOLAR_REC_', 'SOLAR_HOLD_'].forEach(function (prefix) {      // records first: a leftover hold alone is harmless
+      keys.forEach(function (k) {
+        if (k.indexOf(prefix) === 0 && !present['#' + k.substring(prefix.length)]) { props.deleteProperty(k); removed++; }
+      });
+    });
+    Logger.log('Removed ' + removed + ' unused registry entries.');
+    return removed;
+  } finally { lock.releaseLock(); }
 }

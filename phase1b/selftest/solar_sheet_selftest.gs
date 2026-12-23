@@ -2,7 +2,7 @@
  * REAL Google Sheets self-test for the Solar patch. NOT part of the production patch.
  *
  * ONLY for a NEW, EMPTY, standalone Apps Script project. NEVER paste this into "OutreachNest Fuel Rates":
- * it defines getSolarSheet_ and would override the live one.
+ * it is a test file. It refuses to run there, and defines no live function name when merely loaded.
  *
  * Setup: script.google.com > New project; add this file and ../apps_script_v40_solar.gs as a second file;
  * set the project time zone to Asia/Karachi; run runSolarSheetSelfTest; read the log; then delete the
@@ -10,13 +10,16 @@
  */
 var SELFTEST_SHEET_ = null;
 
-function getSolarSheet_() { if (!SELFTEST_SHEET_) throw new Error('self-test sheet not created'); return SELFTEST_SHEET_; }
-function jsonOut_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
-function todayStr_() { return Utilities.formatDate(new Date(), SELFTEST_SHEET_.getParent().getSpreadsheetTimeZone(), 'd MMM yyyy'); }
-function validSolarCategory_(v) { var s = String(v || '').trim(); if (!s || s.length > 50) throw new Error('Invalid category.'); return s; }
-function validSolarName_(v) { var s = String(v || '').trim(); if (!s || s.length > 100) throw new Error('Invalid name.'); return s; }
-function validSolarPrice_(v) { var n = parseFloat(v); if (!(n >= 1 && n <= 10000000)) throw new Error('Invalid price.'); return n; }
-
+// Stand-ins for the helpers that the live Code.gs provides. They are assigned only AFTER the guard has passed, so merely
+// adding this file to a project cannot replace a real function of the same name.
+function selftestStubs_() {
+  getSolarSheet_ = function () { if (!SELFTEST_SHEET_) throw new Error('self-test sheet not created'); return SELFTEST_SHEET_; };
+  jsonOut_ = function (o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); };
+  todayStr_ = function () { return Utilities.formatDate(new Date(), SELFTEST_SHEET_.getParent().getSpreadsheetTimeZone(), 'd MMM yyyy'); };
+  validSolarCategory_ = function (v) { var s = String(v || '').trim(); if (!s || s.length > 50) throw new Error('Invalid category.'); return s; };
+  validSolarName_ = function (v) { var s = String(v || '').trim(); if (!s || s.length > 100) throw new Error('Invalid name.'); return s; };
+  validSolarPrice_ = function (v) { var n = parseFloat(v); if (!(n >= 1 && n <= 10000000)) throw new Error('Invalid price.'); return n; };
+}
 // Refuses anything that is not a new, empty, standalone project. Writes nothing until every check has passed.
 function selftestGuard_() {
   var stop = function (why) { throw new Error(why + ' Stop: use a new empty project.'); };
@@ -31,6 +34,7 @@ function selftestGuard_() {
   ['FUEL_API_SECRET', 'SOLAR_SIGNING_SECRET'].forEach(function (k) {
     if (!all[k]) props.setProperty(k, 'SELFTEST-' + Utilities.getUuid() + Utilities.getUuid());
   });
+  selftestStubs_();
   return props;
 }
 function selftestClearState_(props) {   // only ever reached in a project that passed the guard
@@ -217,6 +221,16 @@ function runSolarSheetSelfTest() {
     var yes = JSON.parse(handleSolarRead_({ secret: props.getProperty('FUEL_API_SECRET') }).getContent());
     check('read refused without the credential', no.ok === false && no.items === undefined);
     check('read allowed with the credential', yes.ok === true && yes.items.length === 2);
+  });
+  step('unit that looks like a date', function () {
+    var r = post(copy(full, { name: 'ZZ-UNIT', unit: '1-2' }));
+    check('unit "1-2" stays text', r.ok === true && row('ZZ-UNIT').unit === '1-2', r.error);
+    post({ action: 'solar-delete-v2', category: 'Panels', name: 'ZZ-UNIT' });
+  });
+  step('registry maintenance', function () {
+    props.setProperty('SOLAR_REC_panels|zz-orphan', 'x');
+    var n = solarPruneRegistry();
+    check('prune removes only entries without a row', n === 1 && row('ZZ-TEST').status === 'verified', 'removed ' + n);
   });
   step('lock', function () {
     var a = LockService.getScriptLock(), b = LockService.getScriptLock();

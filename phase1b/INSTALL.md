@@ -17,6 +17,18 @@ Change nothing else. The old solar route lower down becomes unreachable. Fuel, B
 
 **Stop and ask** if the live code has no `body` variable there, does anything else for solar actions before that point, or keeps the API secret in a property other than `FUEL_API_SECRET` (compare names only).
 
+## Inspecting the live `doPost` (owner, read-only, before any change)
+1. Sign in as the account that owns the Apps Script project "OutreachNest Fuel Rates". Open the project; do not type, run or deploy anything.
+2. Note the version shown under Deploy > Manage deployments.
+3. Search all files for `function doPost`. There must be exactly one.
+4. Record answers to these (no secret values):
+   - Which line parses the request, and is the variable named `body`?
+   - Does anything before or at that line already handle `solar-` actions or return early?
+   - Which Script Property name does the secret check read? It must be `FUEL_API_SECRET`.
+   - Is there one `getSolarSheet_`, `jsonOut_`, `todayStr_`, `validSolarCategory_`, `validSolarName_`, `validSolarPrice_` each? The patch calls all six.
+   - Does any live function other than `readAllSolarRows_` and `handleSolarPost_` share a name with a function or `var` in the patch?
+5. Any unexpected answer: stop and share the `doPost` code (with secrets removed) for review.
+
 ## Steps
 Stop all Solar editing until step 7 is done.
 1. Run the self-test (`selftest/README.md`) in a new, empty project. Do not continue unless every check passes.
@@ -38,4 +50,12 @@ The registry `SOLAR_REC_<category|name>` holds the signature of the current save
 Not covered:
 - A row edited or deleted **by hand** and then put back exactly as last saved is verified again. To withdraw a record, delete it through the editor.
 - Anyone who can edit the script project can read the secret and rewrite the registry.
-- Script Properties are limited (500 KB per store, 9 KB per value, 50,000 reads/writes a day on consumer accounts). If they fail or are cleared, rows stop being verified until re-saved.
+
+## Registry capacity and cleanup
+Apps Script limits (developers.google.com/apps-script/guides/services/quotas): 500 KB per property store, 9 KB per value, 50,000 property reads/writes a day (consumer) or 500,000 (Workspace).
+- One record is one property of about 10 + identity + 44 characters: roughly 3,000 records with the longest names, about 6,000 with typical ones. Editor deletes remove the entry; only rows removed by hand leave one behind.
+- Run `solarRegistryReport` from the editor to see the size, and `solarPruneRegistry` to remove entries whose record has no row. Pruning cannot make a row verified; a row put back afterwards must be saved again.
+- When properties cannot be written: a save stops before touching the Sheet (`hold_unavailable`) or is reported as `record_not_registered` and stays non-public; a delete stops with `record_not_removed`.
+- When properties cannot be read: the evidence read fails and the board keeps the last verified copy (up to 24 h).
+- When they are cleared: rows show `superseded` until re-saved.
+- If `SOLAR_SIGNING_SECRET` is missing or changed, nothing is verified and the public board is empty. This is deliberate.

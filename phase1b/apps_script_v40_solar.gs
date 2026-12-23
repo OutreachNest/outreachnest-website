@@ -1,5 +1,5 @@
 /**
- * OutreachNest Apps Script v40 (revision 5) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
+ * OutreachNest Apps Script v40 (revision 6) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
  * NOT DEPLOYED. Keep the current deployment version as rollback (deploy this as a NEW version of the SAME deployment).
  *
  * Owner steps in the live project (do NOT paste the repository Code.gs over it):
@@ -7,13 +7,11 @@
  *     Without it nothing can be saved as verified and no row reads as verified.
  *  1. Replace readAllSolarRows_ and handleSolarPost_ with everything below.
  *     doGet stays as it is: ?type=solar keeps returning the six legacy fields, to anyone, whatever parameters are added.
- *  2. In doPost, extend the one solar routing condition so it also matches 'solar-upsert-v2' and 'solar-delete-v2':
- *       if (/^solar-(upsert|delete)(-v2)?$/.test(body.action)) { return handleSolarPost_(body); }
- *     If step 2 is missed, v2 requests stop at the fuel path's date check and write nothing.
- *  2b. In doPost, after the secret check and BEFORE the script lock, add:
+ *  2. In doPost, directly AFTER the secret check and BEFORE the script lock, add these two lines, and remove the old solar route:
  *       if (body.action === 'solar-read-v2') { return handleSolarRead_(body); }
- *     This is the only way to read evidence fields. It checks FUEL_API_SECRET itself (the credential the Worker already holds; no new secret).
- *     If step 2b is missed, the new Worker publishes nothing as verified.
+ *       if (/^solar-(upsert|delete)(-v2)?$/.test(body.action)) { return handleSolarPost_(body); }
+ *     Both handlers check FUEL_API_SECRET themselves and take the script lock themselves, so they stay safe whatever the rest of doPost does.
+ *     If the lines are missed: v2 writes stop at the fuel path's date check (nothing written) and nothing is published as verified.
  *  3. Run setupSolarColumnsV40 once.
  *
  * Row states (decided from columns F–O):
@@ -26,6 +24,9 @@
  * Hold marker: before a full write the script records SOLAR_HOLD_<category|name> in Script Properties and removes it only after a
  * confirmed save, confirmed restoration or confirmed quarantine. A held row is never reported as verified (status "unconfirmed").
  * A complete, confirmed re-save of the record, or deleting it, releases a left-over hold.
+ * Locking: every solar write, delete and evidence read runs under the script lock, so a reader never sees a row mid-write.
+ * The hold marker covers what a lock cannot: an execution that is killed. It stays after a quarantine until the row is deleted or re-saved.
+ * Two rows with the same category+name are reported as "duplicate", never as verified.
  * Delete actions without "-v2" (the Worker on main) can only delete legacy rows.
  *
  * Writes are NOT a transaction: Google Sheets has none. A write is read back and, on failure, the previous cells are put back.
@@ -46,11 +47,16 @@ function setupSolarColumnsV40() {            // owner runs once from the editor;
   var sh = getSolarSheet_();
   if (!solarSigningSecret_()) throw new Error('Add the SOLAR_SIGNING_SECRET script property (32+ characters, not the fuel secret) first.');
   if (sh.getMaxColumns() < SOLAR_NCOL_) sh.insertColumnsAfter(sh.getMaxColumns(), SOLAR_NCOL_ - sh.getMaxColumns());
-  for (var c = 6; c <= SOLAR_NCOL_; c++) {
-    var cell = sh.getRange(1, c);
-    if (String(cell.getValue() || '').trim() === '') cell.setValue(SOLAR_COLS_[c - 1]);
-    else if (String(cell.getValue()).trim() !== SOLAR_COLS_[c - 1]) throw new Error('Header mismatch in column ' + c + ' — stop.');
+  var last = sh.getLastRow(), blank = [];
+  for (var c = 6; c <= SOLAR_NCOL_; c++) {             // check every column before writing any header
+    var head = String(sh.getRange(1, c).getValue() || '').trim();
+    if (head === '') {
+      if (last > 1 && sh.getRange(2, c, last - 1, 1).getValues().some(function (r) { return solarCell_(r[0]) !== ''; }))
+        throw new Error('Column ' + c + ' has data but no header — move it away first.');
+      blank.push(c);
+    } else if (head !== SOLAR_COLS_[c - 1]) throw new Error('Header mismatch in column ' + c + ' — stop.');
   }
+  blank.forEach(function (col) { sh.getRange(1, col).setValue(SOLAR_COLS_[col - 1]); });
 }
 
 function solarIsoDate_(v) {
@@ -122,7 +128,8 @@ function readSolarRowsFull_(sheet) {
   var ncol = Math.min(Math.max(sheet.getLastColumn(), 5), SOLAR_NCOL_);
   var data = sheet.getRange(2, 1, last - 1, ncol).getValues();
   var holdsAfter = solarHolds_();
-  var rows = [];
+  var rows = [], seen = {};
+  data.forEach(function (r) { var k = '#' + solarKey_(solarCell_(r[0]), solarCell_(r[1])); seen[k] = (seen[k] || 0) + 1; });
   for (var i = 0; i < data.length; i++) {
     var r = data[i];
     var cat = solarCell_(r[0]), name = solarCell_(r[1]);
@@ -130,6 +137,7 @@ function readSolarRowsFull_(sheet) {
     var price = parseFloat(r[2]);
     var state = solarRowState_(r);
     if (state === 'verified' && (!holdsBefore || !holdsAfter || holdsBefore[solarHoldKey_(solarKey_(cat, name))] !== undefined || holdsAfter[solarHoldKey_(solarKey_(cat, name))] !== undefined)) state = 'unconfirmed';
+    if ((state === 'verified' || state === 'unconfirmed') && seen['#' + solarKey_(cat, name)] > 1) state = 'duplicate';
     var status = state === 'legacy' ? '' : state === 'verified' ? solarCell_(r[12]) : state;
     rows.push({
       sheetRow: i + 2, category: cat, name: name,
@@ -165,21 +173,35 @@ function solarApiSecretOk_(given) {
   return diff === 0;
 }
 
+// Runs fn under the script lock. A caller that already holds it through another Lock object is unaffected: tryLock then has no effect.
+function solarLocked_(waitMs, fn) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(waitMs)) return solarReply_({ ok: false, error: 'Server busy — lock timeout. Retry shortly.' });
+  try { return fn(); } finally { lock.releaseLock(); }
+}
+
 // Full evidence rows, for the Worker only. POST, so the credential is never in a URL. Reads only.
 function handleSolarRead_(body) {
   try {
     if (!body || !solarApiSecretOk_(body.secret)) return jsonOut_({ ok: false, error: 'Unauthorized.' });
+    return solarLocked_(5000, solarReadLocked_);
+  } catch (e) { return solarReply_({ ok: false, error: 'read_failed' }); }
+}
+
+function solarReadLocked_() {
     var rows = readSolarRowsFull_(getSolarSheet_()), groups = {};
     rows.forEach(function (r) {
       var cat = r.category || 'Other';
       (groups[cat] = groups[cat] || []).push({ name: r.name, price: r.price, unit: r.unit, updatedAt: r.updatedAt });
     });
     return solarReply_({ ok: true, count: rows.length, items: rows, groups: groups });
-  } catch (e) { return solarReply_({ ok: false, error: 'read_failed' }); }
 }
 
 function handleSolarPost_(body) {
-  try { return handleSolarWrite_(body); }
+  try {
+    if (!body || !solarApiSecretOk_(body.secret)) return jsonOut_({ ok: false, error: 'Unauthorized.' });
+    return solarLocked_(10000, function () { return handleSolarWrite_(body); });
+  }
   catch (e) { return solarReply_({ ok: false, error: e.message }); }
 }
 
@@ -226,6 +248,7 @@ function handleSolarWrite_(body) {
     values.push(solarHash_(values));                          // throws before any write when the signing secret is missing
   }
 
+  if (!old && [cat, name, unit].some(function (s) { return /^[=+\-@]/.test(s) || /[\u0000-\u001f]/.test(s); })) throw new Error('Invalid text in category, name or unit.');
   if (old) {
     if (!full && state !== 'legacy') return solarReply_({ ok: false, error: 'evidence_required: this row is ' + state + '; a four-field write is not allowed.' });
     if (full && state === 'incomplete') return solarReply_({ ok: false, error: 'unexpected_row_data: row ' + old.sheetRow + ' has data in F-O that was never verified. Check it in the Sheet.' });
@@ -245,7 +268,7 @@ function solarHeldWrite_(sheet, oldRow, values, key) {
   } catch (e) { return solarReply_({ ok: false, error: 'hold_unavailable: the safety marker could not be recorded; nothing was written.' }); }
   var out = solarWriteRow_(sheet, oldRow, values, true);
   // Putting back a row that was already held brings back unconfirmed cells, so that hold stays.
-  var release = out.state === 'saved' || out.state === 'quarantined' || (out.state === 'restored' && !wasHeld);
+  var release = out.state === 'saved' || (out.state === 'restored' && !wasHeld);   // after a quarantine the marker stays until delete or re-save
   if (release && !solarRelease_(key) && out.state === 'saved') {
     return solarReply_({ ok: false, error: 'hold_not_cleared: saved, but still marked unconfirmed. Save the record again.' });
   }
@@ -264,6 +287,8 @@ function solarWriteRow_(sheet, oldRow, values, full) {
   if (oldRow) {                       // snapshot first; if this fails nothing has been changed
     var src = sheet.getRange(sheetRow, 1, 1, width);
     before = { values: src.getValues(), formulas: src.getFormulas(), formats: src.getNumberFormats() };
+    if (solarKey_(before.values[0][0], before.values[0][1]) !== solarKey_(values[0], values[1]))   // rows moved by hand since they were listed
+      return { state: 'restored', reply: solarReply_({ ok: false, error: 'row_moved: the Sheet changed while saving; nothing was written.', sheetState: 'restored' }) };
   } else {
     try { sheet.insertRowBefore(2); SpreadsheetApp.flush(); }
     catch (e) {
@@ -337,7 +362,7 @@ function solarRestore_(sheet, sheetRow, before, lastBefore) {
       range.setNumberFormats(before.formats);
       range.setValues([before.values[0].map(function (v, i) {
         if (before.formulas[0][i]) return before.formulas[0][i];
-        return typeof v === 'string' && v.charAt(0) === '=' ? "'" + v : v;   // literal text must not come back as a formula
+        return typeof v === 'string' && /^[=+]/.test(v) ? "'" + v : v;   // literal text must not come back as a formula
       })]);
     }
   } catch (e) { error = String(e.message); }
@@ -357,6 +382,8 @@ function solarRestore_(sheet, sheetRow, before, lastBefore) {
 
 function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
   var original = '';
+  var at = sheet.getRange(sheetRow, 1, 1, 2).getValues()[0];      // never delete whatever moved into this position
+  if (solarKey_(at[0], at[1]) !== key) return solarReply_({ ok: false, error: 'row_moved: the Sheet changed while deleting; nothing was removed.' });
   try { sheet.deleteRow(sheetRow); }
   catch (e) { original = String(e.message); }
   try { SpreadsheetApp.flush(); }

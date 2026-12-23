@@ -17,13 +17,70 @@ function validSolarCategory_(v) { var s = String(v || '').trim(); if (!s || s.le
 function validSolarName_(v) { var s = String(v || '').trim(); if (!s || s.length > 100) throw new Error('Invalid name.'); return s; }
 function validSolarPrice_(v) { var n = parseFloat(v); if (!(n >= 1 && n <= 10000000)) throw new Error('Invalid price.'); return n; }
 
-function runSolarSheetSelfTest() {
-  var props = PropertiesService.getScriptProperties();
-  ['FUEL_API_SECRET', 'SOLAR_SIGNING_SECRET'].forEach(function (k) {
-    var v = props.getProperty(k);
-    if (v && v.indexOf('SELFTEST-') !== 0) throw new Error('This project already has a real ' + k + '. Stop: use a new empty project.');
-    if (!v) props.setProperty(k, 'SELFTEST-' + Utilities.getUuid() + Utilities.getUuid());
+// Refuses anything that is not a new, empty, standalone project. Writes nothing until every check has passed.
+function selftestGuard_() {
+  var stop = function (why) { throw new Error(why + ' Stop: use a new empty project.'); };
+  if (typeof doPost === 'function' || typeof doGet === 'function') stop('This project has web app handlers.');
+  if (typeof SpreadsheetApp.getActiveSpreadsheet === 'function' && SpreadsheetApp.getActiveSpreadsheet()) stop('This script is attached to a spreadsheet.');
+  var props = PropertiesService.getScriptProperties(), all = props.getProperties();
+  Object.keys(all).forEach(function (k) {
+    var ours = (k === 'FUEL_API_SECRET' || k === 'SOLAR_SIGNING_SECRET') ? String(all[k]).indexOf('SELFTEST-') === 0
+      : (k.indexOf('SOLAR_HOLD_') === 0 || k === 'SELFTEST_SHEET_ID');
+    if (!ours) stop('Unexpected script property "' + k + '".');
   });
+  ['FUEL_API_SECRET', 'SOLAR_SIGNING_SECRET'].forEach(function (k) {
+    if (!all[k]) props.setProperty(k, 'SELFTEST-' + Utilities.getUuid() + Utilities.getUuid());
+  });
+  return props;
+}
+function selftestRecord_(extra) {
+  var o = { action: 'solar-upsert-v2', secret: PropertiesService.getScriptProperties().getProperty('FUEL_API_SECRET'), category: 'Panels', name: 'ZZ-TEST', price: 100,
+    unit: 'per panel', brand: 'ZZ', model: '1/2', specs: '00550', source: 'Test only', sourceCount: 1, lastVerified: '2026-12-20', status: 'verified', gstTreatment: 'unknown', verifiedBy: 'Tester' };
+  Object.keys(extra || {}).forEach(function (k) { o[k] = extra[k]; });
+  return o;
+}
+
+// ── Manual check 1: concurrency. Run selftestHoldLock; while it runs, open the project in a second tab and run selftestWhileLocked.
+function selftestHoldLock() {
+  selftestGuard_();
+  var lock = LockService.getScriptLock(); lock.waitLock(1000);
+  Logger.log('Lock held for 60 seconds. Run selftestWhileLocked in the other tab NOW.');
+  try { Utilities.sleep(60000); } finally { lock.releaseLock(); }
+}
+function selftestWhileLocked() {
+  var props = selftestGuard_();
+  var write = JSON.parse(handleSolarPost_(selftestRecord_()).getContent());
+  var read = JSON.parse(handleSolarRead_({ secret: props.getProperty('FUEL_API_SECRET') }).getContent());
+  var ok = /busy/i.test(write.error || '') && /busy/i.test(read.error || '') && read.items === undefined;
+  Logger.log((ok ? 'PASS' : 'FAIL (was selftestHoldLock still running?)') + ' write: ' + write.error + ' | read: ' + read.error);
+}
+
+// ── Manual check 2: interrupted execution. Run selftestInterrupt and wait until Apps Script kills it (about 6 minutes,
+// "Exceeded maximum execution time" is the EXPECTED result). Then run selftestAfterInterrupt.
+function selftestInterrupt() {
+  var props = selftestGuard_();
+  var ss = SpreadsheetApp.create('ZZ Solar interrupt test ' + new Date().toISOString());
+  ss.setSpreadsheetTimeZone('Asia/Karachi');
+  SELFTEST_SHEET_ = ss.getSheets()[0];
+  SELFTEST_SHEET_.getRange(1, 1, 1, 5).setValues([['Category', 'Name', 'Price', 'Unit', 'UpdatedAt']]);
+  setupSolarColumnsV40();
+  props.setProperty('SELFTEST_SHEET_ID', ss.getId());
+  var real = solarHash_, n = 0;
+  solarHash_ = function (r) { if (++n === 3) { SpreadsheetApp.flush(); Utilities.sleep(240000); Utilities.sleep(240000); } return real(r); };   // stalls after the row is written
+  handleSolarPost_(selftestRecord_());
+  Logger.log('FAIL: the execution was not interrupted.');
+}
+function selftestAfterInterrupt() {
+  var props = selftestGuard_();
+  var ss = SpreadsheetApp.openById(props.getProperty('SELFTEST_SHEET_ID'));
+  var rows = readSolarRowsFull_(SELFTEST_SHEET_ = ss.getSheets()[0]);
+  var row = rows.filter(function (r) { return r.name === 'ZZ-TEST'; })[0];
+  var ok = !row || row.status !== 'verified';
+  Logger.log((ok ? 'PASS' : 'FAIL') + ' interrupted row: ' + (row ? row.status : 'not written') + '. Delete the spreadsheet: ' + ss.getUrl());
+}
+
+function runSolarSheetSelfTest() {
+  var props = selftestGuard_();
   var ss = SpreadsheetApp.create('ZZ Solar self-test ' + new Date().toISOString());
   ss.setSpreadsheetTimeZone('Asia/Karachi');
   var sh = SELFTEST_SHEET_ = ss.getSheets()[0];
@@ -34,7 +91,8 @@ function runSolarSheetSelfTest() {
   function check(name, ok, detail) { if (!ok) fails++; lines.push((ok ? 'PASS ' : 'FAIL ') + name + (detail ? '  [' + detail + ']' : '')); }
   function info(name, detail) { lines.push('INFO ' + name + '  [' + detail + ']'); }
   function type(v) { return Object.prototype.toString.call(v).slice(8, -1); }
-  function post(b) { return JSON.parse(handleSolarPost_(b).getContent()); }
+  var secret = props.getProperty('FUEL_API_SECRET');
+  function post(b) { return JSON.parse(handleSolarPost_(copy(b, { secret: secret })).getContent()); }
   function row(name) { return readSolarRowsFull_(sh).filter(function (r) { return r.name === name; })[0]; }
   function holds() { return Object.keys(props.getProperties()).filter(function (k) { return k.indexOf('SOLAR_HOLD_') === 0; }); }
   function step(name, fn) { try { fn(); } catch (e) { check(name, false, 'threw: ' + e.message); } }
@@ -44,6 +102,11 @@ function runSolarSheetSelfTest() {
   function copy(o, extra) { var c = {}; Object.keys(o).forEach(function (k) { c[k] = o[k]; }); Object.keys(extra).forEach(function (k) { c[k] = extra[k]; }); return c; }
 
   step('columns', function () {
+    if (sh.getMaxColumns() < 8) sh.insertColumnsAfter(sh.getMaxColumns(), 8 - sh.getMaxColumns());
+    sh.getRange(2, 8).setValue('stray');
+    var refused = false; try { setupSolarColumnsV40(); } catch (e) { refused = true; }
+    check('setup refuses data under a blank header, writing no header', refused && sh.getRange(1, 6).getValue() === '');
+    sh.getRange(2, 8).setValue('');
     setupSolarColumnsV40();
     check('columns F-O created with headers', sh.getRange(1, 1, 1, 15).getValues()[0].join() === SOLAR_COLS_.join());
     check('existing row unchanged by setup', sh.getRange(2, 2, 1, 2).getValues()[0].join() === 'Legacy,28000');
@@ -107,6 +170,7 @@ function runSolarSheetSelfTest() {
     check('quarantine confirmed on the real sheet', r.ok === false && r.sheetState === 'quarantined', r.error + ' / ' + r.sheetState);
     check('quarantined row is not verified', row('ZZ-TEST').status !== 'verified', row('ZZ-TEST').status);
     check('quarantined row refuses a re-save', post(full).ok === false);
+    check('quarantine keeps the hold marker', holds().length === 1);
     var d = post({ action: 'solar-delete-v2', category: 'Panels', name: 'ZZ-TEST', cleanup: true });
     check('recovery: cleanup delete, then a new save verifies', d.ok === true && post(full).ok === true && row('ZZ-TEST').status === 'verified', d.error);
   });
@@ -115,14 +179,28 @@ function runSolarSheetSelfTest() {
     check('held row is unconfirmed', row('ZZ-TEST').status === 'unconfirmed', row('ZZ-TEST').status);
     check('complete re-save releases the hold', post(full).ok === true && holds().length === 0);
   });
+  step('duplicate rows', function () {
+    sh.insertRowAfter(sh.getLastRow());
+    var last = sh.getLastRow() + 1;
+    sh.getRange(2, 1, 1, 15).copyTo(sh.getRange(last, 1, 1, 15));
+    check('two rows with one identity are never verified', row('ZZ-TEST').status === 'duplicate', row('ZZ-TEST').status);
+    check('write to a duplicated record is refused', post(full).ok === false);
+    sh.deleteRow(last);
+    check('removing the copy restores verified', row('ZZ-TEST').status === 'verified', row('ZZ-TEST').status);
+  });
   step('authorization', function () {
+    var w = JSON.parse(handleSolarPost_(copy(full, { secret: 'wrong' })).getContent());
+    check('write refused without the credential', w.ok === false && w.error === 'Unauthorized.');
     var no = JSON.parse(handleSolarRead_({ secret: 'wrong' }).getContent());
     var yes = JSON.parse(handleSolarRead_({ secret: props.getProperty('FUEL_API_SECRET') }).getContent());
     check('read refused without the credential', no.ok === false && no.items === undefined);
     check('read allowed with the credential', yes.ok === true && yes.items.length === 2);
   });
   step('lock', function () {
-    var lock = LockService.getScriptLock(); check('script lock can be taken', lock.tryLock(1000)); lock.releaseLock();
+    var a = LockService.getScriptLock(), b = LockService.getScriptLock();
+    check('script lock can be taken', a.tryLock(1000));
+    check('a second Lock object in the same execution is not blocked', b.tryLock(1000));
+    a.releaseLock();
   });
   step('delete', function () {
     var r = post({ action: 'solar-delete', category: 'Panels', name: 'ZZ-TEST' });

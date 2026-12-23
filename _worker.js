@@ -1819,9 +1819,11 @@ async function svLookupPrev(env, v) {
   } catch (e) { return { prevPrice: null, prevLookup: 'unavailable' }; }
 }
 const SOLAR_SCHEMA = 2;   // must match SOLAR_SCHEMA_ in the Apps Script solar patch
+const SOLAR_FRESH_MS = 60000, SOLAR_RETRY_MS = 15000;
+const solarReadFailed = new WeakMap();   // per isolate, keyed by the KV binding: time of the last failed Sheet read
 function svUpstreamCode(msg) {
   const m = String(msg || '');
-  const own = /^(duplicate_record|evidence_required|identity_conflict|unexpected_row_data|modified_row|cleanup_not_needed|signing_secret_missing|write_failed|readback_failed|write_not_verified|restore_failed|delete_failed|delete_unconfirmed|hold_unavailable|hold_not_cleared)\b/.exec(m);
+  const own = /^(duplicate_record|evidence_required|identity_conflict|unexpected_row_data|modified_row|cleanup_not_needed|signing_secret_missing|write_failed|readback_failed|write_not_verified|restore_failed|delete_failed|delete_unconfirmed|hold_unavailable|hold_not_cleared|row_moved)\b/.exec(m);
   if (own) return ['upstream_' + own[1], /^(write|readback|restore|delete|signing|hold)/.test(own[1]) ? 502 : 409];
   if (/busy|lock/i.test(m)) return ['upstream_busy', 503];
   if (/unauthori|secret|forbidden/i.test(m)) return ['upstream_unauthorized', 502];
@@ -3542,10 +3544,26 @@ const __siteWorker = {
           });
         };
 
+        const verifierSession = await solarIsVerifierSession();
+        // The board never shows who verified a record; it only needs the field to be present. Names stay with signed-in verifiers.
+        const solarNoName = (i) => { const o = Object.assign({}, i); Object.keys(o).forEach((k) => { if (SOLAR_ALIAS.verifier.indexOf(k.toLowerCase().replace(/[^a-z0-9]/g, '')) >= 0 && solarStr(o[k])) o[k] = 'withheld'; }); return o; };
+
         let solarData = null;
 
+        // Public requests reuse a recent copy, so visitors (or a flood) do not each start an Apps Script run. Writes delete the copy.
+        if (!verifierSession) {
+          try {
+            const c = JSON.parse(await env.LICENSE_KV.get('solar_prices'));
+            const age = Date.now() - (c && c.sheetAt);
+            const failedJustNow = Date.now() - (solarReadFailed.get(env.LICENSE_KV) || 0) < SOLAR_RETRY_MS;
+            if (c && Array.isArray(c.allItems) && c.sheetAt && ((age >= 0 && age < SOLAR_FRESH_MS) || failedJustNow))
+              solarData = Object.assign({}, c, { allItems: c.allItems.map(solarNormItem), source: 'kv-cache' });
+          } catch (eC) {}
+        }
+
         // Step 1: Try Google Sheet via Apps Script (PRIMARY)
-        if (SOLAR_SHEET_APPS_URL) {
+        if (!solarData && SOLAR_SHEET_APPS_URL) {
+          const startedAt = Date.now();
           try {
             // Evidence fields come only from an authenticated POST (secret in the body, server side; never in a URL or a response).
             const shCall = async (u, init) => JSON.parse(await (await fetch(u, Object.assign({ signal: AbortSignal.timeout(8000) }, init))).text());
@@ -3553,7 +3571,8 @@ const __siteWorker = {
             // A reply without solarSchema means the script has no such route (or refused): use the public six-field read, which can verify nothing.
             // A busy script or a network error goes to the KV copy instead.
             if (shData.solarSchema !== SOLAR_SCHEMA && !/busy|lock/i.test(String(shData.error || ''))) shData = await shCall(SOLAR_SHEET_APPS_URL + '?type=solar', { method: 'GET' });
-            if (shData.ok && Array.isArray(shData.items) && shData.items.length > 0) {
+            // An empty Sheet from the authenticated read is a real answer: deleted records must not come back from the KV copy.
+            if (shData.ok && Array.isArray(shData.items) && (shData.items.length > 0 || shData.solarSchema === SOLAR_SCHEMA)) {
               // Build panels/inverters/batteries structure from Sheet items
               const items     = shData.items.map(solarNormItem);
               const panels    = items.filter(i => /panel/i.test(i.category));
@@ -3573,10 +3592,11 @@ const __siteWorker = {
               };
               // Sync to KV
               // The KV copy can outlive a rollback to a Worker that does not filter: no sheetRow, and no evidence for unverified rows.
-              const solarCopy = (i) => { if (!solarVerifiedRecord(i)) return { category:i.category, name:i.name, price:i.price, unit:i.unit, updatedAt:i.updatedAt }; const o = Object.assign({}, i); delete o.sheetRow; return o; };
-              try { await env.LICENSE_KV.put('solar_prices', JSON.stringify(Object.assign({}, solarData, { allItems: items.map(solarCopy) })), {expirationTtl: 86400}); } catch(eS){}
+              const solarCopy = (i) => { if (!solarVerifiedRecord(i)) return { category:i.category, name:i.name, price:i.price, unit:i.unit, updatedAt:i.updatedAt }; const o = solarNoName(i); delete o.sheetRow; return o; };
+              try { await env.LICENSE_KV.put('solar_prices', JSON.stringify(Object.assign({}, solarData, { sheetAt: startedAt, allItems: items.map(solarCopy) })), {expirationTtl: 86400}); } catch(eS){}
             }
           } catch(shErr) {}
+          if (!solarData) solarReadFailed.set(env.LICENSE_KV, Date.now());
         }
 
         // Step 2: KV fallback
@@ -3602,7 +3622,10 @@ const __siteWorker = {
         if (!solarData) solarData = SOLAR_UNAVAILABLE;
 
         // Public callers get verified records only; a valid verifier session keeps the full payload (the admin editor lists/deletes unverified rows).
-        if (solarData !== SOLAR_UNAVAILABLE && !(await solarIsVerifierSession())) solarData = solarPublicView(solarData);
+        if (solarData !== SOLAR_UNAVAILABLE) {
+          delete solarData.sheetAt;
+          if (!verifierSession) { solarData = solarPublicView(solarData); solarData.allItems = solarData.allItems.map(solarNoName); }
+        }
 
         return new Response(JSON.stringify(solarData), {
           status: 200,
@@ -3613,7 +3636,7 @@ const __siteWorker = {
           }
         });
       } catch(e) {
-        return new Response('{"error":"solar_failed","msg":"' + e.message + '"}', { status:502, headers:{'Content-Type':'application/json'} });
+        return new Response('{"error":"solar_failed"}', { status:502, headers:{'Content-Type':'application/json'} });
       }
     }
 
@@ -5764,6 +5787,7 @@ async function fetchAndSaveSolarPrices(env) {
       if (ex.savedAt && (Date.now() - ex.savedAt) < 86400000 * 6) {
         return; // data is < 6 days old — skip scrape
       }
+      if (ex.source === 'google-sheet') return; // scraped prices carry no evidence; never replace the verified Sheet copy with them
     }
   } catch(e) {}
 

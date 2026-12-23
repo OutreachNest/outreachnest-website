@@ -46,7 +46,7 @@ const KEYS = ['panels', 'inverters', 'batteries', 'others', 'allItems', 'groups'
 // ───────── B. mixed records
 { const ev = V(), r = await publish([...SEED, ev]);
   t('B1 exactly the verified record is public in allItems and panels; other arrays empty', r.b.allItems.length === 1 && r.b.panels.length === 1 && r.b.inverters.length === 0 && r.b.batteries.length === 0 && r.b.others.length === 0);
-  const o = Object.assign({}, ev); delete o.sheetRow;
+  const o = Object.assign({}, ev, { verifiedBy: 'withheld' }); delete o.sheetRow;
   t('B2 verified record keeps EVERY original field unchanged (only sheetRow removed)', JSON.stringify(r.b.allItems[0]) === JSON.stringify(o));
   t('B3 groups rebuilt from the verified record only, EXACT existing shape {name,price,unit,updatedAt}; a record without a name column is identified by brand + model', Object.keys(r.b.groups).join() === 'Panels' && r.b.groups.Panels.length === 1 && Object.keys(r.b.groups.Panels[0]).sort().join() === 'name,price,unit,updatedAt' && r.b.groups.Panels[0].name === 'BrandA M1' && r.b.groups.Panels[0].price === 25000 && r.b.groups.Panels[0].unit === 'per panel' && r.b.groups.Panels[0].updatedAt === '2026-12-12');
   t('B4 top-level updatedAt = newest verified record day', r.b.updatedAt === '2026-12-12');
@@ -70,7 +70,7 @@ const KEYS = ['panels', 'inverters', 'batteries', 'others', 'allItems', 'groups'
   // aliases used by the page
   const al = { sheetRow: 12, Category: 'Batteries', Brand: 'B', Model: 'Q', Specifications: '5 kWh LiFePO4', Price: '380,000', Unit: 'per unit', Source: 'Dealer quote', Sources: '2', 'Verified On': '2026-12-12', Status: 'verified', 'Verified By': 'Ali', updatedAt: '2026-12-12', solarSchema: 2 };
   let r = await ok('Sheet-style headers (spaces/capitals, Specifications, Sources, Verified On, Status, Verified By) + "380,000"', al);
-  t('C alias record is copied verbatim into allItems and grouped under its category', JSON.stringify(r.b.allItems[0]) === JSON.stringify((() => { const c = Object.assign({}, al); delete c.sheetRow; return c; })()) && r.b.batteries.length === 1);
+  t('C alias record is copied verbatim into allItems and grouped under its category', JSON.stringify(r.b.allItems[0]) === JSON.stringify((() => { const c = Object.assign({}, al, { 'Verified By': 'withheld' }); delete c.sheetRow; return c; })()) && r.b.batteries.length === 1);
   await ok('alias specification (singular) + sourcecount + verifiedon + verificationstatus + verifier', V({ verificationStatus: undefined, specs: undefined, specification: '550 W', verifiedBy: undefined, verifier: 'Ali', lastVerified: undefined, verifiedOn: '2026-12-12', sourceCount: undefined, sources: 3, status: 'Verified' }));
   await ok('verifieddate alias', V({ lastVerified: undefined, verifiedDate: '2026-12-12' }));
   await ok('status "VERIFIED" (case-insensitive like the page) and padded values', V({ verificationStatus: ' VERIFIED ', brand: ' BrandA ' }));

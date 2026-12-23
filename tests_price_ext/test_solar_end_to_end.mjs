@@ -28,13 +28,13 @@ function script(mode) {
     SpreadsheetApp: { openById: () => ({ getSpreadsheetTimeZone: () => 'Asia/Karachi', getSheetByName: (n) => (n === 'Solar Prices' ? sheet : null) }), flush() {} },
     Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
-    LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
+    LockService: { getScriptLock: () => ({ waitLock() {}, tryLock: () => true, releaseLock() {} }) },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k === 'FUEL_API_SECRET' ? FUEL_SECRET : k === 'SOLAR_SIGNING_SECRET' ? 'TEST_SIGNING_'.repeat(3) : null), setProperty() {}, deleteProperty() {}, getProperties: () => ({}) }) }, Logger: { log() {} } };
   let code = fs.readFileSync(root + 'Code.gs', 'utf8');
   const OLD_ROUTE = "body.action === 'solar-upsert' || body.action === 'solar-delete'";
   if (!code.includes(OLD_ROUTE)) throw new Error('doPost routing line moved');
   if (mode === 'v40') code = code.replace(OLD_ROUTE, "/^solar-(upsert|delete)(-v2)?$/.test(body.action)");
-  if (mode === 'v40') code = code.replace('  // ── 3. Lock', "  if (body.action === 'solar-read-v2') { return handleSolarRead_(body); }\n  // ── 3. Lock");
+  if (mode === 'v40') code = code.replace('  // ── 3. Lock', "  if (body.action === 'solar-read-v2') { return handleSolarRead_(body); }\n  if (/^solar-(upsert|delete)(-v2)?$/.test(body.action)) { return handleSolarPost_(body); }\n  // ── 3. Lock");
   vm.createContext(c); vm.runInContext(code, c);
   if (mode !== 'old') vm.runInContext(fs.readFileSync(root + 'phase1b/apps_script_v40_solar.gs', 'utf8'), c);
   return { sheet, c };
@@ -84,7 +84,7 @@ let r = await write('/api/solar-update', full);
 t('verified save succeeds', r.s === 200 && r.b.ok === true);
 t('sheet row carries evidence; verifier name is set by the server', GS.sheet.rows[1][5] === 'ZZ' && GS.sheet.rows[1][11] === 'Test Editor' && GS.sheet.rows[1][12] === 'verified');
 p = await pub();
-t('public API returns exactly the verified record', p.allItems.length === 1 && p.allItems[0].brand === 'ZZ' && p.allItems[0].verifiedBy === 'Test Editor' && p.panels.length === 1);
+t('public API returns exactly the verified record', p.allItems.length === 1 && p.allItems[0].brand === 'ZZ' && p.allItems[0].verifiedBy === 'withheld' && !JSON.stringify(p).includes('Test Editor') && p.panels.length === 1);
 t('public API exposes no sheetRow and no legacy price', !/sheetRow|28500|85000/.test(JSON.stringify(p)));
 t('board classifies the returned record as verified', seClassify(p.allItems[0], Date.now()).state === 'verified');
 t('legacy rows A-E unchanged by the verified save', snap() === before);

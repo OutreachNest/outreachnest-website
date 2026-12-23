@@ -7,7 +7,7 @@ let maxCols = 5;
 const sheet = {
   getMaxColumns: () => maxCols, insertColumnsAfter: (_, n) => { maxCols += n; }, getLastRow: () => rows.length,
   getLastColumn: () => Math.max(...rows.map((r) => r.length)), getParent: () => ss,
-  insertRowBefore: (r) => { rows.splice(r - 1, 0, []); shift(r, 1); }, deleteRow: (r) => { rows.splice(r - 1, 1); shift(r, -1); },
+  insertRowBefore: (r) => { rows.splice(r - 1, 0, []); shift(r, 1); }, deleteRow: (r) => { rows.splice(r - 1, 1); shift(r, -1); }, insertRowAfter: () => {},
   getRange(r, c, nr = 1, nc = 1) {
     const grid = (f) => Array.from({ length: nr }, (_, i) => Array.from({ length: nc }, (_, j) => f(r + i, c + j)));
     const put = (y, x, v) => { while (rows.length < y) rows.push([]); const k = y + ':' + x; delete formulas[k];
@@ -18,6 +18,7 @@ const sheet = {
       setValues: (v) => v.forEach((line, i) => line.forEach((x, j) => put(r + i, c + j, x))), setValue: (v) => put(r, c, v), setFormula: (v) => put(r, c, v),
       getFormulas: () => grid((y, x) => formulas[y + ':' + x] || ''), getFormula: () => api.getFormulas()[0][0],
       getNumberFormats: () => grid((y, x) => formats[y + ':' + x] || ''), getNumberFormat: () => api.getNumberFormats()[0][0],
+      copyTo: (d) => { const v = api.getValues(); d.setValues(v.map((l) => l.map((x) => (typeof x === 'string' && x.startsWith('=') ? "'" + x : x)))); },
       setNumberFormats: (v) => v.forEach((line, i) => line.forEach((x, j) => { formats[(r + i) + ':' + (c + j)] = x; })), setNumberFormat: (v) => { formats[r + ':' + c] = v; },
     };
     return api;
@@ -40,4 +41,10 @@ t('self-test script runs to the end with every check passing on the stand-in', /
 props.FUEL_API_SECRET = 'something-real';
 let refused = false; try { vm.runInContext('runSolarSheetSelfTest()', c); } catch (e) { refused = /new empty project/.test(e.message); }
 t('self-test refuses to run in a project that already has a real secret', refused);
+delete props.FUEL_API_SECRET; props.OTHER_SERVICE_KEY = 'x';
+let refused2 = false; try { vm.runInContext('runSolarSheetSelfTest()', c); } catch (e) { refused2 = /new empty project/.test(e.message); }
+t('self-test refuses a project holding any other script property', refused2 && !props.FUEL_API_SECRET);
+delete props.OTHER_SERVICE_KEY; c.doPost = () => {};
+let refused3 = false; try { vm.runInContext('runSolarSheetSelfTest()', c); } catch (e) { refused3 = /web app handlers/.test(e.message); }
+t('self-test refuses a project with web app handlers', refused3);
 console.log(`solar self-test smoke (stand-in only): ${pass} passed, ${fail} failed`); if (fail) process.exitCode = 1;

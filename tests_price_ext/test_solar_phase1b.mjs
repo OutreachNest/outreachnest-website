@@ -43,7 +43,8 @@ const sheet = { getLastRow: () => rows.length, getLastColumn: () => 15, getMaxCo
 const ctx = { SpreadsheetApp: { flush() {} }, Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...createHmac('sha256', k).update(v).digest()] }, PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k === 'SOLAR_SIGNING_SECRET' ? 'TEST_SIGNING_'.repeat(3) : /^SOLAR_HOLD_/.test(k) ? null : 'TEST_FUEL'), setProperty() {}, deleteProperty() {}, getProperties: () => ({}) }) }, Buffer, jsonOut_: (o) => o, getSolarSheet_: () => sheet, todayStr_: () => '17 Dec 2026',
   validSolarPrice_: (v) => { const n = parseFloat(v); if (!(n >= 1)) throw new Error('bad'); return n; }, validSolarCategory_: (v) => String(v).trim(), validSolarName_: (v) => String(v).trim(), Date, Object, String, Math, parseFloat, isNaN, Number };
 vm.createContext(ctx); vm.runInContext(gs, ctx);
-const h = (b) => vm.runInContext('handleSolarPost_', ctx)(b);
+ctx.LockService = { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) };
+const h = (b) => vm.runInContext('handleSolarPost_', ctx)({ secret: 'TEST_FUEL', ...b });
 const legacyRowBefore = JSON.stringify(rows[1]);
 let r = h({ action: 'solar-upsert', category: 'Panels', name: 'Longi 550W Mono PERC', price: 29000, unit: 'per panel' });
 t('v39-compatible legacy update works and leaves F–N untouched', r.ok && rows[1][2] === 29000 && !rows[1][5]);

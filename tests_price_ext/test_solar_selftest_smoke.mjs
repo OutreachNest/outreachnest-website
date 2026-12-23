@@ -25,10 +25,11 @@ const sheet = {
   },
 };
 function shift(from, by) { for (const m of [formulas, formats]) { const next = {}; for (const [k, v] of Object.entries(m)) { const [y, x] = k.split(':').map(Number); if (by < 0 && y === from) continue; next[(y >= from ? y + by : y) + ':' + x] = v; } for (const k in m) delete m[k]; Object.assign(m, next); } }
-const ss = { getSheets: () => [sheet], setSpreadsheetTimeZone() {}, getSpreadsheetTimeZone: () => 'Asia/Karachi', getUrl: () => 'fake://sheet' };
+let logs = [];
+const ss = { getId: () => 'fake', getSheets: () => [sheet], setSpreadsheetTimeZone() {}, getSpreadsheetTimeZone: () => 'Asia/Karachi', getUrl: () => 'fake://sheet' };
 const c = { console,
-  SpreadsheetApp: { create: () => ss, flush() {} }, Logger: { log() {} },
-  Utilities: { getUuid: () => crypto.randomUUID(), formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
+  SpreadsheetApp: { create: () => ss, openById: () => ss, flush() {} }, Logger: { log: (m) => logs.push(m) },
+  Utilities: { sleep() { throw new Error('killed'); }, getUuid: () => crypto.randomUUID(), formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
   PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] ?? null, setProperty: (k, v) => { props[k] = v; }, deleteProperty: (k) => { delete props[k]; }, getProperties: () => ({ ...props }) }) },
   ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
   LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) }, Buffer,
@@ -38,6 +39,13 @@ vm.runInContext(fs.readFileSync(new URL('apps_script_v40_solar.gs', dir), 'utf8'
 const out = vm.runInContext('runSolarSheetSelfTest()', c);
 let pass = 0, fail = 0; const t = (n, ok) => { if (ok) pass++; else { fail++; console.log('  FAIL: ' + n); } };
 t('self-test script runs to the end with every check passing on the stand-in', /ALL CHECKS PASSED/.test(out)); if (fail) console.log(out);
+// manual checks, driven against the stand-in: a thrown sleep plays the part of the killed execution
+rows.length = 0; maxCols = 5; for (const k in formulas) delete formulas[k]; for (const k in formats) delete formats[k];
+const realRelease = c.solarRelease_; logs = []; vm.runInContext('selftestInterrupt()', c); c.solarRelease_ = realRelease; vm.runInContext('selftestAfterInterrupt()', c);
+t('interruption check passes on the stand-in', logs.some((m) => /^PASS interrupted row: unconfirmed, hold present/.test(m)));
+c.LockService = { getScriptLock: () => ({ tryLock: () => false, releaseLock() {} }) }; logs = []; vm.runInContext('selftestWhileLocked()', c);
+t('concurrency check reports PASS when the lock is held', logs.some((m) => /^PASS write: Server busy/.test(m)));
+c.LockService = { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) };
 props.FUEL_API_SECRET = 'something-real';
 let refused = false; try { vm.runInContext('runSolarSheetSelfTest()', c); } catch (e) { refused = /new empty project/.test(e.message); }
 t('self-test refuses to run in a project that already has a real secret', refused);

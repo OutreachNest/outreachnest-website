@@ -29,7 +29,7 @@ function script(mode) {
     Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, tryLock: () => true, releaseLock() {} }) },
-    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k === 'FUEL_API_SECRET' ? FUEL_SECRET : k === 'SOLAR_SIGNING_SECRET' ? 'TEST_SIGNING_'.repeat(3) : null), setProperty() {}, deleteProperty() {}, getProperties: () => ({}) }) }, Logger: { log() {} } };
+    PropertiesService: (() => { const mem = { FUEL_API_SECRET: FUEL_SECRET, SOLAR_SIGNING_SECRET: 'TEST_SIGNING_'.repeat(3) }; return { getScriptProperties: () => ({ getProperty: (k) => mem[k] ?? null, setProperty: (k, v) => { mem[k] = v; }, deleteProperty: (k) => { delete mem[k]; }, getProperties: () => ({ ...mem }) }) }; })(), Logger: { log() {} } };
   let code = fs.readFileSync(root + 'Code.gs', 'utf8');
   const OLD_ROUTE = "body.action === 'solar-upsert' || body.action === 'solar-delete'";
   if (!code.includes(OLD_ROUTE)) throw new Error('doPost routing line moved');

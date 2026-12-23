@@ -356,7 +356,7 @@ for (const [label, run] of [['delete', (g) => del(g)], ['update', (g) => up(g, {
   t('R5 copy older than 60s is refreshed from the Sheet', CALLS.length === 1);
   await w.write('/api/solar-update', { ...client, price: 111 }); CALLS = []; const n = await w.pubCached();
   t('R5 a write drops the copy, so the new price shows at once', CALLS.length === 1 && n.allItems[0].price === 111);
-  const aged = JSON.parse(await w.kv.get('solar_prices')); aged.sheetAt -= 61000; await w.kv.put('solar_prices', JSON.stringify(aged));
+  const aged = JSON.parse(await w.kv.get('solar_prices')); aged.sheetAt -= 61000; await w.kv.put('solar_prices', JSON.stringify(aged)); await w.kv.delete('solar_written_at');
   POST_DOWN = true; CALLS = []; await w.pubCached(); const first = CALLS.length; await w.pubCached(); POST_DOWN = false;
   t('R5 after a failed read the next public request does not retry at once', first > 0 && CALLS.length === first);
   const real = globalThis.fetch, jobs = [], copy = await w.kv.get('solar_prices');
@@ -367,4 +367,54 @@ for (const [label, run] of [['delete', (g) => del(g)], ['update', (g) => up(g, {
   del(GS); GS.sheet.rows.length = 1; const stored = JSON.parse(stale); stored.sheetAt -= 61000; await w.kv.put('solar_prices', JSON.stringify(stored));
   const p = await w.pubCached();
   t('R5 emptied Sheet -> empty board, old KV records do not come back', p.allItems.length === 0 && p.source === 'google-sheet' && !/ZZ-TEST/.test(await w.kv.get('solar_prices'))); }
+
+// ---- R6. replay registry, failed reads, write marker, documented install position
+{ const g = seeded(), old = g.sheet.rows[1].slice();
+  t('R6 update registers the new version', up(g, { ...full, price: 155 }).ok === true && row(g).status === 'verified');
+  g.sheet.rows[1] = old.slice();
+  t('R6 older signed row restored -> superseded', row(g).status === 'superseded');
+  const w = await worker(NEW); GS = g; const p = await w.pub(), e = await w.priv();
+  t('R6 superseded row is not public; verifier sees it', p.allItems.length === 0 && e.allItems.some((i) => i.status === 'superseded'));
+  t('R6 four-field write cannot bless it', up(g, four).ok === false && row(g).status === 'superseded');
+  t('R6 re-save recovers it', up(g, full).ok === true && row(g).status === 'verified'); }
+{ const g = seeded(), saved = g.sheet.rows[1].slice();
+  t('R6 delete removes the registry entry', del(g).ok === true && !Object.keys(g.props).some((k) => k.startsWith('SOLAR_REC_')));
+  g.sheet.rows.splice(1, 0, saved);
+  t('R6 deleted row restored -> superseded', row(g).status === 'superseded'); }
+{ const g = seeded(); for (const k of Object.keys(g.props)) if (k.startsWith('SOLAR_REC_')) delete g.props[k];
+  t('R6 registry lost -> nothing verified', row(g).status === 'superseded'); }
+{ const g = seeded(), old = g.sheet.rows[1].slice(); g.sheet.faults = { setProp: { n: 1, skip: 1 } };   // hold succeeds, registry fails
+  const r = up(g, { ...full, price: 155 }); g.sheet.faults = {};
+  t('R6 registry write fails -> reported, row not verified', code(r) === 'record_not_registered' && row(g).status !== 'verified');
+  g.sheet.rows[1] = old; t('R6 ...and the previous version does not come back as verified while held', row(g).status !== 'verified'); }
+{ const g = seeded(), before = snap(g); g.sheet.faults = { delProp: { n: 1 } }; const r = del(g); g.sheet.faults = {};
+  t('R6 registry cannot be cleared -> nothing deleted', code(r) === 'record_not_removed' && snap(g) === before && row(g).status === 'verified'); }
+{ const g = seeded(); g.sheet.faults = { delete: { n: 1 } }; const r = del(g); g.sheet.faults = {};
+  t('R6 delete fails -> row stays verified', code(r) === 'delete_failed' && row(g).status === 'verified'); }
+{ GS = seeded(); const w = await worker(NEW); await w.pub(); const good = await w.kv.get('solar_prices');
+  const st = JSON.parse(good); st.sheetAt -= 61000; await w.kv.put('solar_prices', JSON.stringify(st));
+  GS.props.FUEL_API_SECRET = 'rotated-' + 'x'.repeat(20); CALLS = []; const p = await w.pubCached();
+  t('R6 refused credential: no public-field fallback, last verified copy served and kept', CALLS.length === 1 && p.source === 'kv-cache' && p.allItems.length === 1 && (await w.kv.get('solar_prices')) === JSON.stringify(st)); }
+{ GS = seeded(); const w = await worker(NEW); await w.pub(); const preWrite = await w.kv.get('solar_prices');
+  await w.write('/api/solar-delete', id);
+  await w.kv.put('solar_prices', preWrite);                       // an in-flight older read stores its copy after the delete
+  const p = await w.pubCached();
+  t('R6 copy read before a write is not served fresh', p.allItems.length === 0);
+  await w.kv.put('solar_prices', preWrite); POST_DOWN = true; const q = await w.pubCached(); POST_DOWN = false;
+  t('R6 ...nor as outage fallback: the deleted record stays gone', q.allItems.length === 0); }
+{ const c = script(undefined, { patched: false });
+  let src = fs.readFileSync(root + 'Code.gs', 'utf8');
+  const anchor = "catch (pe) { return jsonOut_({ ok: false, error: 'Invalid JSON: ' + pe.message }); }";
+  const lines = "if (body && body.action === 'solar-read-v2') { return handleSolarRead_(body); }\n  if (body && /^solar-(upsert|delete)(-v2)?$/.test(body.action)) { return handleSolarPost_(body); }";
+  const header = fs.readFileSync(root + 'phase1b/apps_script_v40_solar.gs', 'utf8');
+  t('R6 the documented lines are the ones tested', lines.split('\n').every((l) => header.includes(l.trim())) && src.includes(anchor));
+  vm.runInContext(src.replace(anchor, anchor + '\n  ' + lines), c.c);      // old solar route left in place
+  vm.runInContext(header, c.c);
+  t('R6 lines right after parsing: write and read work', up(c, full).ok === true && rawPost(c, { action: 'solar-read-v2', secret: FUEL }).items.some((i) => i.status === 'verified'));
+  const before = snap(c);
+  t('R6 ...wrong secret still refused, nothing written', rawPost(c, { action: 'solar-delete-v2', secret: 'no', ...id }).error === 'Unauthorized.' && snap(c) === before);
+  c.sheet.locks = c.sheet.releases = 0; up(c, { ...full, price: 160 });
+  t('R6 ...one lock taken and released (no outer lock on solar actions)', c.sheet.locks === 1 && c.sheet.releases === 1);
+  const base = script(undefined, { patched: false });
+  t('R6 ...fuel and unknown actions answer as before', [{ date: '2026-12-22', petrol: 1, diesel: 1 }, { action: 'delete', date: '2026-12-22' }, { action: 'nope' }].every((b) => JSON.stringify(base.post(b)) === JSON.stringify(c.post(b)))); }
 summary('solar recovery and compatibility');

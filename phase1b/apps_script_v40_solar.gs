@@ -1,5 +1,5 @@
 /**
- * OutreachNest Apps Script v40 (revision 6) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
+ * OutreachNest Apps Script v40 (revision 7) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
  * NOT DEPLOYED. Keep the current deployment version as rollback (deploy this as a NEW version of the SAME deployment).
  *
  * Owner steps in the live project (do NOT paste the repository Code.gs over it):
@@ -7,11 +7,12 @@
  *     Without it nothing can be saved as verified and no row reads as verified.
  *  1. Replace readAllSolarRows_ and handleSolarPost_ with everything below.
  *     doGet stays as it is: ?type=solar keeps returning the six legacy fields, to anyone, whatever parameters are added.
- *  2. In doPost, directly AFTER the secret check and BEFORE the script lock, add these two lines, and remove the old solar route:
- *       if (body.action === 'solar-read-v2') { return handleSolarRead_(body); }
- *       if (/^solar-(upsert|delete)(-v2)?$/.test(body.action)) { return handleSolarPost_(body); }
- *     Both handlers check FUEL_API_SECRET themselves and take the script lock themselves, so they stay safe whatever the rest of doPost does.
- *     If the lines are missed: v2 writes stop at the fuel path's date check (nothing written) and nothing is published as verified.
+ *  2. In doPost, add these two lines directly AFTER the line that parses the request into `body`. Change and remove nothing else:
+ *       if (body && body.action === 'solar-read-v2') { return handleSolarRead_(body); }
+ *       if (body && /^solar-(upsert|delete)(-v2)?$/.test(body.action)) { return handleSolarPost_(body); }
+ *     Both handlers check FUEL_API_SECRET and take the script lock themselves, so they do not depend on where doPost does either.
+ *     The old solar route further down becomes unreachable. All other actions continue exactly as before.
+ *     If the lines are missed: v2 writes are rejected (nothing written) and nothing is published as verified.
  *  3. Run setupSolarColumnsV40 once.
  *
  * Row states (decided from columns F–O):
@@ -27,6 +28,8 @@
  * Locking: every solar write, delete and evidence read runs under the script lock, so a reader never sees a row mid-write.
  * The hold marker covers what a lock cannot: an execution that is killed. It stays after a quarantine until the row is deleted or re-saved.
  * Two rows with the same category+name are reported as "duplicate", never as verified.
+ * Replay protection: a signature only proves that a row was once saved. The registry (script property SOLAR_REC_<category|name>)
+ * holds the signature of the CURRENT saved version; an older or deleted version put back (e.g. from version history) is "superseded".
  * Delete actions without "-v2" (the Worker on main) can only delete legacy rows.
  *
  * Writes are NOT a transaction: Google Sheets has none. A write is read back and, on failure, the previous cells are put back.
@@ -102,6 +105,12 @@ function solarRowState_(r) {
 }
 
 function solarHoldKey_(key) { return 'SOLAR_HOLD_' + key; }
+function solarRecKey_(key) { return 'SOLAR_REC_' + key; }
+
+// Forget the registered version, so no copy of this record can read as verified. False when it could not be removed.
+function solarUnregister_(key) {
+  try { PropertiesService.getScriptProperties().deleteProperty(solarRecKey_(key)); return true; } catch (e) { return false; }
+}
 
 // All hold markers, or null when they cannot be read (callers then treat every row as held).
 function solarHolds_() {
@@ -137,6 +146,7 @@ function readSolarRowsFull_(sheet) {
     var price = parseFloat(r[2]);
     var state = solarRowState_(r);
     if (state === 'verified' && (!holdsBefore || !holdsAfter || holdsBefore[solarHoldKey_(solarKey_(cat, name))] !== undefined || holdsAfter[solarHoldKey_(solarKey_(cat, name))] !== undefined)) state = 'unconfirmed';
+    if (state === 'verified' && holdsAfter[solarRecKey_(solarKey_(cat, name))] !== solarCell_(r[14])) state = 'superseded';
     if ((state === 'verified' || state === 'unconfirmed') && seen['#' + solarKey_(cat, name)] > 1) state = 'duplicate';
     var status = state === 'legacy' ? '' : state === 'verified' ? solarCell_(r[12]) : state;
     rows.push({
@@ -267,6 +277,11 @@ function solarHeldWrite_(sheet, oldRow, values, key) {
     p.setProperty(solarHoldKey_(key), new Date().toISOString());
   } catch (e) { return solarReply_({ ok: false, error: 'hold_unavailable: the safety marker could not be recorded; nothing was written.' }); }
   var out = solarWriteRow_(sheet, oldRow, values, true);
+  if (out.state === 'saved') {
+    try { PropertiesService.getScriptProperties().setProperty(solarRecKey_(key), values[14]); }
+    catch (e) { return solarReply_({ ok: false, error: 'record_not_registered: saved, but not public yet. Save the record again.' }); }   // hold stays
+  }
+  if (out.state === 'quarantined' || out.state === 'unknown') solarUnregister_(key);
   // Putting back a row that was already held brings back unconfirmed cells, so that hold stays.
   var release = out.state === 'saved' || (out.state === 'restored' && !wasHeld);   // after a quarantine the marker stays until delete or re-save
   if (release && !solarRelease_(key) && out.state === 'saved') {
@@ -384,6 +399,9 @@ function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
   var original = '';
   var at = sheet.getRange(sheetRow, 1, 1, 2).getValues()[0];      // never delete whatever moved into this position
   if (solarKey_(at[0], at[1]) !== key) return solarReply_({ ok: false, error: 'row_moved: the Sheet changed while deleting; nothing was removed.' });
+  var registered = null;
+  try { registered = PropertiesService.getScriptProperties().getProperty(solarRecKey_(key)); } catch (e) {}
+  if (!solarUnregister_(key)) return solarReply_({ ok: false, error: 'record_not_removed: the safety record could not be cleared; nothing was deleted.' });
   try { sheet.deleteRow(sheetRow); }
   catch (e) { original = String(e.message); }
   try { SpreadsheetApp.flush(); }
@@ -391,7 +409,10 @@ function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
   if (original) {        // find out what really happened before answering
     try {
       var still = readAllSolarRows_(sheet).some(function (r) { return solarKey_(r.category, r.name) === key; });
-      if (still) return solarReply_({ ok: false, error: 'delete_failed: the row was not removed.', originalError: original });
+      if (still) {   // the row is intact: register it again, or it stays unverified until re-saved
+        if (registered) { try { PropertiesService.getScriptProperties().setProperty(solarRecKey_(key), registered); } catch (e3) {} }
+        return solarReply_({ ok: false, error: 'delete_failed: the row was not removed.', originalError: original });
+      }
     } catch (e2) {
       return solarReply_({ ok: false, error: 'delete_unconfirmed: check the Sheet.', originalError: original, restoreError: String(e2.message) });
     }

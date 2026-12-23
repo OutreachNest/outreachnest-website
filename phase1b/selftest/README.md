@@ -15,7 +15,7 @@ Run `runSolarSheetSelfTest`. Every line must be PASS and the last line `ALL CHEC
 Run `selftestHoldLock`. Within 60 seconds run `selftestWhileLocked` from a second tab. Expect PASS (write and read both busy).
 
 ## Manual interruption
-Run `selftestInterrupt` and wait about 6 minutes. "Exceeded maximum execution time" is expected. Then run `selftestAfterInterrupt`. Expect PASS.
+Run `selftestInterrupt` and wait about 6 minutes. "Exceeded maximum execution time" is expected. Then run `selftestAfterInterrupt`. Expect PASS: the row reads `unconfirmed`, the hold is present, and a re-save recovers it.
 
 ## Not covered; needs a test copy of the live project with its own test deployment
 1. `doPost` order: secret check, then the two solar lines, then the script lock.

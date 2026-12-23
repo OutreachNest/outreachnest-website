@@ -1821,10 +1821,17 @@ async function svLookupPrev(env, v) {
 const SOLAR_SCHEMA = 2;   // must match SOLAR_SCHEMA_ in the Apps Script solar patch
 const SOLAR_FRESH_MS = 60000, SOLAR_RETRY_MS = 15000;
 const solarReadFailed = new WeakMap();   // per isolate, keyed by the KV binding: time of the last failed Sheet read
+// After a write (or a possible write): copies of the Sheet read before this moment must not be served or re-cached,
+// including one that an in-flight public read stores after the delete. Throws only if the delete fails.
+async function svSolarDirty(env) {
+  try { await env.LICENSE_KV.put('solar_written_at', String(Date.now()), { expirationTtl: 86400 }); } catch (e) {}
+  await env.LICENSE_KV.delete('solar_prices');
+}
+async function solarWrittenAt(env) { try { return Number(await env.LICENSE_KV.get('solar_written_at')) || 0; } catch (e) { return 0; } }
 function svUpstreamCode(msg) {
   const m = String(msg || '');
-  const own = /^(duplicate_record|evidence_required|identity_conflict|unexpected_row_data|modified_row|cleanup_not_needed|signing_secret_missing|write_failed|readback_failed|write_not_verified|restore_failed|delete_failed|delete_unconfirmed|hold_unavailable|hold_not_cleared|row_moved)\b/.exec(m);
-  if (own) return ['upstream_' + own[1], /^(write|readback|restore|delete|signing|hold)/.test(own[1]) ? 502 : 409];
+  const own = /^(duplicate_record|evidence_required|identity_conflict|unexpected_row_data|modified_row|cleanup_not_needed|signing_secret_missing|write_failed|readback_failed|write_not_verified|restore_failed|delete_failed|delete_unconfirmed|hold_unavailable|hold_not_cleared|row_moved|record_not_registered|record_not_removed)\b/.exec(m);
+  if (own) return ['upstream_' + own[1], /^(write|readback|restore|delete|signing|hold|record)/.test(own[1]) ? 502 : 409];
   if (/busy|lock/i.test(m)) return ['upstream_busy', 503];
   if (/unauthori|secret|forbidden/i.test(m)) return ['upstream_unauthorized', 502];
   if (/tab .*not found|solar tab/i.test(m)) return ['upstream_sheet_unavailable', 502];
@@ -1892,14 +1899,14 @@ async function svHandleWrite(op, request, url, env) {
     const text = await shResp.text();
     try { shData = JSON.parse(text); } catch (pe) { shData = null; }
     if (!shData || typeof shData !== 'object') {
-      try { await env.LICENSE_KV.delete('solar_prices'); } catch (e2) {}
+      try { await svSolarDirty(env); } catch (e2) {}
       await setIdem('failed', 'bad_response');
       const fin = await svAuditFinalize(env, auditKey, rec, 'rejected_upstream', 'bad_response');
       return svErr(502, 'upstream_bad_response', { auditFinalized: fin, ref: idemRef });
     }
   } catch (e) {
     const timedOut = !!e && (e.name === 'TimeoutError' || e.name === 'AbortError');
-    try { await env.LICENSE_KV.delete('solar_prices'); } catch (e2) {}   // the write may have landed
+    try { await svSolarDirty(env); } catch (e2) {}   // the write may have landed
     await setIdem('unknown', timedOut ? 'timeout_unknown' : 'upstream_unreachable');
     const fin = await svAuditFinalize(env, auditKey, rec, timedOut ? 'timeout_unknown' : 'upstream_unreachable', timedOut ? 'timeout' : 'network');
     return timedOut ? svErr(504, 'upstream_timeout', { retryable: true, auditFinalized: fin, ref: idemRef })
@@ -1908,7 +1915,7 @@ async function svHandleWrite(op, request, url, env) {
 
   // Every reply from the current patch carries solarSchema 2. Without it the script is outdated (or failed before the solar handler).
   if (shData.solarSchema !== SOLAR_SCHEMA && (shData.ok === true || !/busy|lock|unauthori|secret|forbidden/i.test(String(shData.error || '')))) {
-    try { await env.LICENSE_KV.delete('solar_prices'); } catch (e) {}
+    try { await svSolarDirty(env); } catch (e) {}
     await setIdem('failed', 'script_outdated');
     const fin = await svAuditFinalize(env, auditKey, rec, 'rejected_upstream', 'script_outdated');
     return svErr(502, 'upstream_script_outdated', { retryable: false, auditFinalized: fin, ref: idemRef });
@@ -1924,8 +1931,8 @@ async function svHandleWrite(op, request, url, env) {
     const [code, st] = svUpstreamCode(shData.error || shData.message);
     // The script's own diagnostics go to the audit record only, never to the client.
     if (shData.originalError || shData.restoreError) rec.upstreamDetail = { cause: String(shData.cause || '').slice(0, 40), originalError: String(shData.originalError || '').slice(0, 200), restoreError: String(shData.restoreError || '').slice(0, 200), sheetRow: Number(shData.sheetRow) || null, quarantined: shData.quarantined === true, sheetState: String(shData.sheetState || '').slice(0, 20) };
-    const unsure = code === 'upstream_restore_failed' || code === 'upstream_delete_unconfirmed' || code === 'upstream_hold_not_cleared';   // the Sheet may have changed
-    if (unsure) { try { await env.LICENSE_KV.delete('solar_prices'); } catch (e) {} }
+    const unsure = code === 'upstream_restore_failed' || code === 'upstream_delete_unconfirmed' || code === 'upstream_hold_not_cleared' || code === 'upstream_record_not_registered';   // the Sheet may have changed
+    if (unsure) { try { await svSolarDirty(env); } catch (e) {} }
     await setIdem(unsure ? 'unknown' : 'failed', unsure ? code : 'rejected_upstream');
     const fin = await svAuditFinalize(env, auditKey, rec, unsure ? code.replace('upstream_', '') : 'rejected_upstream', 'rejected');
     return svErr(st, code, { retryable: code === 'upstream_busy', auditFinalized: fin, ref: idemRef });
@@ -1934,7 +1941,7 @@ async function svHandleWrite(op, request, url, env) {
   // An Apps Script without the v40 solar patch answers ok but drops the evidence fields: never report that as a verified save.
   if (op === 'solar-upsert' && v.brand && shData.evidence !== true) {
     let invalidated = true;
-    try { await env.LICENSE_KV.delete('solar_prices'); } catch (e) { invalidated = false; }
+    try { await svSolarDirty(env); } catch (e) { invalidated = false; }
     await setIdem('failed', 'evidence_not_saved');
     const fin = await svAuditFinalize(env, auditKey, rec, 'evidence_not_saved', 'ok_without_evidence');
     return svErr(502, 'upstream_evidence_not_saved', { retryable: false, cacheInvalidated: invalidated, auditFinalized: fin, ref: idemRef });
@@ -1942,7 +1949,7 @@ async function svHandleWrite(op, request, url, env) {
 
   // Write applied: invalidate the Worker cache (existing key, same call as before), then finalise the audit.
   let cacheInvalidated = true;
-  try { await env.LICENSE_KV.delete('solar_prices'); } catch (e) { cacheInvalidated = false; }
+  try { await svSolarDirty(env); } catch (e) { cacheInvalidated = false; }
   await setIdem('done', cacheInvalidated ? 'ok' : 'cache_invalidation_failed');
   const fin = await svAuditFinalize(env, auditKey, rec, cacheInvalidated ? 'ok' : 'cache_invalidation_failed', 'ok');
   return svJson(200, { ok: true, status: typeof shData.status === 'string' ? shData.status.slice(0, 40) : 'ok', verified: !!v.brand, cacheInvalidated, auditFinalized: fin, ref: idemRef });
@@ -3549,6 +3556,7 @@ const __siteWorker = {
         const solarNoName = (i) => { const o = Object.assign({}, i); Object.keys(o).forEach((k) => { if (SOLAR_ALIAS.verifier.indexOf(k.toLowerCase().replace(/[^a-z0-9]/g, '')) >= 0 && solarStr(o[k])) o[k] = 'withheld'; }); return o; };
 
         let solarData = null;
+        const writtenAt = await solarWrittenAt(env);
 
         // Public requests reuse a recent copy, so visitors (or a flood) do not each start an Apps Script run. Writes delete the copy.
         if (!verifierSession) {
@@ -3556,7 +3564,7 @@ const __siteWorker = {
             const c = JSON.parse(await env.LICENSE_KV.get('solar_prices'));
             const age = Date.now() - (c && c.sheetAt);
             const failedJustNow = Date.now() - (solarReadFailed.get(env.LICENSE_KV) || 0) < SOLAR_RETRY_MS;
-            if (c && Array.isArray(c.allItems) && c.sheetAt && ((age >= 0 && age < SOLAR_FRESH_MS) || failedJustNow))
+            if (c && Array.isArray(c.allItems) && c.sheetAt && c.sheetAt >= writtenAt && ((age >= 0 && age < SOLAR_FRESH_MS) || failedJustNow))
               solarData = Object.assign({}, c, { allItems: c.allItems.map(solarNormItem), source: 'kv-cache' });
           } catch (eC) {}
         }
@@ -3568,9 +3576,9 @@ const __siteWorker = {
             // Evidence fields come only from an authenticated POST (secret in the body, server side; never in a URL or a response).
             const shCall = async (u, init) => JSON.parse(await (await fetch(u, Object.assign({ signal: AbortSignal.timeout(8000) }, init))).text());
             let shData = env.FUEL_API_SECRET ? await shCall(SOLAR_SHEET_APPS_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ secret: env.FUEL_API_SECRET, action: 'solar-read-v2' }) }) : {};
-            // A reply without solarSchema means the script has no such route (or refused): use the public six-field read, which can verify nothing.
-            // A busy script or a network error goes to the KV copy instead.
-            if (shData.solarSchema !== SOLAR_SCHEMA && !/busy|lock/i.test(String(shData.error || ''))) shData = await shCall(SOLAR_SHEET_APPS_URL + '?type=solar', { method: 'GET' });
+            // A reply without solarSchema means the script has no such route: use the public six-field read, which can verify nothing.
+            // A refused credential, a busy script or a network error is a failed read and goes to the KV copy instead.
+            if (shData.solarSchema !== SOLAR_SCHEMA && !/busy|lock|unauthori/i.test(String(shData.error || ''))) shData = await shCall(SOLAR_SHEET_APPS_URL + '?type=solar', { method: 'GET' });
             // An empty Sheet from the authenticated read is a real answer: deleted records must not come back from the KV copy.
             if (shData.ok && Array.isArray(shData.items) && (shData.items.length > 0 || shData.solarSchema === SOLAR_SCHEMA)) {
               // Build panels/inverters/batteries structure from Sheet items
@@ -3593,7 +3601,12 @@ const __siteWorker = {
               // Sync to KV
               // The KV copy can outlive a rollback to a Worker that does not filter: no sheetRow, and no evidence for unverified rows.
               const solarCopy = (i) => { if (!solarVerifiedRecord(i)) return { category:i.category, name:i.name, price:i.price, unit:i.unit, updatedAt:i.updatedAt }; const o = solarNoName(i); delete o.sheetRow; return o; };
-              try { await env.LICENSE_KV.put('solar_prices', JSON.stringify(Object.assign({}, solarData, { sheetAt: startedAt, allItems: items.map(solarCopy) })), {expirationTtl: 86400}); } catch(eS){}
+              try {
+                // A slower, older read must not replace a newer copy or one taken after a write.
+                let newer = false; try { newer = JSON.parse(await env.LICENSE_KV.get('solar_prices')).sheetAt > startedAt; } catch (eN) {}
+                if (!newer && startedAt >= await solarWrittenAt(env))
+                  await env.LICENSE_KV.put('solar_prices', JSON.stringify(Object.assign({}, solarData, { sheetAt: startedAt, allItems: items.map(solarCopy) })), {expirationTtl: 86400});
+              } catch(eS){}
             }
           } catch(shErr) {}
           if (!solarData) solarReadFailed.set(env.LICENSE_KV, Date.now());
@@ -3605,6 +3618,7 @@ const __siteWorker = {
             const kvVal = await env.LICENSE_KV.get('solar_prices');
             if (kvVal) {
               const parsed = JSON.parse(kvVal);
+              if (parsed && parsed.sheetAt && parsed.sheetAt < writtenAt) throw new Error('copy older than the last write');
               const kvAll = Array.isArray(parsed && parsed.allItems) && parsed.allItems.length
                 ? parsed.allItems
                 : [].concat(
@@ -5934,6 +5948,8 @@ async function fetchAndSaveSolarPrices(env) {
 
   try {
     // TTL: 8 days — cron runs every 6h so it will refresh before expiry
+    const current = await env.LICENSE_KV.get('solar_prices');   // the Sheet copy may have arrived while the scrape ran
+    if (current && JSON.parse(current).source === 'google-sheet') return;
     await env.LICENSE_KV.put('solar_prices', JSON.stringify(toSave), { expirationTtl: 86400 * 8 });
   } catch(e) {}
 }

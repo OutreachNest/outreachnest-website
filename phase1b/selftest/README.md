@@ -7,13 +7,18 @@
 
 Never add `solar_sheet_selftest.gs` to the production project "OutreachNest Fuel Rates". Never use a real secret or spreadsheet.
 
-## Setup (owner)
-1. script.google.com > New project (standalone, not opened from a spreadsheet).
-2. Put `solar_sheet_selftest.gs` in one file and `../apps_script_v40_solar.gs` in a second file. Delete the default empty function.
-3. Project Settings: time zone Asia/Karachi. Add no script properties; the test keys are generated.
-4. The script creates its own spreadsheets and never opens an existing one except the one it created for the interruption check. It refuses to run if the project has web app handlers, is attached to a spreadsheet, or has any other script property. Loading it defines no live function name.
+## Authorization
+The test asks for one scope only: `https://www.googleapis.com/auth/spreadsheets.currentonly` (the spreadsheet the script is bound to). It is set in `appsscript.json` here and checked by the smoke test. Never approve a request for `.../auth/spreadsheets` (all your spreadsheets) or any Drive scope: stop and report it.
 
-If a run fails or times out, run it again (test markers are cleared at the start), then delete every spreadsheet named `ZZ Solar ...`.
+## Setup (owner)
+1. Google Sheets > new **blank** spreadsheet. Name it `ZZ Solar self-test`.
+2. In it: Extensions > Apps Script. This creates a bound project. Do not use script.google.com > New project.
+3. Replace the default code with `../apps_script_v40_solar.gs`; add a second script file with `solar_sheet_selftest.gs`.
+4. Project Settings: tick "Show appsscript.json manifest file in editor". Replace that file's contents with `appsscript.json` from this folder. Save. Add no script properties; the test keys are generated.
+5. Project Overview > Project OAuth Scopes: it must list `.../auth/spreadsheets.currentonly` and nothing else. Check the same on the permission screen before allowing.
+6. The script works only in this spreadsheet, in tabs `ZZ-run` and `ZZ-interrupt` (each is replaced on a new run). It refuses to run if the project has web app handlers or another script property, if it is not bound, if the spreadsheet name does not start with `ZZ Solar self-test`, or if another tab holds data. Loading it defines no live function name.
+
+If a run fails or times out, run it again (test markers are cleared at the start).
 
 ## Automated (real Sheets)
 Run `runSolarSheetSelfTest`. Every line must be PASS and the last line `ALL CHECKS PASSED`. INFO lines report how Sheets stored dates.
@@ -40,6 +45,5 @@ This covers one stopping point only. A stop in the middle of writing the cells c
 3. Two saves sent over HTTP at the same moment: no duplicate row.
 
 ## Cleanup
-1. In Google Drive, delete every spreadsheet named `ZZ Solar ...` (including failed or interrupted runs), then empty the trash.
-2. Delete the test Apps Script project. Its script properties hold only generated `SELFTEST-` values and test markers, and go with it.
-3. Record the date, the last log line of each run and any FAIL lines. Do not copy property values.
+1. Record the date, the last log line of each run and any FAIL lines. Do not copy property values.
+2. In Google Drive, delete the `ZZ Solar self-test` spreadsheet (its bound script and script properties go with it), then empty the trash.

@@ -2,13 +2,14 @@
 
 For Mariyam. Nothing here changes production. Merge stays blocked until parts A to E are done and recorded.
 
-## A. Create the test project
-1. Sign in to Mariyam's Google account. Go to script.google.com > **New project**. Do not open it from a spreadsheet.
-2. Name it `ZZ Solar self-test`.
+## A. Create the test spreadsheet and its bound script
+1. Sign in to Mariyam's Google account. Create a new **blank** spreadsheet and name it `ZZ Solar self-test`.
+2. In that spreadsheet: **Extensions > Apps Script**. (Do not use script.google.com > New project.)
 3. Delete the default code. Paste `apps_script_solar_patch.gs` (repository: `phase1b/apps_script_v40_solar.gs`) into that file.
 4. Add a second script file and paste `solar_sheet_selftest.gs`.
-5. Project Settings: time zone **Asia/Karachi**. Add **no** script properties. Do not deploy it.
-6. Save. The first run asks for permission to use spreadsheets: check the project name, then allow.
+5. Project Settings: tick **Show "appsscript.json" manifest file in editor**. Replace its contents with `phase1b/selftest/appsscript.json`. Add **no** script properties. Do not deploy it. Save.
+6. **Before running:** Project Overview must list exactly one scope, `https://www.googleapis.com/auth/spreadsheets.currentonly`.
+7. Run step 1 below. On the permission screen, read it yourself: it should cover only the spreadsheet this script is attached to. If it mentions **all** your spreadsheets or Drive, choose Cancel and report it. Otherwise allow.
 
 ## B and C. Run in this order, and expect
 
@@ -34,6 +35,7 @@ Follow "Inspecting the live doPost" in `INSTALL.md`. Type, run and deploy nothin
 
 ## F. Stop conditions
 Stop and report; do not install or merge if:
+- any permission request is wider than `spreadsheets.currentonly`, or a run fails with "permissions are not sufficient" (report the message; do not widen the scope);
 - any line says `FAIL`, or step 1 does not end `ALL CHECKS PASSED`;
 - step 3 finishes normally, or step 4 says the execution was not interrupted;
 - the live project has no `body` variable in `doPost`, handles `solar-` actions earlier, uses another secret property name, is missing a helper listed in `INSTALL.md`, or already has a clashing function name (including `solarProps_`);
@@ -42,8 +44,7 @@ Stop and report; do not install or merge if:
 `TOO EARLY` is not a failure: wait and run again.
 
 ## G. Cleanup
-1. In Drive, delete every spreadsheet named `ZZ Solar …`, then empty the trash.
-2. Delete the `ZZ Solar self-test` Apps Script project.
+In Drive, delete the `ZZ Solar self-test` spreadsheet (the bound script goes with it), then empty the trash.
 
 ## After all gates pass
 Installation (`INSTALL.md`, "Steps") needs separate approval, and comes **before** merge. Merging PR #5 deploys the Worker to production.

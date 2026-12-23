@@ -32,7 +32,7 @@ Change nothing else. The old solar route lower down becomes unreachable. Fuel, B
 
 ## Steps
 Stop all Solar editing until step 7 is done.
-1. Run the self-test (`selftest/README.md`) in a new, empty project. Do not continue unless every check passes.
+1. Run the self-test (`selftest/README.md`) in a script bound to a new blank test spreadsheet (narrow `spreadsheets.currentonly` scope). Do not continue unless every check passes.
 2. Note the live deployment version, keep a copy of the code and of the spreadsheet.
 3. Add script property `SOLAR_SIGNING_SECRET` (new random value, 32+ characters).
 4. Replace `readAllSolarRows_` and `handleSolarPost_` with the whole of `apps_script_v40_solar.gs`. Check no other live function has a name used in the patch. Do not paste the repository `Code.gs`.

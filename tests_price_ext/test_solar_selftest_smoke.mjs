@@ -4,7 +4,9 @@ const dir = new URL('../phase1b/', import.meta.url);
 const props = {}, rows = [], formulas = {}, formats = {};
 const blank = (x) => (x === undefined || x === null ? '' : x);
 let maxCols = 5;
+let tabName = 'Sheet1', tabId = 0, inserted = 0, others = [], bookName = 'ZZ Solar self-test', bound = true;
 const sheet = {
+  getName: () => tabName, setName: (n) => { tabName = n; }, getSheetId: () => tabId,
   getMaxColumns: () => maxCols, insertColumnsAfter: (_, n) => { maxCols += n; }, getLastRow: () => rows.length,
   getLastColumn: () => Math.max(...rows.map((r) => r.length)), getParent: () => ss,
   insertRowBefore: (r) => { rows.splice(r - 1, 0, []); shift(r, 1); }, deleteRow: (r) => { rows.splice(r - 1, 1); shift(r, -1); }, insertRowAfter: () => {},
@@ -26,9 +28,12 @@ const sheet = {
 };
 function shift(from, by) { for (const m of [formulas, formats]) { const next = {}; for (const [k, v] of Object.entries(m)) { const [y, x] = k.split(':').map(Number); if (by < 0 && y === from) continue; next[(y >= from ? y + by : y) + ':' + x] = v; } for (const k in m) delete m[k]; Object.assign(m, next); } }
 let logs = [];
-const ss = { getId: () => 'fake', getSheets: () => [sheet], setSpreadsheetTimeZone() {}, getSpreadsheetTimeZone: () => 'Asia/Karachi', getUrl: () => 'fake://sheet' };
+const wipe = () => { rows.length = 0; maxCols = 5; for (const k in formulas) delete formulas[k]; for (const k in formats) delete formats[k]; };
+const ss = { getName: () => bookName, getSheets: () => [...others, sheet], getSheetByName: (n) => (n === tabName ? sheet : null),
+  insertSheet: () => { inserted++; tabId++; tabName = 'Sheet' + (tabId + 1); wipe(); return sheet; }, deleteSheet() {},
+  setSpreadsheetTimeZone() {}, getSpreadsheetTimeZone: () => 'Asia/Karachi', getUrl: () => 'fake://sheet' };
 const c = { console,
-  SpreadsheetApp: { create: () => ss, openById: () => ss, flush() {} }, Logger: { log: (m) => logs.push(m) },
+  SpreadsheetApp: { getActiveSpreadsheet: () => (bound ? ss : null), flush() {} }, Logger: { log: (m) => logs.push(m) },   // no create/openById: the narrow scope has neither
   Utilities: { sleep() { throw new Error('killed'); }, getUuid: () => crypto.randomUUID(), formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
   PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] ?? null, setProperty: (k, v) => { props[k] = v; }, deleteProperty: (k) => { delete props[k]; }, getProperties: () => ({ ...props }) }) },
   ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
@@ -40,7 +45,6 @@ const out = vm.runInContext('runSolarSheetSelfTest()', c);
 let pass = 0, fail = 0; const t = (n, ok) => { if (ok) pass++; else { fail++; console.log('  FAIL: ' + n); } };
 t('self-test script runs to the end with every check passing on the stand-in', /ALL CHECKS PASSED/.test(out)); if (fail) console.log(out);
 // manual checks, driven against the stand-in: a thrown sleep plays the part of the killed execution
-rows.length = 0; maxCols = 5; for (const k in formulas) delete formulas[k]; for (const k in formats) delete formats[k];
 const realRelease = c.solarRelease_; logs = []; vm.runInContext('selftestInterrupt()', c); c.solarRelease_ = realRelease; logs = []; vm.runInContext('selftestAfterInterrupt()', c);
 t('interruption check refuses to judge while the first execution could still be running', logs.some((m) => /^TOO EARLY/.test(m)) && !logs.some((m) => /^PASS/.test(m)));
 props.SELFTEST_NOT_KILLED = 'yes'; logs = []; vm.runInContext('selftestAfterInterrupt()', c);
@@ -59,6 +63,21 @@ t('self-test refuses a project holding any other script property', refused2 && !
 delete props.OTHER_SERVICE_KEY; c.doPost = () => {};
 let refused3 = false; try { vm.runInContext('runSolarSheetSelfTest()', c); } catch (e) { refused3 = /web app handlers/.test(e.message); }
 t('self-test refuses a project with web app handlers', refused3);
+delete c.doPost;
+{ // the guard accepts only a bound, blank test spreadsheet, and writes nothing otherwise
+  const refuses = (why) => { const before = JSON.stringify(props) + inserted; try { vm.runInContext('runSolarSheetSelfTest()', c); return false; } catch (e) { return why.test(e.message) && JSON.stringify(props) + inserted === before; } };
+  bound = false; t('self-test refuses a script that is not bound to a spreadsheet', refuses(/not attached/)); bound = true;
+  bookName = 'OutreachNest Fuel Rates'; t('self-test refuses any other spreadsheet name', refuses(/name does not start/)); bookName = 'ZZ Solar self-test';
+  others = [{ getName: () => 'Solar Prices', getLastRow: () => 10 }]; t('self-test refuses a spreadsheet with another tab holding data', refuses(/holds data/)); others = [];
+}
+{ // least privilege: exactly one scope, and no code that would need a wider one
+  const manifest = JSON.parse(fs.readFileSync(new URL('selftest/appsscript.json', dir), 'utf8'));
+  t('test manifest requests spreadsheets.currentonly and nothing else', JSON.stringify(manifest.oauthScopes) === '["https://www.googleapis.com/auth/spreadsheets.currentonly"]' && !manifest.dependencies && !manifest.webapp);
+  const test = fs.readFileSync(new URL('selftest/solar_sheet_selftest.gs', dir), 'utf8');
+  const both = test + fs.readFileSync(new URL('apps_script_v40_solar.gs', dir), 'utf8');
+  t('test file is annotated @OnlyCurrentDoc', /^ \* @OnlyCurrentDoc$/m.test(test));
+  t('no call that needs a wider scope', !/SpreadsheetApp\.(create|open|openById|openByUrl)\b|\b(DriveApp|UrlFetchApp|GmailApp|MailApp|ScriptApp|DocumentApp|Session)\./.test(both));
+}
 { // loading the test file must not define any name the live script has
   const bare = vm.createContext({});
   vm.runInContext(fs.readFileSync(new URL('selftest/solar_sheet_selftest.gs', dir), 'utf8'), bare);

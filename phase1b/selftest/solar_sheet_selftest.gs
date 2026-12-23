@@ -1,14 +1,18 @@
 /**
  * REAL Google Sheets self-test for the Solar patch. NOT part of the production patch.
  *
- * ONLY for a NEW, EMPTY, standalone Apps Script project. NEVER paste this into "OutreachNest Fuel Rates":
- * it is a test file. It refuses to run there, and defines no live function name when merely loaded.
+ * ONLY for a script BOUND to a new, blank spreadsheet named "ZZ Solar self-test". NEVER paste this into "OutreachNest
+ * Fuel Rates": it is a test file. It refuses to run there, and defines no live function name when merely loaded.
  *
- * Setup: script.google.com > New project; add this file and ../apps_script_v40_solar.gs as a second file;
- * set the project time zone to Asia/Karachi; run runSolarSheetSelfTest; read the log; then delete the
- * spreadsheet it created and the project. No values need to be typed: the test keys are generated here.
+ * Authorization: spreadsheets.currentonly (see appsscript.json in this folder). It reaches that one spreadsheet only,
+ * so this file never creates or opens a spreadsheet; it works in its own tabs ("ZZ-run", "ZZ-interrupt").
+ *
+ * Setup: README.md in this folder. No values need to be typed: the test keys are generated here.
+ *
+ * @OnlyCurrentDoc
  */
 var SELFTEST_SHEET_ = null;
+var SELFTEST_TABS_ = ['ZZ-run', 'ZZ-interrupt'];
 
 // Stand-ins for the helpers that the live Code.gs provides. They are assigned only AFTER the guard has passed, so merely
 // adding this file to a project cannot replace a real function of the same name.
@@ -20,11 +24,17 @@ function selftestStubs_() {
   validSolarName_ = function (v) { var s = String(v || '').trim(); if (!s || s.length > 100) throw new Error('Invalid name.'); return s; };
   validSolarPrice_ = function (v) { var n = parseFloat(v); if (!(n >= 1 && n <= 10000000)) throw new Error('Invalid price.'); return n; };
 }
-// Refuses anything that is not a new, empty, standalone project. Writes nothing until every check has passed.
+// Refuses anything but a script bound to a blank test spreadsheet (or one holding only this test's tabs).
+// Writes nothing until every check has passed.
 function selftestGuard_() {
-  var stop = function (why) { throw new Error(why + ' Stop: use a new empty project.'); };
+  var stop = function (why) { throw new Error(why + ' Stop: use a new empty project bound to a blank "ZZ Solar self-test" spreadsheet.'); };
   if (typeof doPost === 'function' || typeof doGet === 'function') stop('This project has web app handlers.');
-  if (typeof SpreadsheetApp.getActiveSpreadsheet === 'function' && SpreadsheetApp.getActiveSpreadsheet()) stop('This script is attached to a spreadsheet.');
+  var book = SpreadsheetApp.getActiveSpreadsheet();
+  if (!book) stop('This script is not attached to a spreadsheet.');
+  if (book.getName().indexOf('ZZ Solar self-test') !== 0) stop('The spreadsheet name does not start with "ZZ Solar self-test".');
+  book.getSheets().forEach(function (s) {
+    if (SELFTEST_TABS_.indexOf(s.getName()) === -1 && s.getLastRow() > 0) stop('Tab "' + s.getName() + '" holds data.');
+  });
   var props = PropertiesService.getScriptProperties(), all = props.getProperties();
   Object.keys(all).forEach(function (k) {
     var ours = (k === 'FUEL_API_SECRET' || k === 'SOLAR_SIGNING_SECRET') ? String(all[k]).indexOf('SELFTEST-') === 0
@@ -36,6 +46,14 @@ function selftestGuard_() {
   });
   selftestStubs_();
   return props;
+}
+// A fresh tab for one run. Inserted before the old one is deleted, so the spreadsheet is never left without a tab.
+function selftestNewTab_(name) {
+  var book = SpreadsheetApp.getActiveSpreadsheet(), old = book.getSheetByName(name), tab = book.insertSheet();
+  if (old) book.deleteSheet(old);
+  tab.setName(name);
+  book.setSpreadsheetTimeZone('Asia/Karachi');
+  return tab;
 }
 function selftestClearState_(props) {   // only ever reached in a project that passed the guard
   Object.keys(props.getProperties()).forEach(function (k) { if (k.indexOf('SOLAR_HOLD_') === 0 || k.indexOf('SOLAR_REC_') === 0) props.deleteProperty(k); });
@@ -67,12 +85,10 @@ function selftestWhileLocked() {
 function selftestInterrupt() {
   var props = selftestGuard_();
   selftestClearState_(props);
-  var ss = SpreadsheetApp.create('ZZ Solar interrupt test ' + new Date().toISOString());
-  ss.setSpreadsheetTimeZone('Asia/Karachi');
-  SELFTEST_SHEET_ = ss.getSheets()[0];
+  SELFTEST_SHEET_ = selftestNewTab_('ZZ-interrupt');
   SELFTEST_SHEET_.getRange(1, 1, 1, 5).setValues([['Category', 'Name', 'Price', 'Unit', 'UpdatedAt']]);
   setupSolarColumnsV40();
-  props.setProperty('SELFTEST_SHEET_ID', ss.getId());
+  props.setProperty('SELFTEST_SHEET_ID', String(SELFTEST_SHEET_.getSheetId()));
   props.deleteProperty('SELFTEST_STALL_AT'); props.deleteProperty('SELFTEST_NOT_KILLED');
   // Stalls at the last step: row written and registered, hold not yet released. Only the hold keeps it from reading as verified.
   // The two markers prove that the stall was reached, and that the execution did not simply carry on past it.
@@ -93,8 +109,9 @@ function selftestAfterInterrupt() {
   if (props.getProperty('SELFTEST_NOT_KILLED')) { Logger.log('FAIL: the execution was NOT interrupted (both waits finished). Nothing is proven.'); return; }
   var wait = Math.ceil((540000 - (Date.now() - stalledAt)) / 1000);
   if (wait > 0) { Logger.log('TOO EARLY: the first execution may still be running. Run this again in ' + wait + ' seconds.'); return; }
-  var ss = SpreadsheetApp.openById(props.getProperty('SELFTEST_SHEET_ID'));
-  var sh = SELFTEST_SHEET_ = ss.getSheets()[0];
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = SELFTEST_SHEET_ = ss.getSheetByName('ZZ-interrupt');
+  if (!sh || String(sh.getSheetId()) !== props.getProperty('SELFTEST_SHEET_ID')) { Logger.log('FAIL: the tab written by selftestInterrupt is missing or was replaced.'); return; }
   var row = readSolarRowsFull_(sh).filter(function (r) { return r.name === 'ZZ-TEST'; })[0];
   var held = props.getProperty('SOLAR_HOLD_panels|zz-test') !== null;
   var registered = !!row && props.getProperty('SOLAR_REC_panels|zz-test') === String(sh.getRange(row.sheetRow, 15).getValue());
@@ -110,9 +127,7 @@ function selftestAfterInterrupt() {
 function runSolarSheetSelfTest() {
   var props = selftestGuard_();
   selftestClearState_(props);
-  var ss = SpreadsheetApp.create('ZZ Solar self-test ' + new Date().toISOString());
-  ss.setSpreadsheetTimeZone('Asia/Karachi');
-  var sh = SELFTEST_SHEET_ = ss.getSheets()[0];
+  var sh = SELFTEST_SHEET_ = selftestNewTab_('ZZ-run'), ss = sh.getParent();
   sh.getRange(1, 1, 1, 5).setValues([['Category', 'Name', 'Price', 'Unit', 'UpdatedAt']]);
   sh.getRange(2, 1, 1, 5).setValues([['Panels', 'Legacy', 28000, 'per panel', '3 Dec 2026']]);
 

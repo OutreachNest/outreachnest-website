@@ -29,4 +29,7 @@ Run `selftestInterrupt` and wait about 6 minutes. "Exceeded maximum execution ti
 2. `?type=solar` returns six fields only; a POST with a wrong secret returns no rows.
 3. Two saves sent over HTTP at the same moment: no duplicate row.
 
-Afterwards delete the test spreadsheets and the project.
+## Cleanup
+1. In Google Drive, delete every spreadsheet named `ZZ Solar ...` (including failed or interrupted runs), then empty the trash.
+2. Delete the test Apps Script project. Its script properties hold only generated `SELFTEST-` values and test markers, and go with it.
+3. Record the date, the last log line of each run and any FAIL lines. Do not copy property values.

@@ -3565,7 +3565,7 @@ const __siteWorker = {
             const age = Date.now() - (c && c.sheetAt);
             const failedJustNow = Date.now() - (solarReadFailed.get(env.LICENSE_KV) || 0) < SOLAR_RETRY_MS;
             if (c && Array.isArray(c.allItems) && c.sheetAt && c.sheetAt >= writtenAt && ((age >= 0 && age < SOLAR_FRESH_MS) || failedJustNow))
-              solarData = Object.assign({}, c, { allItems: c.allItems.map(solarNormItem), source: 'kv-cache' });
+              solarData = Object.assign({}, c, { allItems: c.allItems.map(solarNormItem), source: 'kv-cache' }, age < SOLAR_FRESH_MS ? {} : { stale: true, asOf: new Date(c.sheetAt).toISOString() });
           } catch (eC) {}
         }
 
@@ -3626,7 +3626,9 @@ const __siteWorker = {
                     ((parsed && parsed.inverters) || []).map(i => Object.assign({ category: 'Inverters' }, i)),
                     ((parsed && parsed.batteries) || []).map(i => Object.assign({ category: 'Batteries' }, i)));
               if (kvAll.length > 0) {
+                // The live read failed: a copy of the Sheet is marked as old, with its time. (Only such copies hold verified records.)
                 solarData = { ...parsed, allItems: kvAll.map(solarNormItem), source: 'kv-cache', contract: 2 };
+                if (parsed.sheetAt) Object.assign(solarData, { stale: true, asOf: new Date(parsed.sheetAt).toISOString() });
               }
             }
           } catch(eKv) {}

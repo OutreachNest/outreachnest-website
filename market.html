@@ -1916,13 +1916,19 @@ function seHtml(board,tab,failed,legacy){
 // ==== SOLAR_EQ END ====
 var _seTab=null,_seLoaded=false,_seFailed=false;
 function seSetTab(k){_seTab=k;renderSolarEquipment();}
+// The API marks a copy it served because the live Sheet could not be read.
+function seStaleNote(){
+  if(typeof SOLAR==='undefined'||!SOLAR||!SOLAR.stale)return '';
+  var t=Date.parse(SOLAR.asOf||''),when=isFinite(t)?' from '+new Date(t).toLocaleString('en-GB',{timeZone:'Asia/Karachi',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})+' PKT':'';
+  return '<div class="se-note" role="status" style="color:var(--red);font-weight:700;margin-bottom:8px">Live prices could not be loaded. Showing the last saved copy'+when+'; it may be out of date.</div>';
+}
 function renderSolarEquipment(){
   var el=document.getElementById('se-body');if(!el||!_seLoaded)return;
   var board=seBoard((typeof SOLAR!=='undefined'&&SOLAR&&SOLAR.allItems)?SOLAR.allItems:[],Date.now());
   var legacy=seLegacy((typeof SOLAR!=='undefined'&&SOLAR&&SOLAR.allItems)?SOLAR.allItems:[],Date.now());
   var tab=_seTab;
   if(!tab||!board[tab]){tab='panels';for(var i=0;i<SE_CATS.length;i++){if(board[SE_CATS[i].k].length||legacy[SE_CATS[i].k].length){tab=SE_CATS[i].k;break;}}}
-  el.innerHTML=seHtml(board,tab,_seFailed,legacy);
+  el.innerHTML=seStaleNote()+seHtml(board,tab,_seFailed,legacy);
 }
 
 // ── Solar Prices (fetched from /api/solar — weekly updated via cron) ─────────
@@ -1943,9 +1949,9 @@ var SOLAR={panels:[],inverters:[],batteries:[],others:[],allItems:[],source:'non
       SOLAR=d;
       // Green blinking dot = live data from real source; red = fallback only
       if(dot){
-        var isLive = d.source && d.source !== 'fallback';
+        var isLive = d.source && d.source !== 'fallback' && !d.stale;
         dot.className = isLive ? 'live' : 'offline';
-        dot.title = isLive ? 'Live · '+d.source+' · '+d.updatedAt : 'Fallback prices (not live)';
+        dot.title = isLive ? 'Live · '+d.source+' · '+d.updatedAt : (d.stale ? 'Last saved copy (not live)' : 'Fallback prices (not live)');
       }
       if(typeof renderSolarTicker==='function') renderSolarTicker();
     })

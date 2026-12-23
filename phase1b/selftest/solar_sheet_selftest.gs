@@ -176,6 +176,19 @@ function runSolarSheetSelfTest() {
     check('failed write is not reported as success', r.ok === false);
     check('previous row restored', sh.getRange(2, 1, 1, 15).getValues()[0].join('|') === start && r.sheetState === 'restored');
   });
+  step('failed insert after rows moved', function () {
+    var real = solarHash_, moved = false, hand = 'Panels|ZZ Hand Row|1|per panel';
+    solarHash_ = function (r) {   // at the read-back of the new row, put a hand-typed row above it and fail the comparison
+      if (!moved && r[1] === 'ZZ-MOVE' && r.length === 15) { moved = true; sh.insertRowBefore(2); sh.getRange(2, 1, 1, 4).setValues([hand.split('|')]); SpreadsheetApp.flush(); return 'forced'; }
+      return real(r);
+    };
+    var r; try { r = post(copy(full, { name: 'ZZ-MOVE' })); } finally { solarHash_ = real; }
+    check('recovery required is reported', r.ok === false && r.recoveryRequired === true, r.error);
+    check('the hand-typed row is left untouched', sh.getRange(2, 1, 1, 4).getValues()[0].join('|') === hand);
+    check('the moved new row is kept, held and not verified', row('ZZ-MOVE').status === 'unconfirmed' && holds().length === 1, row('ZZ-MOVE').status);
+    sh.deleteRow(2);
+    check('it can then be removed', post({ action: 'solar-delete-v2', category: 'Panels', name: 'ZZ-MOVE' }).ok === true && holds().length === 0);
+  });
   step('quarantine', function () {
     var realHash = solarHash_, realRestore = solarRestore_, n = 0;
     solarHash_ = function (r) { n++; return n >= 3 ? 'forced-' + n : realHash(r); };

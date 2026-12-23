@@ -1,5 +1,5 @@
 /**
- * OutreachNest Apps Script v40 (revision 8) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
+ * OutreachNest Apps Script v40 (revision 9) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
  * NOT DEPLOYED. Keep the current deployment version as rollback (deploy this as a NEW version of the SAME deployment).
  *
  * Owner steps in the live project (do NOT paste the repository Code.gs over it):
@@ -122,10 +122,14 @@ function solarRelease_(key) {
 }
 
 // Default reader: exactly the fields the production reader returns today, so a Worker that does not filter cannot publish evidence.
+// It never touches Script Properties, so the legacy public route keeps working when they are unavailable.
 function readAllSolarRows_(sheet) {
-  return readSolarRowsFull_(sheet).map(function (r) {
-    return { sheetRow: r.sheetRow, category: r.category, name: r.name, price: r.price, unit: r.unit, updatedAt: r.updatedAt };
-  });
+  var last = sheet.getLastRow();
+  if (last < 2) return [];
+  return sheet.getRange(2, 1, last - 1, 5).getValues().map(function (r, i) {
+    var price = parseFloat(r[2]);
+    return { sheetRow: i + 2, category: solarCell_(r[0]), name: solarCell_(r[1]), price: isNaN(price) ? 0 : price, unit: solarCell_(r[3]), updatedAt: String(r[4] || '').trim() };
+  }).filter(function (r) { return r.category || r.name; });
 }
 
 // Full reader: the write handler and the authenticated read. Holds are sampled before AND after the cells are read, so a
@@ -172,7 +176,14 @@ function validSolarText_(v, field, max) {
   return s;
 }
 
-function solarKey_(cat, name) { return (String(cat) + '|' + String(name)).replace(/\s+/g, ' ').trim().toLowerCase(); }
+// Identity of a record: two parts, each normalised on its own. "|" and "\\" inside a part are escaped, so "a|b"+"c" is not "a"+"b|c".
+// Look-alike spellings (Unicode forms, invisible characters, repeated spaces, letter case) are the same identity.
+function solarKeyPart_(v) {
+  var s = String(v === undefined || v === null ? '' : v);
+  if (s.normalize) s = s.normalize('NFKC');
+  return s.replace(/[\u00ad\u200b-\u200f\u2060\ufeff]/g, '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/[\\|]/g, '\\$&');
+}
+function solarKey_(cat, name) { return solarKeyPart_(cat) + '|' + solarKeyPart_(name); }
 
 function solarReply_(o) { o.solarSchema = SOLAR_SCHEMA_; return jsonOut_(o); }
 
@@ -333,15 +344,22 @@ function solarWriteRow_(sheet, oldRow, values, full) {
     catch (e) { cause = 'readback_failed'; original = String(e.message); }
   }
   if (!cause) {
-    var match = Math.abs(parseFloat(saved[2]) - values[2]) <= 0.01 &&
-      [0, 1, 3].every(function (i) { return solarCell_(saved[i]) === solarCell_(values[i]); }) &&
-      (!full || (solarCell_(saved[14]) === values[14] && solarHash_(saved) === values[14]));
-    if (!match) { cause = 'write_not_verified'; original = 'read-back does not match what was written'; }
+    try {
+      var match = Math.abs(parseFloat(saved[2]) - values[2]) <= 0.01 &&
+        [0, 1, 3].every(function (i) { return solarCell_(saved[i]) === solarCell_(values[i]); }) &&
+        (!full || (solarCell_(saved[14]) === values[14] && solarHash_(saved) === values[14]));
+      if (!match) { cause = 'write_not_verified'; original = 'read-back does not match what was written'; }
+    } catch (e) { cause = 'readback_failed'; original = String(e.message); }   // e.g. the signing secret became unreadable
   }
 
   if (!cause) {
     return { state: 'saved', reply: solarReply_({ ok: true, action: oldRow ? 'solar-updated' : 'solar-inserted', sheetRow: sheetRow, evidence: full,
       written: { category: String(saved[0]), name: String(saved[1]), price: parseFloat(saved[2]), unit: String(saved[3]), updatedAt: String(saved[4]) } }) };
+  }
+
+  if (!solarOwnsRow_(sheet, sheetRow, values, !!before)) {   // rows may have moved: change nothing, keep the hold, ask the owner
+    return { state: 'unknown', reply: solarReply_({ ok: false, error: 'restore_failed: recovery required. Row ' + sheetRow + ' no longer provably holds this record, so it was left untouched. Check the Sheet.',
+      cause: cause, originalError: original, restoreError: 'row ownership not proven', sheetRow: sheetRow, recoveryRequired: true, quarantined: false, sheetState: 'unknown' }) };
   }
 
   var restoreError = solarRestore_(sheet, sheetRow, before, lastBefore);
@@ -350,6 +368,36 @@ function solarWriteRow_(sheet, oldRow, values, full) {
   }
   var state = solarQuarantine_(sheet, sheetRow, values) ? 'quarantined' : 'unknown';
   return { state: state, reply: solarReply_({ ok: false, error: 'restore_failed: check row ' + sheetRow + ' in the Sheet.', cause: cause, originalError: original, restoreError: restoreError, sheetRow: sheetRow, quarantined: state === 'quarantined', sheetState: state }) };
+}
+
+// May the recovery change this row? Only with proof that it is the row this write worked on.
+// Update: the row still carries this record's identity. Insert (which would be undone by deleting the row): the row is
+// completely empty, or it carries this record's category and name and every other cell is empty or exactly what was written
+// (a partial write), so deleting it cannot lose anything else. False when it cannot be read.
+function solarOwnsRow_(sheet, sheetRow, values, existed) {
+  try {
+    var range = sheet.getRange(sheetRow, 1, 1, Math.min(sheet.getMaxColumns(), SOLAR_NCOL_));
+    var v = range.getValues()[0];
+    if (existed) return solarKey_(v[0], v[1]) === solarKey_(values[0], values[1]);
+    if (range.getFormulas()[0].some(function (f) { return !!f; })) return false;
+    if (v.every(function (x) { return solarCell_(x) === ''; })) return true;
+    if (solarCell_(v[0]) !== solarCell_(values[0]) || solarCell_(v[1]) !== solarCell_(values[1])) return false;
+    return v.every(function (x, i) {
+      if (solarCell_(x) === '') return true;
+      if (i >= values.length) return false;
+      if (i === 2 || i === 9) return Number(x) === Number(values[i]);
+      if (i === 4) return solarDay_(x) === solarDay_(values[i]);
+      if (i === 10) return solarIsoDate_(x) === solarIsoDate_(values[i]);
+      return solarCell_(x) === solarCell_(values[i]);
+    });
+  } catch (e) { return false; }
+}
+
+// Same stored value: same type, and the same instant or the same text/number.
+function solarSameValue_(a, b) {
+  var date = function (x) { return Object.prototype.toString.call(x) === '[object Date]'; };
+  if (date(a) || date(b)) return date(a) && date(b) && a.getTime() === b.getTime();
+  return a === b;
 }
 
 // Restore failed: clear Status and signature, independently, and only on the row that still carries this record's name.
@@ -390,8 +438,11 @@ function solarRestore_(sheet, sheetRow, before, lastBefore) {
     if (!before) restored = sheet.getLastRow() === lastBefore;
     else {
       var now = sheet.getRange(sheetRow, 1, 1, before.values[0].length);
-      var v = now.getValues()[0], f = now.getFormulas()[0];
-      restored = v.every(function (x, i) { return before.formulas[0][i] ? f[i] === before.formulas[0][i] : solarDay_(x) === solarDay_(before.values[0][i]); });
+      var v = now.getValues()[0], f = now.getFormulas()[0], nf = now.getNumberFormats()[0];
+      restored = v.every(function (x, i) {
+        if (f[i] !== before.formulas[0][i] || nf[i] !== before.formats[0][i]) return false;
+        return before.formulas[0][i] ? true : solarSameValue_(x, before.values[0][i]);   // a formula's result may change by itself
+      });
     }
     return restored ? '' : (error || 'previous values not confirmed');
   } catch (e) { return error || String(e.message); }

@@ -39,6 +39,13 @@ Stop all Solar editing until step 7 is done.
 6. Deploy a new version of the **existing** deployment.
 7. Merge the PR (deploys the Worker). Test with a `ZZ-TEST` row: save, change its price by hand, confirm it leaves the public board, cleanup delete.
 
+## Recovery required
+A save can answer `restore_failed: recovery required`. The script could not prove that the row at that position is still the one it wrote (rows were moved or edited during the save), so it changed nothing there. The record is held and is not public.
+1. Stop Solar editing and open the Sheet. Find the record by category and name, and compare version history for the rows around it.
+2. Correct the cells by hand. Then save the record again from the editor, or delete it from the editor. Either releases the hold.
+
+This check and the following write are two separate calls: a hand edit made in the instant between them cannot be excluded. Do not edit the tab while the editor is in use.
+
 ## Rollback
 1. Stop Solar editing.
 2. Revert the merge on `main` and confirm the deploy. Keep the new script: it protects verified rows from the old Worker.
@@ -56,6 +63,6 @@ Apps Script limits (developers.google.com/apps-script/guides/services/quotas): 5
 - One record is one property of about 10 + identity + 44 characters: roughly 3,000 records with the longest names, about 6,000 with typical ones. Editor deletes remove the entry; only rows removed by hand leave one behind.
 - Run `solarRegistryReport` from the editor to see the size, and `solarPruneRegistry` to remove entries whose record has no row. Pruning cannot make a row verified; a row put back afterwards must be saved again.
 - When properties cannot be written: a save stops before touching the Sheet (`hold_unavailable`) or is reported as `record_not_registered` and stays non-public; a delete stops with `record_not_removed`.
-- When properties cannot be read: the evidence read fails and the board keeps the last verified copy (up to 24 h).
+- When properties cannot be read: the evidence read fails and the board shows the last verified copy (up to 24 h), labelled with its time. The legacy six-field route does not use properties.
 - When they are cleared: rows show `superseded` until re-saved.
 - If `SOLAR_SIGNING_SECRET` is missing or changed, nothing is verified and the public board is empty. This is deliberate.

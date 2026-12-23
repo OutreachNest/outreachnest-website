@@ -438,4 +438,40 @@ for (const [label, run] of [['delete', (g) => del(g)], ['update', (g) => up(g, {
   const head = g.sheet.rows[0].slice(), before = JSON.stringify(g.props); g.sheet.rows[0][14] = 'Other'; let a = false; try { prune(); } catch (e) { a = true; }
   g.sheet.rows[0] = head; g.sheet.rows.length = 1; let b = false; try { prune(); } catch (e) { b = true; }
   t('R7 prune refuses a wrong or empty tab and removes nothing', a && b && JSON.stringify(g.props) === before); }
+// ---- R8: final closure (recovery ownership, restore checks, identity, property failures, outage label)
+const meddle = (g, at, fn) => { const real = g.sheet.getRange.bind(g.sheet); let done = false;   // runs fn once, right after the first data write
+  g.sheet.getRange = (...a) => { const x = real(...a), set = x.setValues; x.setValues = (v) => { const out = set(v); if (!done) { done = true; fn(g.sheet); if (at) throw new Error('write failed'); } return out; }; return x; }; };
+const OTHER = ['Panels', 'Hand Added', 1, 'per panel', '3 Dec 2026'];
+{ const g = script(); meddle(g, true, (s) => s.rows.splice(1, 0, OTHER.slice())); const r = up(g, full);
+  t('R8 insert failure after a row was inserted by hand: that row is untouched', JSON.stringify(g.sheet.rows[1]) === JSON.stringify(OTHER) && g.sheet.rows.length === 5);
+  t('R8 ...reply says recovery required, hold stays, nothing verified', !r.ok && r.recoveryRequired === true && code(r) === 'restore_failed' && holds(g).length === 1 && !g.read().some((x) => x.status === 'verified')); }
+{ const g = script(); const twin = ['Panels', full.name, 999, 'per panel', '3 Dec 2026', 'Hand brand'];
+  meddle(g, true, (s) => s.rows.splice(1, 0, twin.slice())); const r = up(g, full);
+  t('R8 same name but different content is not proof of ownership: not deleted, not cleared', r.recoveryRequired === true && JSON.stringify(g.sheet.rows[1]) === JSON.stringify(twin)); }
+{ const g = seeded(); const other = g.sheet.rows[2].slice(); meddle(g, true, (s) => s.rows.splice(1, 0, OTHER.slice())); const r = up(g, { ...full, price: 777 });
+  t('R8 update failure after rows moved: old values are not written over another row', r.recoveryRequired === true && JSON.stringify(g.sheet.rows[1]) === JSON.stringify(OTHER) && g.sheet.rows.some((x) => JSON.stringify(x) === JSON.stringify(other)) && holds(g).length === 1); }
+for (const [label, fn] of [
+  ['a number format was not restored', (s) => { s.getRange = ((real) => (...a) => { const x = real(...a); x.setNumberFormats = () => x; return x; })(s.getRange.bind(s)); }],
+  ['a value came back with another type', (s) => { s.getRange = ((real) => (...a) => { const x = real(...a), set = x.setValues; if (a[3] > 1) x.setValues = (v) => set(v.map((l) => l.map((y, j) => (j === 2 && s.restoring ? String(y) : y)))); return x; })(s.getRange.bind(s)); }],
+]) {
+  const g = seeded(); g.sheet.formats['2:2'] = 'custom'; const real = g.sheet.getRange.bind(g.sheet);
+  fn(g.sheet); const wrapped = g.sheet.getRange; let writes = 0;
+  g.sheet.getRange = (...a) => { const x = wrapped(...a), set = x.setValues; x.setValues = (v) => { writes++; if (writes === 1) { set(v); g.sheet.restoring = true; throw new Error('write failed'); } return set(v); }; return x; };
+  const r = up(g, { ...full, price: 888 });
+  t('R8 restore is not reported successful when ' + label, !r.ok && code(r) === 'restore_failed' && !g.read().some((x) => x.status === 'verified'));
+}
+{ const g = script(); const key = (c, n) => vm.runInContext(`solarKey_(${JSON.stringify(c)}, ${JSON.stringify(n)})`, g.c);
+  t('R8 "|" cannot make two identities collide', key('a|b', 'c') !== key('a', 'b|c') && key('a\\', '|b') !== key('a\\|', 'b'));
+  t('R8 look-alike spellings are one identity', key('Panels', 'Longi  550W') === key(' panels ', 'longi 550w\u200b') && key('Panels', '\uff2congi 550W') === key('Panels', 'longi\u00a0550w') && key('Panels', 'Cafe\u0301') === key('Panels', 'Caf\u00e9')); }
+{ const g = seeded(); g.sheet.faults = { getProps: { n: 99 } }; const rows = vm.runInContext('readAllSolarRows_(SHEET)', Object.assign(g.c, { SHEET: g.sheet }));
+  g.sheet.faults = {}; t('R8 legacy six-field read does not depend on Script Properties', rows.length === g.sheet.rows.length - 1 && Object.keys(rows[0]).join() === 'sheetRow,category,name,price,unit,updatedAt'); }
+{ const w = await worker(NEW); GS = seeded(); const fresh = await w.pubCached();
+  const c = JSON.parse(await w.kv.get('solar_prices')); c.sheetAt = Date.now() - 3600000; await w.kv.put('solar_prices', JSON.stringify(c)); POST_DOWN = true;
+  const old = await w.pubCached(); POST_DOWN = false;
+  t('R8 a live answer is not labelled old', !fresh.stale);
+  t('R8 the outage copy is labelled, with its time', old.source === 'kv-cache' && old.stale === true && Date.parse(old.asOf) === c.sheetAt); }
+
+{ const page = fs.readFileSync(root + 'market.html', 'utf8'); const src = /function seStaleNote\(\)\{[\s\S]*?\n\}/.exec(page)[0];
+  const note = (SOLAR) => vm.runInNewContext(src + '\nseStaleNote()', { SOLAR, Date, isFinite });
+  t('R8 board shows a notice for an old copy, with its time, and none for a live answer', /last saved copy from .*PKT/.test(note({ stale: true, asOf: '2026-12-23T05:00:00Z' })) && note({ stale: false }) === '' && /el\.innerHTML=seStaleNote\(\)\+/.test(page)); }
 summary('solar recovery and compatibility');

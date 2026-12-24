@@ -16,3 +16,4 @@ tests_price_ext
 .gitignore
 .assetsignore
 make_verifier_record.mjs
+phase1b

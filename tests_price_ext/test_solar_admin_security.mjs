@@ -42,13 +42,14 @@ globalThis.fetch = async (u, o) => {
   if (b.secret !== FUEL_SECRET) return new Response(JSON.stringify({ ok: false, error: 'Unauthorized' }));
   if (mode.post === 'html') return new Response('<html>You do not have permission</html>');
   if (mode.post === 'busy') return new Response(JSON.stringify({ ok: false, error: 'Server busy — lock timeout. Retry shortly.' }));
-  if (mode.post === 'tab') return new Response(JSON.stringify({ ok: false, error: 'Solar tab "Solar Prices" not found.' }));
+  if (mode.post === 'tab') return new Response(JSON.stringify({ ok: false, error: 'Solar tab "Solar Prices" not found.', solarSchema: 2 }));
   if (mode.post === 'throw') throw new Error('network down');
   let res;
-  if (b.action === 'solar-upsert') { const had = sheet.has(rk(b)); sheet.set(rk(b), { category: b.category, name: b.name, price: b.price, unit: b.unit }); res = { ok: true, status: had ? 'updated' : 'inserted' }; }
-  else if (b.action === 'solar-delete') { res = sheet.delete(rk(b)) ? { ok: true, status: 'deleted' } : { ok: false, error: 'No item found: ' + b.name }; }
+  if (b.action === 'solar-upsert-v2') { const had = sheet.has(rk(b)); sheet.set(rk(b), { category: b.category, name: b.name, price: b.price, unit: b.unit }); res = { ok: true, status: had ? 'updated' : 'inserted' }; }
+  else if (b.action === 'solar-delete-v2') { res = sheet.delete(rk(b)) ? { ok: true, status: 'deleted' } : { ok: false, error: 'No item found: ' + b.name }; }
   else res = { ok: false, error: 'bad action' };
   if (mode.post === 'timeout_after_apply') { const e = new Error('The operation timed out'); e.name = 'TimeoutError'; throw e; }   // applied, then the Worker gives up
+  res.solarSchema = 2;
   return new Response(JSON.stringify(res));
 };
 async function rec(id, name, role, pw, extra = {}) {
@@ -185,7 +186,7 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   calls = []; const nz = await write(env, UP, { ...good, name: '  Café   Panel   550W  ' }, { cookie: admin });
   const sent = posts()[0] && posts()[0].body;
   t('V normalisation: NFC, trim, collapsed spaces are what reaches Apps Script', nz.s === 200 && sent.name === 'Café Panel 550W');
-  t('V upstream payload shape is unchanged: {secret, action, category, name, price, unit}', JSON.stringify(Object.keys(sent)) === JSON.stringify(['secret', 'action', 'category', 'name', 'price', 'unit']) && sent.action === 'solar-upsert');
+  t('V upstream payload shape is unchanged: {secret, action, category, name, price, unit}', JSON.stringify(Object.keys(sent)) === JSON.stringify(['secret', 'action', 'category', 'name', 'price', 'unit']) && sent.action === 'solar-upsert-v2');
   calls = []; await write(env, DEL, { category: 'Panels', name: 'Café Panel 550W' }, { cookie: admin }); t('V delete payload shape: {secret, action, category, name}', JSON.stringify(Object.keys(posts()[0].body)) === JSON.stringify(['secret', 'action', 'category', 'name'])); }
 
 // ── R: idempotency, replay, concurrency ────────────────────────────────
@@ -282,13 +283,16 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   const mkKv = async () => { const k = new FakeKV(); await k.put('solar_prices', JSON.stringify(solarRec)); await k.put('fuel_rates', JSON.stringify({ petrol: 313, diesel: 328, ldo: 193.61, kerosene: 241.41, lpg: 211.96, effective: '2026-12-12' })); return k; };
   const ref = { headers: { Referer: ORIGIN + '/market' } };
   mode.lookup = 'fail';                                          // Apps Script unreachable: GET /api/solar must fall back to KV exactly as before
+  const gA = await fresh(); mode.lookup = 'fail';                // 21 Dec 2026: a valid verifier session is needed for the unfiltered payload (fresh() resets mode.lookup, so it is set again)
+  const refV = { headers: { Referer: ORIGIN + '/market', Cookie: gA.admin } };
   { // 18 Dec 2026 (intentional): the kv-cache response additionally carries allItems (+ contract 2). EVERY field 7cf416f served must be unchanged (deep-equal, nothing exempt), and nothing else may be added.
-    const o = await j(await W(OLD, '/api/solar', ref, mkEnv(kvSync(solarRec)))), n = await j(await W(NEW, '/api/solar', ref, mkEnv(kvSync(solarRec))));
+    // 21 Dec 2026 (intentional): since the public /api/solar is verified-only, this unfiltered comparison is made WITH a valid verifier session; the public (cookie-less) view is asserted in test_solar_public_filter.mjs.
+    const o = await j(await W(OLD, '/api/solar', ref, mkEnv(kvSync(solarRec)))), n = await j(await W(NEW, '/api/solar', refV, mkEnv(kvSync(solarRec))));
     const added = Object.keys(n.b).filter(k => !(k in o.b)).sort().join(',');
     t('G1 GET /api/solar (kv-cache path): every field served by 7cf416f is deep-equal; the only added fields are allItems and contract', o.s === n.s && Object.keys(o.b).length > 0 && Object.keys(o.b).every(k => JSON.stringify(o.b[k]) === JSON.stringify(n.b[k])) && added === 'allItems,contract' && n.b.contract === 2 && n.b.allItems.length === o.b.panels.length + o.b.inverters.length + o.b.batteries.length); }
   function kvSync(rec) { const k = new FakeKV(); k.m.set('solar_prices', JSON.stringify(rec)); return k; }
   t('G1 GET /api/solar without Referer -> 403, identical to 7cf416f', await sameBody('/api/solar', {}, () => mkEnv(kvSync(solarRec))));
-  const g1 = await j(await W(NEW, '/api/solar', ref, mkEnv(kvSync(solarRec)))); t('G1 response keys/types: panels, inverters, batteries, source kv-cache, savedAt, updatedAt, plus allItems/contract added 18 Dec 2026', g1.s === 200 && g1.b.source === 'kv-cache' && Array.isArray(g1.b.panels) && Array.isArray(g1.b.allItems) && 'savedAt' in g1.b && 'updatedAt' in g1.b);
+  const g1 = await j(await W(NEW, '/api/solar', refV, mkEnv(kvSync(solarRec)))); t('G1 response keys/types: panels, inverters, batteries, source kv-cache, savedAt, updatedAt, plus allItems/contract added 18 Dec 2026', g1.s === 200 && g1.b.source === 'kv-cache' && Array.isArray(g1.b.panels) && Array.isArray(g1.b.allItems) && 'savedAt' in g1.b && 'updatedAt' in g1.b);
   mode.lookup = 'ok';
   for (const p of ['/api/fuel', '/api/fuel-history', '/api/brent', '/robots.txt', '/api/psx-status']) t(`G3 ${p} identical to 7cf416f`, await sameBody(p, ref, () => mkEnv(kvSync(solarRec), { APPS_SCRIPT_URL: '' })));
   { // 21 Dec 2026 (intentional): /api/lpg-consumer adds exactly policy + status, and its empty-state `message` no longer asserts the policy as fact (hedged, unverified). Every other field is deep-equal.
@@ -310,7 +314,7 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   t('G Code.gs unchanged vs HEAD', fs.readFileSync(ROOT + 'Code.gs', 'utf8') === head('Code.gs'));
   t('G wrangler.toml differs from HEAD only by the added SV_LIMITER Durable Object binding + migration (every other line unchanged)', fs.readFileSync(ROOT + 'wrangler.toml', 'utf8').replace(/\[\[durable_objects\.bindings\]\][\s\S]*?new_sqlite_classes = \["SvLimiter"\]\n\n/, '') === head('wrangler.toml'));
   const changed = (process.env.PHASEA_BASE ? execSync(`git -C "${ROOT}" diff --name-only ${process.env.PHASEA_BASE}`).toString().split('\n').filter(Boolean) : execSync(`git -C "${ROOT}" status --porcelain`).toString().split('\n').filter(Boolean).map((l) => l.slice(3)));
-  t('G only approved paths differ from HEAD (_worker.js, market.html, make_verifier_record.mjs, wrangler.toml, tests_price_ext/)', changed.every((p) => p === '_worker.js' || p === 'market.html' || p === 'solar-calculator.html' || p === 'dashboard.html' || p === 'outreachnest_activate_indexable.html' || p === 'ogra-monitor.html' || p === '.assetsignore' || p === 'databank.html' || p === 'databank-admin.html' || p === 'make_verifier_record.mjs' || p === 'wrangler.toml' || p.startsWith('tests_price_ext/')));
+  t('G only approved paths differ from HEAD (_worker.js, market.html, make_verifier_record.mjs, wrangler.toml, tests_price_ext/)', changed.every((p) => p === '_worker.js' || p === 'market.html' || p === 'solar-calculator.html' || p === 'dashboard.html' || p === 'outreachnest_activate_indexable.html' || p === 'ogra-monitor.html' || p === '.assetsignore' || p === 'databank.html' || p === 'databank-admin.html' || p === 'make_verifier_record.mjs' || p === 'wrangler.toml' || p.startsWith('tests_price_ext/') || p.startsWith('phase1b/')));
   const mk = fs.readFileSync(ROOT + 'market.html', 'utf8');
   t('market.html: solar editor no longer hashes passwords client-side or holds a sadmUnlocked password gate', !/async function sadmVerify\(\)\{\s*var pass = document\.getElementById\('sadm-pass'\)\.value;\s*var hash/.test(mk) && !/hash === FADM_PASS_HASH/.test(mk.slice(mk.indexOf('function sadmSetCat'), mk.indexOf('async function sadmDeleteItem') + 2000)));
   t('market.html: solar fetches send Idempotency-Key, X-Request-Time and same-origin credentials, and no password hash', /Idempotency-Key/.test(mk) && /X-Request-Time/.test(mk) && /credentials:'same-origin'/.test(mk));

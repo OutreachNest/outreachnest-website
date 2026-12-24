@@ -16,16 +16,17 @@ const legacyRow = (n, cat, price, unit, upd) => ({ sheetRow: 2, category: cat, n
 const DATESTR = 'Thu Dec 03 2026 00:00:00 GMT+0500 (Pakistan Standard Time)';
 sheetReply = { ok: true, count: 3, items: [legacyRow('Longi 550W Mono PERC', 'Panels', 28500, 'per panel', DATESTR), legacyRow('Solis 5kW Hybrid', 'Inverters', 85000, 'per unit', DATESTR), legacyRow('BYD B-Box 5kWh', 'Batteries', 130000, 'per unit', '')], groups: {} };
 let kv = new FakeKV(), env = mkEnv(kv), r = await getJson(env, '/api/solar');
-t('solar: Sheet legacy rows served with contract 2, source google-sheet', r.s === 200 && r.b.source === 'google-sheet' && r.b.contract === 2 && r.b.allItems.length === 3);
-t('solar: Date-string updatedAt normalised to ISO PKT day (2026-12-03); real values untouched', r.b.allItems[0].updatedAt === '2026-12-03' && r.b.allItems[0].price === 28500 && r.b.allItems[0].name === 'Longi 550W Mono PERC');
-t('solar: missing date stays empty (never invented)', r.b.allItems[2].updatedAt === '');
-t('solar: top-level updatedAt is the newest real ISO day', r.b.updatedAt === '2026-12-03');
-t('solar: panels/inverters/batteries arrays still present (backward compatible)', r.b.panels.length === 1 && r.b.inverters.length === 1 && r.b.batteries.length === 1);
-// new-format (evidence) rows pass through with every field intact
-const ev = { category: 'Panels', brand: 'BrandA', model: 'M1', specs: '550 W', price: 25000, unit: 'per panel', source: 'X list', sourceCount: 2, lastVerified: '2026-12-12', verificationStatus: 'Verified', verifiedBy: 'Ali', updatedAt: '2026-12-12' };
-sheetReply = { ok: true, items: [ev] };
+// 21 Dec 2026 (intentional): the PUBLIC response is verified-only. Sheet rows without evidence fields are never published (full coverage in test_solar_public_filter.mjs).
+t('solar: public contract 2, source google-sheet, all response keys intact', r.s === 200 && r.b.source === 'google-sheet' && r.b.contract === 2 && ['panels', 'inverters', 'batteries', 'others', 'allItems', 'groups', 'source', 'contract', 'updatedAt'].every(k => k in r.b));
+t('solar: public response hides evidence-less Sheet rows (no prices, no names, no sheetRow)', r.b.allItems.length === 0 && r.b.panels.length === 0 && r.b.inverters.length === 0 && r.b.batteries.length === 0 && !/Longi|28500|85000|130000|sheetRow/.test(JSON.stringify(r.b)));
+// new-format (evidence) rows pass through with every field intact (Date-string updatedAt is still normalised to the ISO PKT day)
+const ev = { sheetRow: 7, category: 'Panels', brand: 'BrandA', model: 'M1', specs: '550 W', price: 25000, unit: 'per panel', source: 'X list', sourceCount: 2, lastVerified: '2026-12-12', verificationStatus: 'Verified', verifiedBy: 'Ali', updatedAt: DATESTR, solarSchema: 2 };
+sheetReply = { ok: true, items: [ev, legacyRow('Longi 550W Mono PERC', 'Panels', 28500, 'per panel', DATESTR)] };
+await env.LICENSE_KV.delete('solar_prices');   // the Sheet changed: skip the 60s public copy
 r = await getJson(env, '/api/solar');
-t('solar: new-format row keeps brand/model/specs/source/count/date/status/verifier unchanged', ['brand', 'model', 'specs', 'source', 'sourceCount', 'lastVerified', 'verificationStatus', 'verifiedBy'].every(k => r.b.allItems[0][k] === ev[k]));
+t('solar: new-format row keeps brand/model/specs/source/count/date/status/verifier unchanged; unverified row beside it is dropped', r.b.allItems.length === 1 && r.b.allItems[0].verifiedBy === 'withheld' && ['brand', 'model', 'specs', 'source', 'sourceCount', 'lastVerified', 'verificationStatus', 'price', 'unit', 'category'].every(k => r.b.allItems[0][k] === ev[k]));
+t('solar: Date-string updatedAt normalised to ISO PKT day (2026-12-03); top-level updatedAt is the newest real ISO day; sheetRow not public', r.b.allItems[0].updatedAt === '2026-12-03' && r.b.updatedAt === '2026-12-03' && !('sheetRow' in r.b.allItems[0]));
+t('solar: panels/inverters/batteries arrays still present (backward compatible)', r.b.panels.length === 1 && r.b.inverters.length === 0 && r.b.batteries.length === 0);
 // KV fallback when the Sheet is empty / down
 kv = new FakeKV(); env = mkEnv(kv);
 sheetReply = { ok: true, items: [] };
@@ -33,7 +34,7 @@ r = await getJson(env, '/api/solar');
 t('solar: empty Sheet + empty KV -> source "unavailable", NO prices (old hard-coded fallback list is gone)', r.b.source === 'unavailable' && r.b.allItems.length === 0 && r.b.panels.length === 0 && !JSON.stringify(r.b).includes('Longi'));
 await kv.put('solar_prices', JSON.stringify({ panels: [{ name: 'Old Panel', price: 1111, unit: 'per panel', updatedAt: 'Thu Dec 03 2026 00:00:00 GMT+0500' }], inverters: [], batteries: [] }));
 r = await getJson(env, '/api/solar');
-t('solar: empty Sheet + KV copy (old shape without allItems) -> kv-cache, allItems built with categories, dates normalised', r.b.source === 'kv-cache' && r.b.allItems.length === 1 && r.b.allItems[0].category === 'Panels' && r.b.allItems[0].updatedAt === '2026-12-03');
+t('solar: empty Sheet + KV copy without evidence (old shape) -> kv-cache served, but its unverified price is NOT public', r.b.source === 'kv-cache' && r.b.allItems.length === 0 && r.b.panels.length === 0 && !/Old Panel|1111/.test(JSON.stringify(r.b)));
 sheetThrows = true; r = await getJson(env, '/api/solar'); sheetThrows = false;
 t('solar: Sheet failure -> KV copy, still 200', r.s === 200 && r.b.source === 'kv-cache');
 t('solar: cron no longer mixes hard-coded default prices into KV', !/PANEL_DEFAULTS|INVERTER_DEFAULTS|BATTERY_DEFAULTS/.test(WSRC));

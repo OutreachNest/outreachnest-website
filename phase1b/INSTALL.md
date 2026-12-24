@@ -1,9 +1,16 @@
 # Installing the Solar patch (needs separate approval)
 
-The **live** `doPost` source was not available when this was written. Only the repository `Code.gs` was read. The steps below do not depend on the live lock or secret-check order; they need only a variable named `body` holding the parsed request.
+## Status (24 Dec 2026)
+- **The Solar Phase 1B production patch is NOT installed, and the Worker in this PR is NOT deployed.**
+- The live `doPost` was inspected read-only on 23 Dec. Deployed Apps Script **Version 39** was active and its `Code.gs` was identical to the editor's code. Result: one `doPost`; `body` parsed first; no `solar-` handling before the insertion point; the secret is read from `FUEL_API_SECRET`; each required helper exists once; the only name clashes are the two functions the patch replaces; no `SOLAR_` script property names. Nothing was edited or deployed.
+- The real-Sheets self-test and the lock and interruption checks passed on 24 Dec in a disposable bound project. Interruption was tested at one point only: after the row write and registry registration, before hold removal.
+- **Not tested:** the patch inside the live project, the deployed web app with the patch, and the Worker-to-Apps-Script Solar path end to end.
+
+## Approvals needed before starting
+Each needs the owner's explicit approval: (a) editing and deploying the live Apps Script, including the sheet change made by `setupSolarColumnsV40`; (b) creating the Script Property `SOLAR_SIGNING_SECRET`; (c) merging the PR, which deploys the Worker. Approval of one is not approval of another.
 
 ## The only change to `doPost`
-Add two lines directly after the request is parsed into `body`. In repository `Code.gs` that place is:
+Add two lines directly after the request is parsed into `body`, after the `catch (pe)` line and before "Authenticate":
 
 ```diff
    var body;
@@ -13,33 +20,62 @@ Add two lines directly after the request is parsed into `body`. In repository `C
 +  if (body && /^solar-(upsert|delete)(-v2)?$/.test(body.action)) { return handleSolarPost_(body); }
 ```
 
-Change nothing else. The old solar route lower down becomes unreachable. Fuel, Brent, LPG and unknown actions run exactly as before. Each handler checks `FUEL_API_SECRET` and takes the script lock itself, so no lock is nested.
-
-**Stop and ask** if the live code has no `body` variable there, does anything else for solar actions before that point, or keeps the API secret in a property other than `FUEL_API_SECRET` (compare names only).
+Change nothing else in `doPost` or `doGet`. The old solar route lower down becomes unreachable. Fuel, Brent, LPG and unknown actions continue to the same code as before. Each handler checks `FUEL_API_SECRET` and takes the script lock itself, so no lock is nested.
 
 ## Inspecting the live `doPost` (owner, read-only, before any change)
+Done once on 23 Dec (see Status). **Repeat it immediately before installing.**
 1. Sign in as the account that owns the Apps Script project "OutreachNest Fuel Rates". Open the project; do not type, run or deploy anything.
-2. Note the version shown under Deploy > Manage deployments.
+2. Confirm it is the correct project: under Deploy > Manage deployments, the deployment ID must match the one in `APPS_SCRIPT_URL` (`wrangler.toml`). Record the deployment ID and version number.
 3. Search all files for `function doPost`. There must be exactly one.
-4. Record answers to these (no secret values):
-   - Which line parses the request, and is the variable named `body`?
-   - Does anything before or at that line already handle `solar-` actions or return early?
-   - Which Script Property name does the secret check read? It must be `FUEL_API_SECRET`.
-   - Under Project Settings > Script properties, do any names start with `SOLAR_`? (names only)
-   - Is there one `getSolarSheet_`, `jsonOut_`, `todayStr_`, `validSolarCategory_`, `validSolarName_`, `validSolarPrice_` each? The patch calls all six.
-   - Does any live function other than `readAllSolarRows_` and `handleSolarPost_` share a name with a function or `var` in the patch?
-5. Any unexpected answer: stop and share the `doPost` code (with secrets removed) for review.
+4. Check (no secret values):
+   - The request is parsed into a variable named `body`.
+   - Nothing before or at that line handles `solar-` actions or returns early for them.
+   - The secret check reads `FUEL_API_SECRET`.
+   - Under Project Settings > Script properties, no name starts with `SOLAR_` (names only).
+   - There is exactly one each of `getSolarSheet_`, `jsonOut_`, `todayStr_`, `validSolarCategory_`, `validSolarName_`, `validSolarPrice_`. The patch calls all six.
+   - Apart from `readAllSolarRows_` and `handleSolarPost_`, no live function or `var` shares a name with one in the patch.
+   - In the "Solar Prices" tab, no two rows have the same category and name. The patch refuses to update or delete such rows.
+
+**Stop and do not edit** if the active version is not 39, if the editor's code differs from the deployed version, or if any check above gives a different answer. Share the `doPost` code, with secrets removed, for review. No byte copy or hash of Version 39 was saved on 23 Dec, so "unchanged" rests on the version number and these checks.
+
+## Rollback plan (record before installing)
+Do not start until all of these are saved outside this public repository:
+- the deployment ID and the current version number (39);
+- a copy of **every** file in the Apps Script project, including `appsscript.json`;
+- a copy of the spreadsheet;
+- the current `main` commit and the active Worker version;
+- the row count of "Solar Prices", and the current replies of the web app URL (fuel history: entry count and latest date) and of the same URL with `?type=solar`.
+
+The rollback steps are at the end of this file.
 
 ## Steps
-Stop all Solar editing until step 7 is done.
-1. Run the self-test (`selftest/README.md`) in a script bound to a new blank test spreadsheet (narrow `spreadsheets.currentonly` scope). Do not continue unless every check passes.
-2. Note the live deployment version, keep a copy of the code and of the spreadsheet.
-3. Add script property `SOLAR_SIGNING_SECRET` (new random value, 32+ characters).
-4. Replace `readAllSolarRows_` and `handleSolarPost_` with the whole of `apps_script_v40_solar.gs`. Check no other live function has a name used in the patch. Do not paste the repository `Code.gs`.
-5. Add the two lines above, then run `setupSolarColumnsV40` once; confirm existing rows are unchanged.
-6. Deploy a new version of the **existing** deployment.
-   Before merging, check with the current Worker: `?type=solar` returns the six fields, the public page is unchanged, and the Script's execution log shows no errors.
-7. Merge the PR (deploys the Worker). Test with a `ZZ-TEST` row: save, change its price by hand, confirm it leaves the public board, cleanup delete.
+Stop all Solar editing until step 9 is done.
+1. Self-test: passed on 24 Dec. If `apps_script_v40_solar.gs` or the self-test files have changed since, run it again (`selftest/README.md`, narrow `spreadsheets.currentonly` scope) and do not continue unless every check passes. The patch that was tested has SHA-256 `a9d7365a494ee4eda05031b7c4e2b423b1cd3632ace1f56f73a6cfb2cf0f631d`.
+2. Repeat the inspection and save the rollback items above.
+3. With approval, add the script property `SOLAR_SIGNING_SECRET`: a new random value of 32+ characters, different from `FUEL_API_SECRET`. Enter it directly in Script Properties. Never put a secret value in chat, logs, screenshots, the PR or a commit.
+4. Replace `readAllSolarRows_` and `handleSolarPost_` with the whole of `apps_script_v40_solar.gs`, then add the two `doPost` lines. Do not paste the repository `Code.gs`. Time-driven triggers and editor runs use the saved editor code at once, not the deployed version, so save only the complete change.
+5. Run `setupSolarColumnsV40` once. It adds the F-O headers (and columns if needed) to "Solar Prices". Confirm existing rows are unchanged.
+6. Check the route before deploying. Add this as a temporary script file, run `zzCheckSolarRoute` once, then delete the file. It calls `doPost` in the editor, only reads, and logs no secret or price:
+
+```javascript
+function zzCheckSolarRoute() {
+  var secret = PropertiesService.getScriptProperties().getProperty('FUEL_API_SECRET');
+  var out = doPost({ postData: { contents: JSON.stringify({ action: 'solar-read-v2', secret: secret }) } });
+  var r = JSON.parse(out.getContent()), states = {};
+  (r.items || []).forEach(function (i) { var s = i.status || 'legacy'; states[s] = (states[s] || 0) + 1; });
+  Logger.log(JSON.stringify({ ok: r.ok, solarSchema: r.solarSchema, count: r.count, states: states, error: r.error }));
+}
+```
+
+   Expected before any evidence is entered: `ok` true, `solarSchema` 2, `count` equal to the recorded row count, every row `legacy`. Anything else: stop and roll back.
+7. Deploy a **new version of the existing deployment** (the URL does not change). Record the new version number and the deployment ID.
+8. Check the deployed web app with the current Worker, before merging: fuel history and `?type=solar` match what was recorded (each Solar item has `sheetRow`, `category`, `name`, `price`, `unit`, `updatedAt`), the public site is unchanged, and Executions shows no errors, including later trigger runs. These checks do not exercise Fuel, Brent or LPG writes; do not create test rows for them.
+9. With separate approval, merge the PR (deploys the Worker) and confirm the workflow run succeeded. Then:
+   - `/api/solar` in a private window returns no unverified rows, so it is empty until evidence is entered.
+   - As a `solar_admin` verifier, save one clearly marked `ZZ-TEST` record with evidence. It is **public while it exists**. The save must succeed and `/api/solar` must list it, which exercises both the write and read paths.
+   - Change its price by hand in the Sheet. Within about a minute it must leave `/api/solar`.
+   - Cleanup delete it from the editor. Confirm the row count and the original rows match the record.
+   - If any of these fails, stop Solar editing and roll back.
 
 ## Hand edits are not locked out
 `LockService` only makes script executions wait for each other. It does not block a person, or another tool, editing the spreadsheet, and Apps Script offers no transaction or compare-and-write. The script looks at a row immediately before writing, restoring or deleting it; an edit landing between that look and the change is not detected. The only safeguard for that instant is the operating rule: do not edit the "Solar Prices" tab while the editor is in use. Limiting who can edit the spreadsheet helps; sheet protection cannot exclude the owner.
@@ -48,7 +84,7 @@ Stop all Solar editing until step 7 is done.
 The registry entry is cleared before the row is deleted. If the delete then does not happen and the entry cannot be put back, the reply is `record_not_registered`: the row is still there and is not public. Save the record again.
 
 ## Registry keys from earlier revisions
-Revision 9 changed how the `SOLAR_REC_` / `SOLAR_HOLD_` key is built. No revision was installed in production, so no migration is expected. Confirm this in the inspection below: there must be no property name starting with `SOLAR_`.
+Revision 9 changed how the `SOLAR_REC_` / `SOLAR_HOLD_` key is built. No revision was installed in production, so no migration is expected. The 23 Dec inspection found no property name starting with `SOLAR_`; confirm that again before installing.
 If a project did run revision 8 or earlier: names without `|` or `\`, already in normal Unicode form and without invisible characters, keep the same key. For any other name the old entries are ignored, so the row is not public (`superseded`) until saved again; `solarPruneRegistry` removes the old entries.
 
 ## Recovery required
@@ -59,7 +95,7 @@ A save can answer `restore_failed: recovery required`. The script could not prov
 This check and the following write are two separate calls: a hand edit made in the instant between them cannot be excluded. Do not edit the tab while the editor is in use.
 
 ## Order, and why
-The script goes first, the Worker second. Merging the PR **is** the production Worker deploy (`deploy.yml` runs `wrangler deploy` on every push to `main`). The new script works with the current Worker; the new Worker with the old script rejects verified saves and publishes nothing as verified.
+The script goes first, the Worker second. Merging the PR **is** the production Worker deploy (`deploy.yml` runs `wrangler deploy` on every push to `main`). The new script is designed to work with the current Worker: legacy rows behave as before, but it refuses to update or delete duplicated records. The new Worker with the old script cannot save or delete anything and publishes nothing as verified. These combinations were tested only against a fake Sheet.
 
 ## Rollback: Worker only (script stays)
 1. Stop Solar editing.
@@ -67,11 +103,13 @@ The script goes first, the Worker second. Merging the PR **is** the production W
 3. Open the public board once (refreshes the stored copy). Keep the new script: it blocks the old Worker from changing or deleting verified rows.
 The old Worker shows all rows again, including unverified and held ones (today's behaviour).
 
-## Rollback: Apps Script only (or after the Worker rollback)
+## Rollback: Apps Script (before the merge, or after the Worker rollback)
 1. Stop Solar editing.
-2. Deploy > Manage deployments > edit the existing deployment > select the version noted before installation. The URL does not change.
-3. Roll the Worker back first if possible: the new Worker with the old script shows no verified records.
-4. Leave columns F-O in place; do not edit evidence rows with the old script. Before installing the patch again, delete all `SOLAR_REC_*` and `SOLAR_HOLD_*` properties and save each record again.
+2. Deploy > Manage deployments > edit the existing deployment > select the version recorded before installation. The URL does not change.
+3. Restore the editor files from the saved copy and save. Changing the deployment version alone leaves the patch in the editor code, which triggers still run.
+4. Repeat the step 8 checks.
+5. Roll the Worker back first if it was merged: the new Worker with the old script shows no verified records.
+6. Leave columns F-O and `SOLAR_SIGNING_SECRET` in place; do not edit evidence rows with the old script. Before installing the patch again, delete all `SOLAR_REC_*` and `SOLAR_HOLD_*` properties and save each record again.
 
 ## Replay protection and its limits
 The registry `SOLAR_REC_<category|name>` holds the signature of the current saved version. An older, or deleted-through-the-editor, version put back in the Sheet shows as `superseded` and is not public. No migration is needed because production has no signed rows yet; there is deliberately no bulk "register existing rows" function.

@@ -2,7 +2,8 @@ import fs from 'fs'; import vm from 'vm'; import { t, summary, root } from './ha
 class Sheet { constructor(n){this.name=n;this.rows=[];this.touched=0;}
   getLastRow(){return this.rows.length;} setFrozenRows(){}
   getRange(r,c,nr=1,nc=1){const s=this;return{setValues(v){s.touched++;for(let i=0;i<nr;i++){s.rows[r-1+i]=s.rows[r-1+i]||[];for(let j=0;j<nc;j++)s.rows[r-1+i][c-1+j]=v[i][j];}return this;},
-    getValues(){const o=[];for(let i=0;i<nr;i++){const row=[];for(let j=0;j<nc;j++)row.push((s.rows[r-1+i]||[])[c-1+j]??'');o.push(row);}return o;},setFontWeight(){return this;},setNumberFormat(){return this;}};} }
+    getValues(){const o=[];for(let i=0;i<nr;i++){const row=[];for(let j=0;j<nc;j++)row.push((s.rows[r-1+i]||[])[c-1+j]??'');o.push(row);}return o;},setFontWeight(){return this;},setNumberFormat(){return this;},
+    sort({column,ascending}){const part=s.rows.slice(r-1,r-1+nr).sort((a,b)=>String(a[column-1]).localeCompare(String(b[column-1]))*(ascending?1:-1));s.rows.splice(r-1,nr,...part);return this;}};} }
 const sheets = {}; const fuelSheet = new Sheet('Fuel Prices'); sheets['Fuel Prices'] = fuelSheet; fuelSheet.rows = [['hdr'], ['12 Dec 2026', 313]];
 const ctx = { console, Date, Math, JSON, parseFloat, isNaN, isFinite, String, Object, Array, RegExp, Error,
   SpreadsheetApp: { openById: () => ({ getSheetByName: n => sheets[n] || null, insertSheet: n => (sheets[n] = new Sheet(n)) }), flush() {} },
@@ -22,6 +23,8 @@ r = await call({ secret: S, action: 'brent-upsert', rows: [{ date: '2026-12-10',
 r = await call({ secret: S, action: 'brent-upsert', rows: [{ date: '2026-12-10', price: 80 }] }); t('Brent duplicate date different price -> conflict, not overwritten', r.results[0].status === 'conflict' && sheets['Brent'].rows[1][1] === 73.55);
 r = await call({ secret: S, action: 'brent-upsert', rows: [{ date: '2026-12-12', price: 5 }, { date: 'bad', price: 70 }] }); t('Brent invalid rows not written', r.results.every(x => x.status === 'invalid') && sheets['Brent'].rows.length === 3);
 r = await call({ secret: S, action: 'brent-upsert', rows: [] }); t('Brent empty batch rejected', r.ok === false);
+r = await call({ secret: S, action: 'brent-read' }); t('brent-read returns the stored rows with source, newest first', r.ok && r.action === 'brent-read' && r.rows.length === 2 && r.rows[0].date === '2026-12-11' && r.rows[0].source === 'S' && sheets['Brent'].rows.length === 3);
+r = await call({ secret: 'wrong', action: 'brent-read' }); t('brent-read requires the secret', r.ok === false && !r.rows);
 const rec = { effective: '2026-12-01', notified: '2026-11-30', reference: 'OGRA-C-1', composition: 'C3/C4', pricePerMt: 250500, pricePerKg: 250.5, cylinder11_8: 2955.9, sourceUrl: 'https://www.ogra.org.pk/download/1' };
 r = await call({ secret: S, action: 'lpg-consumer-upsert', record: rec }); t('LPG consumer inserted into its own tab', r.ok && r.status === 'inserted' && sheets['LPG Consumer'].rows[1][5] === 250.5);
 r = await call({ secret: S, action: 'lpg-consumer-upsert', record: rec }); t('LPG consumer repeat -> unchanged', r.status === 'unchanged' && sheets['LPG Consumer'].rows.length === 2);
@@ -42,7 +45,7 @@ t('existing "Fuel Prices" tab never touched by new actions', fuelSheet.touched =
   t('existing completely empty tab gets headers then the row', r.ok && empty.rows[0][1] === 'Price (USD/bbl)' && empty.rows.length === 2);
   const right = new Sheet('Brent'); right.rows = [['Market Date', 'Price (USD/bbl)', 'Unit', 'Source', 'Series', 'Fetched At', 'Entered At'], ['2026-12-01', 71, 'USD/bbl', 's', 'x', 'f', 'e']]; sheets['Brent'] = right;
   r = await call({ secret: S, action: 'brent-upsert', rows: [{ date: '2026-12-01', price: 71 }, { date: '2026-12-02', price: 72 }] });
-  t('correct existing headers + prior data preserved, new date appended', r.ok && right.rows.length === 3 && right.rows[1][1] === 71 && r.results[0].status === 'unchanged');
+  t('correct existing headers + prior data preserved, new date added on top', r.ok && right.rows.length === 3 && right.rows[1][0] === '2026-12-02' && right.rows[2][0] === '2026-12-01' && right.rows[2][1] === 71 && r.results[0].status === 'unchanged');
   t('"Fuel Prices" tab still untouched after all header tests', fuelSheet.touched === 0 && fuelSheet.rows.length === 2 && fuelSheet.rows[1][1] === 313);
 }
 { // locking: direct (non-doPost) calls take the lock; held-path does not re-acquire

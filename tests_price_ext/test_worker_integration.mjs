@@ -25,6 +25,10 @@ await kv.put('brent_history', JSON.stringify([{ date: '2026-12-11', price: 73.55
 r = await j(await NEW.fetch(req('/api/brent'), env, ctx));
 t('/api/brent returns USD/bbl, market date, source, fetchedAt', r.b.latest.unit === 'USD/bbl' && r.b.latest.marketDate === '2026-12-11' && r.b.latest.source === 'S' && r.b.latest.fetchedAt);
 t('/api/brent notice distinguishes from Pakistan fuel', /Not a Pakistan fuel price/.test(r.b.notice));
+await kv.put('brent_public', JSON.stringify([{ date: '2026-12-10', price: 71, source: 'Sheet', fetchedAt: 'F' }]));
+r = await j(await NEW.fetch(req('/api/brent'), env, ctx));
+t('/api/brent serves the Sheet read-back snapshot, not unconfirmed KV history', r.b.latest.marketDate === '2026-12-10' && r.b.latest.price === 71 && r.b.history.length === 1);
+await kv.delete('brent_public');
 // ── /api/lpg-consumer-update (admin)
 const body = { verified: true, pricePerKg: '250.5', effective: '2026-12-01', notified: '2026-11-30', reference: 'OGRA-C-1', composition: 'C3/C4', sourceUrl: 'https://www.ogra.org.pk/download/1' };
 const post = async (b, ck) => j(await NEW.fetch(req('/api/lpg-consumer-update', { method: 'POST', body: JSON.stringify(b), headers: ck ? { Cookie: ck } : {} }), env, ctx));

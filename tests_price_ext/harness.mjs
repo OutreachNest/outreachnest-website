@@ -9,6 +9,14 @@ export function loadBlock(file = root + '_worker.js') {
 }
 export class FakeKV { constructor(){this.m=new Map();this.puts=[];}
   async get(k){return this.m.has(k)?this.m.get(k):null;} async put(k,v){this.m.set(k,v);this.puts.push(k);} async delete(k){this.m.delete(k);} }
+// Fake "Brent" tab: upsert never overwrites a date; brent-read returns what is stored. reset() = a new empty Sheet.
+export function fakeSheet() { const rows = new Map(); const ok = j => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => j });
+  const f = (u, o) => { const b = JSON.parse(o.body);
+    if (b.action === 'brent-read') return ok({ ok: true, action: 'brent-read', rows: [...rows.values()] });
+    return ok({ ok: true, results: b.rows.map(r => { const had = rows.get(r.date); if (!had) rows.set(r.date, r); return { date: r.date, status: !had ? 'inserted' : had.price === r.price ? 'unchanged' : 'conflict' }; }) }); };
+  f.rows = rows; f.reset = () => rows.clear(); return f; }
+// Reviewed Sheet-first change: Code.gs gains only the read-only brent-read route + handler; strip them so every other line stays byte-compared.
+export const stripBrentRead = s => s.replace(/  if \(sh\.getLastRow\(\) > 2\) sh\.getRange[^\n]*newest date on top\n/, '').replace(/    if \(body\.action === 'brent-read'\)[^\n]*\n/, '').replace(/\/\*\* Read-only: returns the "Brent" tab rows[\s\S]*?\n}\n\n(?=\/\*\* body\.record)/, '');
 let pass=0, fail=0; const failures=[];
 export function t(name, cond){ if(cond){pass++;} else {fail++;failures.push(name);console.log('  FAIL:',name);} }
 export function summary(label){ console.log(`${label}: ${pass} passed, ${fail} failed`); if(fail){console.log(failures.join('\n'));process.exit(1);} }

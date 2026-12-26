@@ -1,9 +1,9 @@
 // Frontend tests for the Brent card (market.html). Runs the REAL BRENT_UI block from the page against a tiny fake DOM
 // with injected fetch and a fixed clock. No jsdom, no network. Run via: sh tests_price_ext/run_all.sh
 import fs from 'fs';
-import { t, summary } from './harness.mjs';
+import { t, summary, stripSolarMarket } from './harness.mjs';
 if (!process.env.BASE_MARKET || !process.env.PATCHED_MARKET) { console.error('Run via run_all.sh (needs BASE_MARKET and PATCHED_MARKET)'); process.exit(2); }
-const base = fs.readFileSync(process.env.BASE_MARKET, 'utf8'), cur = fs.readFileSync(process.env.PATCHED_MARKET, 'utf8');
+const base = fs.readFileSync(process.env.BASE_MARKET, 'utf8'), cur = stripSolarMarket(fs.readFileSync(process.env.PATCHED_MARKET, 'utf8'));
 const A = cur.indexOf('// ==== BRENT_UI BEGIN'), B = cur.indexOf('// ==== BRENT_UI END ====');
 t('BRENT_UI block markers present', A > 0 && B > A);
 const block = cur.slice(A, B);

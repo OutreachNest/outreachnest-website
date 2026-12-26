@@ -17,6 +17,8 @@ export function fakeSheet() { const rows = new Map(); const ok = j => ({ ok: tru
   f.rows = rows; f.reset = () => rows.clear(); return f; }
 // Reviewed Sheet-first change: Code.gs gains only the read-only brent-read route + handler; strip them so every other line stays byte-compared.
 export const stripBrentRead = s => s.replace(/  if \(sh\.getLastRow\(\) > 2\) sh\.getRange[^\n]*newest date on top\n/, '').replace(/    if \(body\.action === 'brent-read'\)[^\n]*\n/, '').replace(/\/\*\* Read-only: returns the "Brent" tab rows[\s\S]*?\n}\n\n(?=\/\*\* body\.record)/, '');
+// Reviewed addition: the self-contained Solar Market script is stripped so the rest of market.html stays byte-compared.
+export const stripSolarMarket = s => s.replace(/<!-- SOLAR_MARKET BEGIN -->\n[\s\S]*?<!-- SOLAR_MARKET END -->\n/, '');
 let pass=0, fail=0; const failures=[];
 export function t(name, cond){ if(cond){pass++;} else {fail++;failures.push(name);console.log('  FAIL:',name);} }
 export function summary(label){ console.log(`${label}: ${pass} passed, ${fail} failed`); if(fail){console.log(failures.join('\n'));process.exit(1);} }

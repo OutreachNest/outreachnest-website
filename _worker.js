@@ -132,7 +132,7 @@ let GITHUB_TOKEN;
 // (RFC 8410) in front of the 32 raw private-key bytes.
 const ED25519_PKCS8_PREFIX_HEX = "302e020100300506032b657004220420";
 
-const PLAN_IDS = { annual: 1, trial7: 3, halfyear: 4, monthly: 5 };
+const PLAN_IDS = { annual: 1, trial7: 3, halfyear: 4, monthly: 5, lifetime: 6 };
 const TRIAL_DAYS_FALLBACK = 3; // used only if the live admin_settings.json fetch fails
 const ADMIN_SETTINGS_URL = "https://raw.githubusercontent.com/OutreachNest/outreachnest-settings/main/admin_settings.json"; const ADMIN_SETTINGS_API_URL = "https://api.github.com/repos/OutreachNest/outreachnest-settings/contents/admin_settings.json?ref=main";
 const RATE_LIMIT_MAX_PER_HOUR = 15;
@@ -1216,15 +1216,7 @@ async function generateActivationKey(plan, days, uidInt, hwidStr) {
   payload.set(uidBytes, 3);
   payload.set(hwidHash, 6);
 
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(LICENSE_SECRET),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const sigFull = new Uint8Array(await crypto.subtle.sign("HMAC", key, payload));
-  const sig = sigFull.slice(0, 4);
+  const sig = new Uint8Array(4); // unused since V13.3 (no shared secret)
 
   // Ed25519 signature over the same 10-byte payload (see "Ed25519 hardening"
   // note above) — appended after the legacy 14 bytes. Old app copies never
@@ -1289,9 +1281,75 @@ function jsonResponse(obj, status) {
   });
 }
 
+// ── One-time migration of pre-V13.3 license keys ─────────────────────────────
+// Only keys on the owner-built allowlist (KV "mig:<sha256>") are accepted; the
+// old signing material is public, so a signature check would prove nothing.
+function base32Bytes(text) {
+  const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = 0, value = 0; const out = [];
+  for (const ch of text) {
+    const i = alpha.indexOf(ch);
+    if (i < 0) return null;
+    value = ((value << 5) | i) & 0xfff; bits += 5;
+    if (bits >= 8) { bits -= 8; out.push((value >> bits) & 0xff); }
+  }
+  return new Uint8Array(out);
+}
+
+async function handleMigrate(request, env) {
+  const no = (error, status) => jsonResponse({ success: false, error }, status);
+  const help = " Contact queries@getoutreachnest.com with your purchase email and PC ID.";
+  if (request.method !== "POST") return no("Method not allowed.", 405);
+  const deadline = Date.parse((env.MIGRATION_DEADLINE || "") + "T23:59:59Z");
+  if (!env.MIGRATE_GATE || !deadline || !/^[0-9a-f]{64}$/i.test(ED25519_PRIVATE_KEY_HEX || "")) {
+    return no("License update is not available yet. Please try again later.", 503);
+  }
+  if (Date.now() > deadline) return no("The automatic license update period has ended." + help, 410);
+
+  let body;
+  try { body = await request.json(); } catch (e) { return no("Invalid request body.", 400); }
+  const key = String(body?.key || "").replace(/[-\s]/g, "").toUpperCase();
+  const hwid = String(body?.hwid || "").trim().toUpperCase();
+  const raw = key.length <= 130 ? base32Bytes(key) : null;
+  if (!HWID_RE.test(hwid) || !raw || ![11, 14, 78].includes(raw.length)) return no("Invalid license key or PC ID.", 400);
+
+  try {
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    const rlKey = `rlm:${ip}:${Math.floor(Date.now() / 3600000)}`;
+    const used = parseInt((await env.LICENSE_KV.get(rlKey)) || "0", 10);
+    if (used >= RATE_LIMIT_MAX_PER_HOUR) return no("Too many attempts. Please try again later.", 429);
+    await env.LICENSE_KV.put(rlKey, String(used + 1), { expirationTtl: 3600 });
+
+    const id = Array.from(await sha256Bytes(key)).map(b => b.toString(16).padStart(2, "0")).join("");
+    const entry = JSON.parse((await env.LICENSE_KV.get("mig:" + id)) || "null");
+    if (!entry || PLAN_IDS[entry.plan] !== raw[0]) return no("This license key could not be verified." + help, 403);
+    // 14 and 78 byte keys carry the PC they were issued for
+    if (raw.length >= 14) {
+      const mine = (await sha256Bytes(hwid)).slice(0, 4);
+      if (!mine.every((b, i) => b === raw[6 + i])) return no("This key belongs to a different PC." + help, 409);
+    }
+    let days = 0;
+    if (entry.plan !== "lifetime") {
+      days = Math.ceil((Date.parse(entry.expires + "T00:00:00Z") - Date.now()) / 86400000);
+      if (!(days > 0)) return no("This license has expired. Please renew at getoutreachnest.com.", 403);
+      days = Math.min(days, 65535);
+    }
+    const candidate = await generateActivationKey(entry.plan, days, await uidFromLicenseKey(id), hwid);
+    const gate = env.MIGRATE_GATE.get(env.MIGRATE_GATE.idFromName(id));
+    const claim = await (await gate.fetch("https://gate/claim", { method: "POST", body: JSON.stringify({ hwid, key: candidate, days }) })).json();
+    if (!claim.ok) return no("This key was already moved to another PC." + help, 409);
+    return jsonResponse({ success: true, key: claim.key, plan: entry.plan, days: claim.days });
+  } catch (e) {
+    return no("License update is temporarily unavailable. Please try again shortly.", 503);
+  }
+}
+
 async function handleActivate(request, env) {
   if (request.method !== "POST") {
     return jsonResponse({ success: false, error: "Method not allowed." }, 405);
+  }
+  if (!/^[0-9a-f]{64}$/i.test(ED25519_PRIVATE_KEY_HEX || "")) {
+    return jsonResponse({ success: false, error: "Activation is temporarily unavailable. Contact queries@getoutreachnest.com." }, 503);
   }
 
   // ── Rate limit (per IP, per hour) — defense-in-depth against key-farming ──
@@ -1920,6 +1978,17 @@ async function svHandleSession(request, url, env) {
 
 // Durable Object: strongly consistent fixed-window counters. One named instance serves all keys.
 // take: all-or-nothing across the given keys (a denied request consumes nothing). reset: clear keys. alarm: purge expired rows.
+// One object per legacy key: the first PC wins, the same PC gets the same key back.
+export class MigrateGate {
+  constructor(state) { this.state = state; }
+  async fetch(request) {
+    const { hwid, key, days } = await request.json();
+    let claim = await this.state.storage.get("claim");
+    if (!claim) { claim = { hwid, key, days }; await this.state.storage.put("claim", claim); }
+    return new Response(JSON.stringify(claim.hwid === hwid ? { ok: true, key: claim.key, days: claim.days } : { ok: false }));
+  }
+}
+
 export class SvLimiter {
   constructor(state, env) { this.state = state; this.env = env; }
   async fetch(request) {
@@ -2236,6 +2305,10 @@ const __siteWorker = {
 
     if (url.pathname === "/api/activate") {
       return handleActivate(request, env);
+    }
+
+    if (url.pathname === "/api/migrate") {
+      return handleMigrate(request, env);
     }
 
     // Server-side publishing: admin POSTs post data here; Worker commits all

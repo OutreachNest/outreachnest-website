@@ -20,6 +20,14 @@ class_name = "SvLimiter"
 tag = "v1-sv-limiter"
 new_sqlite_classes = ["SvLimiter"]
 
+[[durable_objects.bindings]]
+name = "MIGRATE_GATE"
+class_name = "MigrateGate"
+
+[[migrations]]
+tag = "v2-migrate-gate"
+new_sqlite_classes = ["MigrateGate"]
+
 [vars]
 APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyVck5HSDjcMs3FdB1rpJe0xMOPeuAuUEJo1hENEMTpzRxmutKlSJ26fiOdScu1S8m8/exec"
 

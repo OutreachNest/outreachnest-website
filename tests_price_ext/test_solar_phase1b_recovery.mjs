@@ -52,14 +52,14 @@ function script(sheet = new Sheet([HEAD.slice(), ...LEGACY()]), { signing = 'S'.
   return { sheet, props, c, post: (b) => JSON.parse(vm.runInContext('doPost', c)({ postData: { contents: JSON.stringify({ secret: FUEL, ...b }) } }).getContent()),
     read: () => vm.runInContext(typeof c.readSolarRowsFull_ === 'function' ? 'readSolarRowsFull_' : 'readAllSolarRows_', c)(sheet) };
 }
-const id = { category: 'Panels', name: 'QA-ITEM' };
+const id = { category: 'Panels', name: 'ZZ-TEST' };
 const four = { ...id, price: 100, unit: 'per panel' };
 const full = { ...four, brand: 'ZZ', model: 'T1', specs: '1W', source: 'Test only', sourceCount: 1, lastVerified: '2026-12-20', status: 'verified', gstTreatment: 'unknown', verifiedBy: 'Tester' };
 const { verifiedBy: _v, ...client } = full;   // the browser never sends verifiedBy
 const up = (g, b) => g.post({ action: 'solar-upsert-v2', ...b });
 const del = (g, extra = {}, who = id) => g.post({ action: 'solar-delete-v2', category: who.category, name: who.name, ...extra });
 const snap = (g) => JSON.stringify(g.sheet.rows);
-const row = (g, name = 'QA-ITEM') => g.read().find((r) => r.name === name);
+const row = (g, name = 'ZZ-TEST') => g.read().find((r) => r.name === name);
 const seeded = () => { const g = script(); if (!up(g, full).ok) throw new Error('seed failed'); return g; };
 const code = (r) => String(r.error || '').split(':')[0];
 
@@ -158,7 +158,7 @@ globalThis.fetch = async (u, o) => { u = String(u); CALLS.push({ url: u, method:
   return new Response(out.getContent()); };
 async function worker(W, secret = FUEL) {
   const kv = new FakeKV(), LIM = lim.makeLimiterFactory(W.SvLimiter);
-  const env = { LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), SESSION_SECRET: 'TEST_NOT_REAL_' + 'x'.repeat(40), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: secret, SOLAR_VERIFIERS: JSON.stringify([account]), ASSETS: { fetch: async () => new Response('asset') } };
+  const env = { LICENSE_KV: kv, SOLAR_SHOW_TEST_RECORDS: 'yes', /* these fixtures are named ZZ-TEST, which the public board now hides */ SV_LIMITER: LIM.forKv(kv), SESSION_SECRET: 'TEST_NOT_REAL_' + 'x'.repeat(40), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: secret, SOLAR_VERIFIERS: JSON.stringify([account]), ASSETS: { fetch: async () => new Response('asset') } };
   const req = async (p, init = {}) => { const r = await W.default.fetch(new Request(ORIGIN + p, init), env, { waitUntil() {} }); return { s: r.status, b: await r.json(), h: r.headers }; };
   const base = { Origin: ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' };
   const li = await req('/api/verifier-login', { method: 'POST', headers: base, body: JSON.stringify({ id: 'admin-01', password: PW }) });
@@ -235,7 +235,7 @@ for (const [label, extra, want] of [
   t('R3-2 hold cannot be released -> not reported as success, row stays hidden', r.ok === false && code(r) === 'hold_not_cleared' && !verified(g).includes(100)); }
 { const g = seeded(); g.sheet.faults = { getProps: { n: 9 } };
   t('R3-2 holds unreadable -> nothing is served as verified', verified(g).length === 0); }
-{ const g = seeded(); g.props['SOLAR_HOLD_panels|qa-item'] = 'script killed mid-write';
+{ const g = seeded(); g.props['SOLAR_HOLD_panels|zz-test'] = 'script killed mid-write';
   t('R3-2 a hold left by a killed execution hides the row; delete releases it', row(g).status === 'unconfirmed' && del(g).ok && holds(g).length === 0); }
 { const g = seeded(); g.sheet.faults = { flush: { n: 1 } }; const r = del(g);
   t('R3-2 delete whose flush fails is not reported as success', r.ok === false && code(r) === 'delete_unconfirmed'); }
@@ -287,7 +287,7 @@ const rawPost = (g, body) => JSON.parse(vm.runInContext('doPost', g.c)({ postDat
     const direct = JSON.parse(vm.runInContext('handleSolarRead_', g.c)(body).getContent());
     t('R4 handler itself refuses ' + label + ' (route placed before the secret check)', direct.ok === false && direct.items === undefined);
   }
-  const d = rawPost(g, { action: 'solar-read-v2', secret: FUEL }), row1 = d.items.find((i) => i.name === 'QA-ITEM');
+  const d = rawPost(g, { action: 'solar-read-v2', secret: FUEL }), row1 = d.items.find((i) => i.name === 'ZZ-TEST');
   t('R4 valid credential -> exactly the evidence fields, no signature', d.ok && d.solarSchema === 2 && Object.keys(row1).join() === SIX + ',brand,model,specs,source,sourceCount,lastVerified,verifiedBy,status,gstTreatment,solarSchema' && !JSON.stringify(d).includes(g.sheet.rows[1][14]));
   t('R4 reading changes nothing', snap(g) === before);
   g.sheet.lockBusy = true;
@@ -295,7 +295,7 @@ const rawPost = (g, body) => JSON.parse(vm.runInContext('doPost', g.c)({ postDat
   g.sheet.lockBusy = false; g.props.FUEL_API_SECRET = '';
   t('R4 API secret property unset -> refused', vm.runInContext('solarApiSecretOk_', g.c)('') === false && JSON.parse(vm.runInContext('handleSolarRead_', g.c)({ secret: '' }).getContent()).ok === false); }
 for (const [label, when] of [['set while the cells are read', 'after'], ['released while the cells are read', 'before']]) {
-  const g = seeded(), k = 'SOLAR_HOLD_panels|qa-item', real = g.sheet.getRange.bind(g.sheet);
+  const g = seeded(), k = 'SOLAR_HOLD_panels|zz-test', real = g.sheet.getRange.bind(g.sheet);
   if (when === 'before') g.props[k] = 'x';
   g.sheet.getRange = (...a) => { const x = real(...a), gv = x.getValues; x.getValues = () => { const v = gv(); if (when === 'after') g.props[k] = 'x'; else delete g.props[k]; return v; }; return x; };
   t('R4 hold ' + label + ' -> not verified', g.read()[0].status === 'unconfirmed'); }
@@ -341,7 +341,7 @@ for (const [label, run] of [['delete', (g) => del(g)], ['update', (g) => up(g, {
   t('R5 row inserted by hand during a ' + label + ' -> row_moved, no other record touched', code(r) === 'row_moved' && snap(g) === moved);
 }
 { const g = seeded(); g.sheet.rows.push(g.sheet.rows[1].slice());
-  t('R5 copied signed row -> both are duplicate, none verified', g.read().filter((x) => x.name === 'QA-ITEM').every((x) => x.status === 'duplicate'));
+  t('R5 copied signed row -> both are duplicate, none verified', g.read().filter((x) => x.name === 'ZZ-TEST').every((x) => x.status === 'duplicate'));
   const w = await worker(NEW); GS = g; const p = await w.pub(), e = await w.priv();
   t('R5 duplicates are not public but the verifier sees them', p.allItems.length === 0 && e.allItems.filter((x) => x.status === 'duplicate').length === 2); }
 { const r = up(script(), { ...full, name: '=HYPERLINK("x")' }); t('R5 formula-like name is refused on insert', r.ok === false && /Invalid text/.test(r.error)); }
@@ -366,7 +366,7 @@ for (const [label, run] of [['delete', (g) => del(g)], ['update', (g) => up(g, {
 { GS = seeded(); const w = await worker(NEW); await w.pub(); const stale = await w.kv.get('solar_prices');
   del(GS); GS.sheet.rows.length = 1; const stored = JSON.parse(stale); stored.sheetAt -= 61000; await w.kv.put('solar_prices', JSON.stringify(stored));
   const p = await w.pubCached();
-  t('R5 emptied Sheet -> empty board, old KV records do not come back', p.allItems.length === 0 && p.source === 'google-sheet' && !/QA-ITEM/.test(await w.kv.get('solar_prices'))); }
+  t('R5 emptied Sheet -> empty board, old KV records do not come back', p.allItems.length === 0 && p.source === 'google-sheet' && !/ZZ-TEST/.test(await w.kv.get('solar_prices'))); }
 
 // ---- R6. replay registry, failed reads, write marker, documented install position
 { const g = seeded(), old = g.sheet.rows[1].slice();
@@ -486,21 +486,21 @@ const onCall = (g, match, fn) => { const real = g.sheet.getRange.bind(g.sheet); 
   const realProps = g.c.PropertiesService.getScriptProperties(); let done = false;   // lands while the registry entry is being cleared
   g.c.PropertiesService = { getScriptProperties: () => Object.assign({}, realProps, { deleteProperty: (k) => { realProps.deleteProperty(k); if (!done && k.startsWith('SOLAR_REC_')) { done = true; g.sheet.rows.splice(1, 0, other.slice()); } } }) };
   const r = del(g);
-  t('R9 delete re-checks the row after clearing the registry', !r.ok && code(r) === 'row_moved' && g.sheet.rows.some((x) => x[1] === 'Hand Added') && g.sheet.rows.some((x) => x[1] === 'QA-ITEM'));
+  t('R9 delete re-checks the row after clearing the registry', !r.ok && code(r) === 'row_moved' && g.sheet.rows.some((x) => x[1] === 'Hand Added') && g.sheet.rows.some((x) => x[1] === 'ZZ-TEST'));
   t('R9 ...and the record stays registered and verified', row(g).status === 'verified'); }
 { const patch = fs.readFileSync(root + 'phase1b/apps_script_v40_solar.gs', 'utf8');
   const rev8 = execFileSync('git', ['show', '482bb81f96fe5c8e8c25fc183f90794e31327d1c:phase1b/apps_script_v40_solar.gs'], { cwd: root, encoding: 'utf8' });
   const g = script(); vm.runInContext(rev8, g.c);
-  const names = ['QA-ITEM', 'ZZ|PIPE', 'ZZ\u200bHIDDEN'];
+  const names = ['ZZ-TEST', 'ZZ|PIPE', 'ZZ\u200bHIDDEN'];
   const saved = names.every((name) => up(g, { ...full, name }).ok);
   vm.runInContext('solarHoldKey_', g.c); g.props['SOLAR_HOLD_panels|zz|pipe'] = 'left by the previous revision';
   vm.runInContext(patch, g.c);
   const st = (n) => g.read().find((r) => r.name === n).status;
-  t('R9 keys from the previous revision: an ordinary name stays verified', saved && st('QA-ITEM') === 'verified');
+  t('R9 keys from the previous revision: an ordinary name stays verified', saved && st('ZZ-TEST') === 'verified');
   t('R9 ...a name whose key changed is not verified (fails closed)', st('ZZ|PIPE') === 'superseded' && st('ZZ\u200bHIDDEN') === 'superseded');
   t('R9 ...an old hold under the old key blocks nothing: saving again verifies', up(g, { ...full, name: 'ZZ|PIPE' }).ok === true && st('ZZ|PIPE') === 'verified');
   vm.runInContext('solarPruneRegistry()', g.c);
-  t('R9 ...pruning removes the old-format entries and keeps the current ones', g.props['SOLAR_HOLD_panels|zz|pipe'] === undefined && g.props['SOLAR_REC_panels|zz|pipe'] === undefined && st('ZZ|PIPE') === 'verified' && st('QA-ITEM') === 'verified'); }
+  t('R9 ...pruning removes the old-format entries and keeps the current ones', g.props['SOLAR_HOLD_panels|zz|pipe'] === undefined && g.props['SOLAR_REC_panels|zz|pipe'] === undefined && st('ZZ|PIPE') === 'verified' && st('ZZ-TEST') === 'verified'); }
 // ---- R10: no change at all to a row that moved; a registry entry that cannot be put back is reported
 { const g = seeded(); const other = ['Panels', 'Hand Added', 1, 'per panel', '3 Dec 2026']; let moved = false; const formatted = [];
   const real = g.sheet.getRange.bind(g.sheet);

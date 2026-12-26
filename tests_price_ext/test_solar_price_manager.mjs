@@ -63,18 +63,19 @@ const day = (off) => new Date(Date.now() + 5 * 3600000 - off * 86400000).toISOSt
 
 const F = { category: 'Panels', name: 'QA-ITEM PM', price: 100, unit: 'per panel', brand: 'QA', model: 'M1', specs: '1W', source: 'Test only', sourceCount: 1, lastVerified: day(2), status: 'verified', gstTreatment: 'unknown' };
 const rowsFor = () => GS.sheet.rows.filter((r) => r[1] === F.name);
-const edit = (o) => write('/api/solar-edit', { ...F, originalCategory: 'Panels', expectPrice: F.price, expectLastVerified: F.lastVerified, reverified: false, ...o });
+const revOf = async (name = F.name, category) => ((await priv()).allItems.find((i) => i.name === name && (!category || i.category === category)) || {}).rev || '0'.repeat(64);
+const edit = async ({ staleRev, ...o } = {}) => write('/api/solar-edit', { ...F, originalCategory: 'Panels', expectRev: staleRev || await revOf(o.name || F.name), reverified: false, ...o });
 const audits = () => [...kv.m.keys()].filter((k) => k.startsWith('solar_audit:')).map((k) => JSON.parse(kv.m.get(k)));
 let r = await write('/api/solar-update', F); t('1 add temporary record', r.s === 200 && rowsFor().length === 1);
 r = await edit({ price: 120 }); t('price change without re-verification is refused', r.s === 409 && r.b.error === 'reverification_required' && rowsFor()[0][2] === 100);
 r = await edit({ source: 'Other', reverified: false }); t('evidence change without re-verification is refused', r.b.error === 'reverification_required');
 r = await edit({ price: 120, reverified: true, lastVerified: day(3) }); t('verification date cannot move back', r.b.error === 'date_moved_back');
-r = await edit({ price: 120, reverified: true, expectPrice: 99 }); t('stale copy is refused', r.b.error === 'stale_record');
+r = await edit({ price: 120, reverified: true, staleRev: 'a'.repeat(64) }); t('stale copy is refused', r.b.error === 'stale_record');
 r = await edit({ price: 120, reverified: true, lastVerified: day(0) });
 t('2 edit saves', r.s === 200 && rowsFor()[0][2] === 120);
 t('3 no duplicate, same name (record ID)', rowsFor().length === 1 && rowsFor()[0][10] === day(0));
 t('6 audit keeps who and the previous values', audits().some((a) => a.op === 'solar-edit' && a.outcome === 'ok' && a.verifierId === 'editor-01' && a.previous && a.previous.price === 100 && a.previous.lastVerified === day(2)));
-const now = { expectPrice: 120, expectLastVerified: day(0), price: 120, lastVerified: day(0) };
+const now = { price: 120, lastVerified: day(0) };
 r = await edit({ ...now, brand: 'QA2', model: 'M2', reverified: true });
 t('brand/model edit in place (with the Apps Script line)', r.s === 200 && rowsFor().length === 1 && rowsFor()[0][5] === 'QA2' && rowsFor()[0][6] === 'M2');
 { const patched = GS; GS = script('v40'); const src = fs.readFileSync(root + 'phase1b/apps_script_v40_solar.gs', 'utf8').replace('body.identityChange !== true && ', ''); vm.runInContext(src, GS.c);   // the script as installed today

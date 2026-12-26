@@ -2567,11 +2567,14 @@ function sadmMsg(code, status){
     record_not_found:'Kuch nahi badla: yeh record Sheet mein nahi mila. List refresh karein.',
     identity_change_not_installed:'Kuch nahi badla: Brand/Model badalne ke liye Apps Script ka chota update (docs/solar-price-manager.md) abhi install nahi hua.',
     duplicate_record:'Kuch nahi badla: is category aur naam ka record pehle se mojood hai.',
-    stale_record:'Kuch nahi badla: record load hone ke baad badal gaya. List se dobara Edit karein.',
+    stale_record:'Kuch nahi badla: record load hone ke baad badal gaya. List refresh karke dobara karein.',
+    write_in_progress:'Kuch save nahi hua: koi aur save chal rahi hai. Thori der (zyada se zyada 2 minute) baad dobara karein.',
+    record_exists:'Kuch save nahi hua: yeh record pehle se mojood hai. "Edit Existing" tab use karein.',
+    bad_revision:'Record ka version load nahi hua. List refresh karke dobara Edit karein.',
     reverification_required:'Kuch nahi badla: price ya evidence badla hai. Dobara check karke tick lagayein.',
     date_moved_back:'Kuch nahi badla: verification date purani date se peechay nahi ja sakti.',
     category_move_forbidden:'Category sirf admin badal sakta hai.',
-    category_move_incomplete:'Nayi category mein save ho gaya lekin purani row delete NAHI hui. Delete Records se purani row hatayein.',
+    category_move_incomplete:'Category move MUKAMMAL nahi hua: record dono categories mein ho sakta hai. Dobara Save dabayen ya Sheet check karein.',
     read_failed:'Sheet parhi nahi ja saki; kuch nahi badla.',
     unauthenticated:'Session khatam ya sign-in nahi — dobara sign in karein.',
     forbidden:'Is account ko yeh action karne ki ijazat nahi.',
@@ -2831,15 +2834,14 @@ async function sadmSave(){
   var btn = document.getElementById('sadm-save-btn');
   var editing = sadmEditing, path = editing ? '/api/solar-edit' : '/api/solar-update';
   var idle = editing ? '💾 Save changes' : '💾 Save to Sheet';
-  if(!editing && ((SOLAR && SOLAR.allItems) || []).some(function(i){ return i.category===cat && String(i.name||'').trim().toLowerCase()===name.toLowerCase(); })
-     && !confirm('"'+name+'" ('+cat+') pehle se mojood hai. Add New se save karne par wohi record update hoga. Jari rakhein?')) return;
   sadmBusy = true; btn.textContent='Saving…'; btn.disabled=true;
   st.style.color='#facc15'; st.textContent='⏳ Google Sheet mein save ho raha hai...';
   var body = { category: cat, name: name, price: price, unit: unit, brand: brand, model: model, specs: specs, source: source, sourceCount: srcCount, lastVerified: sdate, status: 'verified', gstTreatment: gst };
   if(editing){
-    body.originalCategory = editing.category; body.expectPrice = Number(editing.price||0); body.expectLastVerified = editing.lastVerified || '';
+    body.originalCategory = editing.category; body.expectRev = editing.rev || '';
     body.reverified = document.getElementById('sadm-reverified').checked;
   }
+  else body.createOnly = true;   // Add New never overwrites; changes go through Edit Existing
   var kk = sadmKeyFor(path, body);
   var keepDisabled = false;
   try {
@@ -2955,6 +2957,7 @@ async function sadmDeleteItem(cat, name, cleanup){
   st.style.color='#facc15'; st.textContent='⏳ Google Sheet se delete ho raha hai...';
   var body = { category: cat, name: name };
   if(cleanup) body.cleanup = true;
+  if(it.rev) body.expectRev = it.rev;   // refuse if the row changed after this list was loaded
   var kk = sadmKeyFor('/api/solar-delete', body);
   try {
     var r;
@@ -2967,7 +2970,8 @@ async function sadmDeleteItem(cat, name, cleanup){
     delete sadmKeys[kk.k];
     var reloaded = await sadmReloadSolar();
     if(reloaded) sadmBuildDelList();
-    st.style.color='#4ade80'; st.textContent='✅ "'+name+'" delete request qabool hui'+(r.data.readback==='confirmed'?' (Sheet se dobara parh kar confirm: row nahi hai)':r.data.readback==='unavailable'?' (⚠ Sheet read-back nahi ho saka — Sheet check karein)':'')+(r.data.status==='already_applied'?' (item pehle hi nahi tha)':'')+c.note+(reloaded?'':' (list refresh nahi hui — page reload karein)')+'.';
+    var unsure = r.data.readback==='unavailable';
+    st.style.color = unsure ? '#facc15' : '#4ade80'; st.textContent=(unsure?'⚠️ "':'✅ "')+name+'" delete request qabool hui'+(r.data.readback==='confirmed'?' (Sheet se dobara parh kar confirm: row nahi hai)':r.data.readback==='unavailable'?' (⚠ Sheet read-back nahi ho saka — Sheet check karein)':'')+(r.data.status==='already_applied'?' (item pehle hi nahi tha)':'')+c.note+(reloaded?'':' (list refresh nahi hui — page reload karein)')+'.';
   } finally { sadmBusy = false; }
 }
 

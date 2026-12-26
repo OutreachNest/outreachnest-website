@@ -4,66 +4,97 @@ The editor (✏️ on the Solar board) has four tabs. Sign-in uses the existing 
 
 | Tab | Who | What it does |
 |---|---|---|
-| Add New | editor, admin | New evidence-backed record. Asks before overwriting an existing category + name. |
+| Add New | editor, admin | New evidence-backed record. Refuses a category + name that already exists. |
 | Edit Existing | editor, admin | Searchable table. Loads a record into the form and saves the same row. |
-| Delete Records | admin | Confirmation shows name, model and price. The Sheet is read again to confirm removal. |
+| Delete Records | admin | Confirmation shows name, model and price. Refuses an outdated row. Reads the Sheet again. |
 | Automatic Updates | status: any verifier; controls: admin | Enable, Disable, Run Now, history, pending and failed records. |
+
+## Concurrent writes
+- **Lock:** one solar write at a time, a lease in the existing `SvLimiter` Durable Object (120 s). A second writer gets `write_in_progress`. No new binding or migration.
+- **Revision token:** signed-in reads give each row `rev`, a hash of every editable field. Edit requires it and Delete checks it. Any change since loading, including a hand edit in the Sheet, gives `stale_record`.
+- After a timeout the lease is kept until it expires, because the script may still be writing. The same request can retry at once; other writes wait up to 2 minutes.
 
 ## Edit rules (enforced by the Worker)
 - The item name is the record ID and cannot be changed.
 - Any change to price or evidence needs the "re-checked" tick. Legacy rows always need it.
 - The verification date is never filled in or moved automatically, cannot move back, and keeps the 14-day limit.
-- The row must still match what was loaded (price and date). This check is not a lock: two saves in the same second can both pass.
-- Category changes are admin-only. The record is saved in the new category first, then the old row is deleted. If the delete fails, both rows remain and the editor says so.
 - Audit records (KV `solar_audit:*`, 400 days) hold the verifier, outcome and the values before the edit.
 
+## Category move (admin only)
+Order: save in the new category → read the Sheet and confirm the new row → confirm the old row is unchanged → delete the old row → read again.
+
+| What fails | Rows left | Reply |
+|---|---|---|
+| Saving the new row is refused | old | error |
+| New row cannot be confirmed | old (and possibly new) | `category_move_incomplete`, `new_row_unconfirmed` |
+| Old row changed meanwhile | both | `old_row_changed` |
+| Delete refused | both | `old_row_not_removed` |
+| Delete reply lost or unreadable | new (old possibly) | `old_row_unconfirmed` |
+
+No path removes the old row before the new one has been read back. "Both" is a visible duplicate: **both rows can show on the public board** until it is resolved. Saving again finishes the move without creating a third row; if the old row was changed by hand, check the Sheet and delete the wrong one.
+
+## Delete
+- Script says deleted but the row is still there: error, not success.
+- Sheet cannot be read afterwards: the editor shows a warning and the audit record has `readback: unavailable`.
+
 ## Automatic collection
-- Off by default. It runs only when an admin enables it AND `SOLAR_MARKET_FEEDS` lists a feed with written permission.
-- Collected prices are Pending. They go to the separate "Solar Market" tab and are not public. Publishing one means checking the evidence and saving it with Add New.
-- `SOLAR_MARKET_PUBLIC=yes` would show the collected price range publicly. Leave it unset.
-- Records whose name starts with `ZZ-TEST` are never public.
+- Off by default. Runs only when an admin enables it AND `SOLAR_MARKET_FEEDS` lists a feed with written permission.
+- Collected prices are Pending. They go to the separate "Solar Market" tab and never enter the verified records. Publishing one means checking the evidence and saving it with Add New.
+- `SOLAR_MARKET_PUBLIC` is unset. Only the exact value `yes`, set by the owner in Cloudflare, shows the collected range publicly (labelled with its source, not as verified). Nothing in the code can set it. Leave it unset.
+- Records whose name starts with `ZZ-TEST` are not public. `SOLAR_SHOW_TEST_RECORDS=yes` exists for older tests only; do not set it in production.
 
 ### Feed format (JSON over HTTPS)
 `{"published":"YYYY-MM-DD","items":[{"category":"panel|inverter|battery","model":"…","spec":"…","unit":"PKR/W|PKR/unit","price":0,"city":"optional","available":true}]}`
 
 `SOLAR_MARKET_FEEDS`: `[{"name":"…","url":"https://…","permission":"who allowed it, and when"}]`
 
-## Not included / still needed
+## Remaining risks
+- The lock covers the website editor only. A hand edit in the Sheet made in the seconds between the Worker's check and the script's write is overwritten. Closing this needs a revision check inside the Apps Script.
+- `/api/solar-update` without `createOnly` still overwrites (kept for compatibility, for example a page opened before the deploy). The new editor always sends `createOnly` from Add New. It is serialised by the lock but not revision-checked.
+- A request the script executes more than 2 minutes late could land after a newer edit.
+- The Durable Object lock is tested with an in-memory stand-in, not on Cloudflare.
+
+## Still needed for automatic updates
 | Item | Status |
 |---|---|
-| Written permission from a price publisher or distributor | Missing. No source is configured. |
-| A JSON feed URL (and its API key, if any) in the format above | Missing. Sources with other formats need a new adapter. |
-| `SOLAR_MARKET_FEEDS` Cloudflare secret | Not set. |
-| Apps Script "Solar Market" routes (`solar-market-read`, `solar-market-upsert` in `Code.gs`) | In the repo; not installed in the live script. Needed before the first run. |
-| Apps Script line for brand/model edits (below) | Not installed. |
-| Brand, model or specs from a feed | The feed carries `model` and `spec` only; there is no brand field. |
+| Written permission from a price publisher or distributor | Missing |
+| JSON feed URL (and key, if any) | Missing; other formats need a new adapter |
+| `SOLAR_MARKET_FEEDS` Cloudflare secret | Not set |
+| Solar Market routes in the live Apps Script | Not installed: `docs/apps-script-install.md` |
+| Brand/Model edit condition | Not installed: same document |
 
-## Migration
-No data migration. Columns, Sheet and secrets are unchanged.
-1. Merge the PR; the Worker deploys from `main`.
-2. Optional, for brand/model edits: in the Apps Script, add `body.identityChange !== true && ` to the start of the `identity_conflict` condition in `handleSolarWrite_` (see `phase1b/apps_script_v40_solar.gs`), then deploy a new version of the same deployment. Until then those edits are refused and nothing is written.
+## Production steps
+1. Review and merge the PR; the Worker deploys from `main`. Ask open editor tabs to reload.
+2. With a verifier sign-in: add, edit and delete one `ZZ-TEST` record in the editor (it will not show publicly). Try one edit from two browsers.
+3. Optional: the Apps Script changes.
 
 ## Rollback
-1. Cloudflare → Workers → Deployments → roll back to the previous version, then revert the merge commit on `main` so the next push does not redeploy it.
-2. Apps Script: Manage deployments → select the previous version. The added line has no effect without the new Worker.
+1. Cloudflare → Workers → Deployments → previous version, then revert the merge commit on `main` so the next push does not redeploy it.
+2. Apps Script (only if changed): previous deployment version.
 3. KV `solar_auto_enabled` is ignored by the old Worker.
 
-Note: after rollback the old Worker shows `ZZ-TEST` records again if any exist, and serves the Solar Market range again if that tab has data.
+After rollback the old Worker shows `ZZ-TEST` records again if any exist, and serves the Solar Market range again if that tab has data.
 
 ## Test report (27 Dec 2026)
-All results are **simulated**: real Worker code and the repository Apps Script in a sandbox, fake Sheet, KV, feeds and accounts, headless Chromium. **No production test was run.**
+All results are **simulated**: real Worker code and repository Apps Script in a sandbox, fake Sheet, KV, Durable Object storage, feeds and accounts, headless Chromium. **No production test was run.**
 
 Run: `sh tests_price_ext/run_all.sh` (with `set -e` relaxed so every suite runs).
 
-- New: `solar price manager` 41/41, `solar manager browser` 14/14.
-- Existing suites pass except three failures that also occur on `main`: brent-reliability 1, solar admin security 2 (byte-identity checks against an old baseline).
-- Changed existing tests: fixtures renamed from `ZZ-TEST` to `QA-ITEM` (ZZ-TEST is now hidden from the public); the Solar Market test enables automation and opts in to the public range; the page fetch-list test allows `/api/solar-auto/status`.
-
-| Requested check | Result |
+| Run | Result |
 |---|---|
-| Add, edit, no duplicate, delete, Sheet read-back, audit | Pass (simulated) |
-| Invalid price and date, unauthorized access, replay | Pass (simulated) |
-| Duplicate collection, collector failure and recovery | Pass (simulated) |
-| Automatic data cannot bypass verification | Pass (simulated) |
-| Fuel and Brent unaffected | Existing suites as above (simulated) |
-| Production add/edit/delete with a verifier sign-in | **Not run** |
+| This branch | New: price manager 41/41, safety 38/38, manager browser 14/14. Existing: 3 failures |
+| `main` baseline | The same 3 failures (brent-reliability 1, solar admin security 2: byte-identity against old commits) |
+| New failures | None |
+
+### Why existing tests were changed
+To check that nothing is hidden, the unchanged `main` tests were also run against the new code. Besides the 3 baseline failures, these fail, each because of an intended change:
+
+| Unchanged test | Cause | Change made |
+|---|---|---|
+| end-to-end, recovery and compatibility | Their records are named `ZZ-TEST`, now hidden from the public | One line: `SOLAR_SHOW_TEST_RECORDS: 'yes'` in the test env. Fixtures and assertions are as on `main` |
+| solar market (collect and publish checks) | Collector and public range are now off by default | Test env enables both explicitly. The defaults are tested in `safety` |
+| brent-ui fetch list | The page has one new request, `/api/solar-auto/status` | That one URL is excluded from the comparison |
+
+An earlier commit on this branch renamed the fixtures instead; that was reverted.
+
+The `safety` suite includes a control: with the lock removed, two simultaneous edits both report success and one value is lost.

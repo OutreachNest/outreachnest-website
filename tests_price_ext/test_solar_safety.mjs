@@ -1,0 +1,161 @@
+// Solar price manager: concurrency, failure recovery and public exposure (SIMULATED: real Worker + repo Code.gs + phase1b patch in a vm, fake Sheet/KV; no live service). Harness as in verifier sign-in -> Worker write -> Apps Script (repo Code.gs + phase1b patch, same order as activation)
+// -> fake five-column sheet -> public and verifier /api/solar -> market.html classification.
+import fs from 'node:fs'; import vm from 'node:vm'; import crypto from 'node:crypto';
+import { t, summary, root, FakeKV } from './harness.mjs';
+if (!process.env.PATCHED_WORKER) { console.error('Run via run_all.sh'); process.exit(2); }
+const W = await import(process.env.PATCHED_WORKER);
+const LIM = (await import('./fake_limiter.mjs')).makeLimiterFactory(W.SvLimiter);
+const H = fs.readFileSync(process.env.PATCHED_MARKET, 'utf8');
+const seClassify = new Function(H.slice(H.indexOf('// ==== SOLAR_EQ BEGIN'), H.indexOf('// ==== SOLAR_EQ END ====')) + '\nreturn seClassify;')();
+
+class Sheet {
+  constructor(rows) { this.rows = rows; }
+  getLastRow() { return this.rows.length; } getLastColumn() { return Math.max(...this.rows.map((r) => r.length)); } getMaxRows() { return 100; } getMaxColumns() { return 26; }
+  insertRowBefore(n) { this.rows.splice(n - 1, 0, []); } deleteRow(n) { this.rows.splice(n - 1, 1); } setFrozenRows() {}
+  getRange(r, c, nr = 1, nc = 1) { const s = this; const self = {
+    getValues: () => Array.from({ length: nr }, (_, i) => Array.from({ length: nc }, (_, j) => (s.rows[r - 1 + i] || [])[c - 1 + j] ?? '')),
+    setValues: (v) => { v.forEach((row, i) => { s.rows[r - 1 + i] ||= []; row.forEach((x, j) => { s.rows[r - 1 + i][c - 1 + j] = x; }); }); return self; },
+    getValue: () => (s.rows[r - 1] || [])[c - 1] ?? '', setValue: (x) => { s.rows[r - 1] ||= []; s.rows[r - 1][c - 1] = x; return self; },
+    setNumberFormat: () => self, getNumberFormats: () => Array.from({ length: nr }, () => Array(nc).fill('General')), setNumberFormats: () => self, getFormulas: () => Array.from({ length: nr }, () => Array(nc).fill('')), setFontWeight: () => self }; return self; }
+}
+const HEAD = ['Category', 'Name', 'Price', 'Unit', 'UpdatedAt'];
+const LEGACY = [['Panels', 'Longi 550W Mono PERC', 28500, 'per panel', '3 Dec 2026'], ['Inverters', 'Solis 5kW Hybrid', 85000, 'per unit', '3 Dec 2026']];
+const FUEL_SECRET = 'TEST_FUEL_SECRET';
+// mode: 'v40' = patch + doPost routing edit; 'no-route' = patch pasted but routing edit forgotten; 'old' = live script before the patch
+function script(mode) {
+  const sheet = new Sheet([HEAD.slice(), ...LEGACY.map((r) => r.slice())]);
+  const c = { console, Date, Math, JSON, parseFloat, parseInt, isNaN, isFinite, String, Number, Object, Array, RegExp, Error,
+    SpreadsheetApp: { openById: () => ({ getSpreadsheetTimeZone: () => 'Asia/Karachi', getSheetByName: (n) => (n === 'Solar Prices' ? sheet : null) }), flush() {} },
+    Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
+    ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
+    LockService: { getScriptLock: () => ({ waitLock() {}, tryLock: () => true, releaseLock() {} }) },
+    PropertiesService: (() => { const mem = { FUEL_API_SECRET: FUEL_SECRET, SOLAR_SIGNING_SECRET: 'TEST_SIGNING_'.repeat(3) }; return { getScriptProperties: () => ({ getProperty: (k) => mem[k] ?? null, setProperty: (k, v) => { mem[k] = v; }, deleteProperty: (k) => { delete mem[k]; }, getProperties: () => ({ ...mem }) }) }; })(), Logger: { log() {} } };
+  let code = fs.readFileSync(root + 'Code.gs', 'utf8');
+  const OLD_ROUTE = "body.action === 'solar-upsert' || body.action === 'solar-delete'";
+  if (!code.includes(OLD_ROUTE)) throw new Error('doPost routing line moved');
+  if (mode === 'v40') code = code.replace(OLD_ROUTE, "/^solar-(upsert|delete)(-v2)?$/.test(body.action)");
+  if (mode === 'v40') code = code.replace('  // ── 3. Lock', "  if (body.action === 'solar-read-v2') { return handleSolarRead_(body); }\n  if (/^solar-(upsert|delete)(-v2)?$/.test(body.action)) { return handleSolarPost_(body); }\n  // ── 3. Lock");
+  vm.createContext(c); vm.runInContext(code, c);
+  if (mode !== 'old') vm.runInContext(fs.readFileSync(root + 'phase1b/apps_script_v40_solar.gs', 'utf8'), c);
+  return { sheet, c };
+}
+let GS = script('v40');
+globalThis.fetch = async (u, o) => {
+  u = String(u); if (!u.startsWith('https://script.test')) throw new Error('network blocked in test');
+  const out = !o || !o.method || o.method === 'GET'
+    ? vm.runInContext('doGet', GS.c)({ parameter: Object.fromEntries(new URL(u).searchParams) })
+    : vm.runInContext('doPost', GS.c)({ postData: { contents: o.body } });
+  return new Response(out.getContent());
+};
+const PW = 'pw-' + crypto.randomBytes(9).toString('hex'), salt = crypto.randomBytes(16);
+const account = { id: 'editor-01', name: 'Test Editor', role: 'solar_admin', status: 'active', accountVersion: 1, salt: salt.toString('hex'), iterations: 10000, hash: crypto.pbkdf2Sync(PW, salt, 10000, 32, 'sha256').toString('hex') };
+const kv = new FakeKV(), ORIGIN = 'https://getoutreachnest.com';
+const env = { LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), SESSION_SECRET: 'TEST_NOT_REAL_' + crypto.randomBytes(24).toString('hex'), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: FUEL_SECRET, SOLAR_VERIFIERS: JSON.stringify([account]), ASSETS: { fetch: async () => new Response('asset') } };
+const req = async (path, init = {}) => { const r = await W.default.fetch(new Request(ORIGIN + path, init), env, { waitUntil() {} }); return { s: r.status, b: await r.json(), h: r.headers }; };
+const base = { Origin: ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' };
+const li = await req('/api/verifier-login', { method: 'POST', headers: base, body: JSON.stringify({ id: 'editor-01', password: PW }) });
+const cookie = (li.h.get('Set-Cookie') || '').split(';')[0];
+t('verifier can sign in', li.s === 200 && cookie.startsWith('__Host-on_vsess='));
+const write = (path, body) => req(path, { method: 'POST', headers: { ...base, Cookie: cookie, 'Idempotency-Key': crypto.randomUUID(), 'X-Request-Time': String(Date.now()) }, body: JSON.stringify(body) });
+const pub = async () => (await req('/api/solar', { headers: { Referer: ORIGIN + '/market' } })).b;
+const priv = async () => (await req('/api/solar', { headers: { Referer: ORIGIN + '/market', Cookie: cookie } })).b;
+const day = (off) => new Date(Date.now() + 5 * 3600000 - off * 86400000).toISOString().slice(0, 10);
+
+
+const F = { category: 'Panels', name: 'QA-ITEM Safe', price: 100, unit: 'per panel', brand: 'QA', model: 'M1', specs: '1W', source: 'Test only', sourceCount: 1, lastVerified: day(2), status: 'verified', gstTreatment: 'unknown' };
+const real = globalThis.fetch; let hook = null, delay = 0;
+globalThis.fetch = async (u, o) => { const b = o && o.body ? JSON.parse(o.body) : null;
+  if (delay && String(u).startsWith('https://script.test')) await new Promise((z) => setTimeout(z, delay));
+  if (hook) { const out = await hook(b, () => real(u, o)); if (out !== undefined) return out; }
+  return real(u, o); };
+const reply = (o) => new Response(JSON.stringify(o));
+const reset = async () => { hook = null; delay = 0; GS = script('v40'); for (const k of [...kv.m.keys()]) kv.m.delete(k); env.SV_LIMITER = LIM.forKv({}); await write('/api/solar-update', { ...F, createOnly: true }); };
+const rows = (name = F.name) => GS.sheet.rows.filter((x) => x[1] === name);
+const rev = async (name = F.name) => (await priv()).allItems.find((i) => i.name === name).rev;
+const audits = () => [...kv.m.keys()].filter((k) => k.startsWith('solar_audit:')).map((k) => JSON.parse(kv.m.get(k)));
+const edit = (expectRev, o) => write('/api/solar-edit', { ...F, originalCategory: 'Panels', expectRev, reverified: true, ...o });
+const del = (o) => write('/api/solar-delete', { category: 'Panels', name: F.name, ...o });
+let r;
+
+// ── concurrency ──
+await reset(); let token = await rev();
+t('token is given to signed-in verifiers only', /^[0-9a-f]{64}$/.test(token) && !JSON.stringify(await pub()).includes('"rev"'));
+delay = 15; let both = await Promise.all([edit(token, { price: 111 }), edit(token, { price: 222 })]); delay = 0;
+const won = both.filter((x) => x.s === 200), lost = both.filter((x) => x.s === 409);
+t('two simultaneous edits: exactly one succeeds, the other is told', won.length === 1 && lost.length === 1 && ['write_in_progress', 'stale_record'].includes(lost[0].b.error));
+const winner = rows()[0][2]; r = await edit(token, { price: winner === 111 ? 222 : 111 });
+t('the loser retrying with its old copy is refused; winner value stays', r.b.error === 'stale_record' && rows().length === 1 && rows()[0][2] === winner);
+// control: without the lock the same two requests BOTH succeed, so the test above really reproduces the race
+await reset(); token = await rev(); const lim = env.SV_LIMITER;
+env.SV_LIMITER = { idFromName: (n) => n, get: () => ({ fetch: async (u, i) => /\/(un)?lock$/.test(u) ? reply({ ok: true }) : lim.get().fetch(u, i) }) };
+delay = 15; both = await Promise.all([edit(token, { price: 111 }), edit(token, { price: 222 })]); delay = 0;
+t('control (lock removed): both report success, one value is silently lost', both.every((x) => x.s === 200));
+await reset(); token = await rev(); r = await edit(token, { source: 'Changed by A' }); r = await edit(token, { specs: 'Changed by B' });
+t('same price and date but another field changed: old copy still refused', r.b.error === 'stale_record' && rows()[0][8] === 'Changed by A');
+await reset(); token = await rev(); GS.sheet.rows.find((x) => x[1] === F.name)[2] = 999; r = await edit(token, { price: 111 });
+t('hand edit in the Sheet after loading: edit refused', r.b.error === 'stale_record' && rows()[0][2] === 999);
+await reset(); token = await rev(); await edit(token, { price: 111 }); r = await del({ expectRev: token });
+t('delete from an outdated list is refused', r.b.error === 'stale_record' && rows().length === 1);
+r = await write('/api/solar-update', { ...F, price: 500, createOnly: true }); t('Add New cannot overwrite an existing record', r.s === 409 && r.b.error === 'record_exists' && rows()[0][2] === 111);
+await reset(); delay = 15; const G = { ...F, name: 'QA-ITEM Twin', createOnly: true };
+both = await Promise.all([write('/api/solar-update', { ...G, price: 1 }), write('/api/solar-update', { ...G, price: 2 })]); delay = 0;
+t('two simultaneous Add New of one name: one row, one winner', rows(G.name).length === 1 && both.filter((x) => x.s === 200).length === 1);
+await reset(); token = await rev(); hook = async (b, go) => { if (b && b.action === 'solar-upsert-v2') { await go(); const e = new Error('t'); e.name = 'TimeoutError'; throw e; } };
+r = await edit(token, { price: 111 }); hook = null; const other = await edit(await rev(), { price: 333 });
+t('after an unknown outcome other writes wait (lease kept)', r.s === 504 && other.b.error === 'write_in_progress');
+
+// ── category move: every failure keeps at least one copy and is reported ──
+const move = async (fault) => { await reset(); const tk = await rev(); hook = fault; const res = await edit(tk, { category: 'Inverters', unit: 'per unit' }); hook = null; return { res, tk }; };
+const cats = () => rows().map((x) => x[0]).sort().join();
+const timeout = () => { const e = new Error('t'); e.name = 'TimeoutError'; throw e; };
+let m;
+m = await move(async (b) => b && b.action === 'solar-upsert-v2' ? reply({ ok: false, error: 'write_failed', solarSchema: 2 }) : undefined);
+t('move / new row refused: old row only', m.res.b.ok !== true && cats() === 'Panels');
+m = await move(async (b) => b && b.action === 'solar-upsert-v2' ? reply({ ok: true, evidence: true, solarSchema: 2 }) : undefined);
+t('move / script says saved but row is absent: old row NOT deleted', m.res.b.error === 'category_move_incomplete' && m.res.b.reason === 'new_row_unconfirmed' && cats() === 'Panels');
+let wrote = false;
+m = await move(async (b, go) => { if (b && b.action === 'solar-upsert-v2') wrote = true; if (wrote && b && b.action === 'solar-read-v2') return reply({ ok: false }); });
+t('move / cannot read back the new row: old row NOT deleted', m.res.b.reason === 'new_row_unconfirmed' && cats() === 'Inverters,Panels');
+m = await move(async (b, go) => { if (b && b.action === 'solar-upsert-v2') { const x = await go(); GS.sheet.rows.find((y) => y[1] === F.name && y[0] === 'Panels')[2] = 999; return x; } });
+t('move / old row changed by hand meanwhile: kept', m.res.b.reason === 'old_row_changed' && cats() === 'Inverters,Panels');
+m = await move(async (b) => b && b.action === 'solar-delete-v2' ? reply({ ok: false, error: 'delete_failed', solarSchema: 2 }) : undefined);
+t('move / delete refused: both rows, reported with reason', m.res.s === 502 && m.res.b.reason === 'old_row_not_removed' && cats() === 'Inverters,Panels' && audits().some((a) => a.outcome === 'category_move_incomplete'));
+r = await edit(m.tk, { category: 'Inverters', unit: 'per unit' });
+t('move / saving again finishes it: exactly one row', r.s === 200 && cats() === 'Inverters');
+r = await edit(m.tk, { category: 'Inverters', unit: 'per unit' }); t('move / saving once more is a no-op, not an error or a duplicate', r.b.status === 'already_applied' && cats() === 'Inverters');
+m = await move(async (b, go) => { if (b && b.action === 'solar-delete-v2') { await go(); timeout(); } });
+t('move / delete reply lost after it applied: reported unconfirmed, new row intact', m.res.b.reason === 'old_row_unconfirmed' && cats() === 'Inverters');
+let deleted = false;
+m = await move(async (b) => { if (b && b.action === 'solar-delete-v2') deleted = true; else if (deleted && b && b.action === 'solar-read-v2') return reply({ ok: false }); });
+t('move / cannot confirm removal: reported, new row intact', m.res.b.reason === 'old_row_unconfirmed' && cats() === 'Inverters');
+await reset(); GS.sheet.rows.push(['Inverters', 'qa-item  SAFE\u200b', 1, 'per unit', '1 Jan 2026']); r = await edit(await rev(), { category: 'Inverters', unit: 'per unit' });
+t('move onto a look-alike name in the target category is refused', r.b.error === 'duplicate_record' && GS.sheet.rows.some((x) => x[1] === 'qa-item  SAFE\u200b' && x[2] === 1) && rows().length === 1);
+
+// ── delete read-back ──
+await reset(); hook = async (b) => b && b.action === 'solar-delete-v2' ? reply({ ok: true, status: 'deleted', solarSchema: 2 }) : undefined; r = await del({});
+t('delete / script says deleted but row is there: not reported as success', r.s === 502 && r.b.error === 'upstream_delete_unconfirmed' && rows().length === 1);
+await reset(); let gone = false; hook = async (b) => { if (b && b.action === 'solar-delete-v2') gone = true; else if (gone && b && b.action === 'solar-read-v2') return reply({ ok: false }); };
+r = await del({}); t('delete / read-back impossible: says so and audit records it', r.s === 200 && r.b.readback === 'unavailable' && audits().some((a) => a.readback === 'unavailable'));
+await reset(); hook = async (b) => b && b.action === 'solar-delete-v2' ? timeout() : undefined; r = await del({});
+t('delete / timeout: not success, row kept', r.s === 504 && rows().length === 1);
+
+// ── public exposure ──
+await reset();
+kv.m.set('solar_market', JSON.stringify([{ category: 'panel', model: 'PENDING-ONLY', spec: '550W', unit: 'PKR/W', price: 30, city: '', source: 'x', url: 'https://x.test', published: day(0) }]));
+const market = async () => (await req('/api/solar-market', { headers: { Referer: ORIGIN + '/market' } })).b;
+for (const v of [undefined, '', 'true', '1', 'YES', 'yes ', 'on']) { env.SOLAR_MARKET_PUBLIC = v; t('SOLAR_MARKET_PUBLIC=' + JSON.stringify(v) + ' publishes nothing', (await market()).items.length === 0); }
+delete env.SOLAR_MARKET_PUBLIC;
+t('pending rows never appear in the verified list', !JSON.stringify(await pub()).includes('PENDING-ONLY') && !JSON.stringify(await priv()).includes('PENDING-ONLY'));
+t('wrangler.toml does not set the public or test-record switches', !/SOLAR_MARKET_PUBLIC|SOLAR_SHOW_TEST_RECORDS/.test(fs.readFileSync(root + 'wrangler.toml', 'utf8')));
+const src = fs.readFileSync(root + '_worker.js', 'utf8');
+t('no code path assigns either switch', !/env\.(SOLAR_MARKET_PUBLIC|SOLAR_SHOW_TEST_RECORDS)\s*=[^=]/.test(src) && !/put\(\s*'SOLAR_MARKET_PUBLIC/.test(src));
+await write('/api/solar-update', { ...F, name: 'ZZ\u200b-TEST look-alike', createOnly: true });
+t('test records hidden by default, including look-alike spelling', !(await pub()).allItems.some((i) => /TEST look/.test(i.name)));
+
+// ── live script today (no Solar Market routes): the new actions are refused and nothing is written ──
+{ const code = fs.readFileSync(root + 'Code.gs', 'utf8').replace(/    if \(body\.action === 'solar-market-[^\n]*\n/g, '').replace(/\n\/\/ ==== SOLAR_MARKET BEGIN[\s\S]*?\/\/ ==== SOLAR_MARKET END ====\n/, '');
+  t('simulated live script has no Solar Market code', !/solar-market|SM_TAB/.test(code));
+  const g = script('v40'); let touched = 0; g.c.SpreadsheetApp.openById = () => { touched++; return { getSheetByName: () => null, insertSheet: () => { touched++; } }; };
+  vm.runInContext(code, g.c);
+  for (const action of ['solar-market-read', 'solar-market-upsert']) { const out = JSON.parse(vm.runInContext('doPost', g.c)({ postData: { contents: JSON.stringify({ secret: FUEL_SECRET, action, rows: [] }) } }).getContent()); t('live script rejects ' + action + ' before opening any sheet', out.ok === false && /date/i.test(out.error) && touched === 0); } }
+summary('solar safety');

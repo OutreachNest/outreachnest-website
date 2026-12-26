@@ -1,16 +1,20 @@
 # Installing the Solar patch (needs separate approval)
 
-## Status (24 Dec 2026)
-- **The Solar Phase 1B production patch is NOT installed, and the Worker in this PR is NOT deployed.**
-- The live `doPost` was inspected read-only on 23 Dec. Deployed Apps Script **Version 39** was active and its `Code.gs` was identical to the editor's code. Result: one `doPost`; `body` parsed first; no `solar-` handling before the insertion point; the secret is read from `FUEL_API_SECRET`; each required helper exists once; the only name clashes are the two functions the patch replaces; no `SOLAR_` script property names. Nothing was edited or deployed.
-- The real-Sheets self-test and the lock and interruption checks passed on 24 Dec in a disposable bound project. Interruption was tested at one point only: after the row write and registry registration, before hold removal.
+## Status (26 Dec 2026)
+- **The Solar Phase 1B patch is NOT installed, and the Worker in this branch is NOT deployed.**
+- **Live Apps Script: Version 40** ("v40 - Brent Sheet read-back and newest-first", 26 Dec 8:49 PM PKT). Editor `Code.gs`: 63,816 characters, SHA-256 `a7f214296e0bf94060e904a0d296420d6140b2b22d9cdbd153d88a328f54cb05`. Version 39 instructions are obsolete.
+- Read-only checks on v40, 26 Dec: one `doPost` (line 395; `body` parsed on lines 401-402; secret check follows at line 404); each of the six required helpers exists once; the only name clashes with the patch are `readAllSolarRows_` and `handleSolarPost_`.
+- `SOLAR_SIGNING_SECRET`: **absent**. No `SOLAR_REC_` or `SOLAR_HOLD_` properties.
+- The repository `Code.gs` is **not** the live file (it also holds the Solar Market block, which is not installed). Never paste it.
+- The web app URL in `wrangler.toml` is the v40 deployment. Two older deployments are also still active (Version 2 and Version 1, 28 Nov). Their code and access settings have not been inspected.
+- The real-Sheets self-test, lock and interruption checks passed on 24 Dec; the patch and self-test files are unchanged since. Interruption was tested at one point only: after the row write and registry registration, before hold removal.
 - **Not tested:** the patch inside the live project, the deployed web app with the patch, and the Worker-to-Apps-Script Solar path end to end.
 
 ## Approvals needed before starting
 Each needs the owner's explicit approval: (a) editing and deploying the live Apps Script, including the sheet change made by `setupSolarColumnsV40`; (b) creating the Script Property `SOLAR_SIGNING_SECRET`; (c) merging the PR, which deploys the Worker. Approval of one is not approval of another.
 
 ## The only change to `doPost`
-Add two lines directly after the request is parsed into `body`, after the `catch (pe)` line and before "Authenticate":
+In v40, add two lines after line 402 (before the line 404 comment "Authenticate"), that is, directly after the request is parsed into `body`, after the `catch (pe)` line and before "Authenticate":
 
 ```diff
    var body;
@@ -23,7 +27,7 @@ Add two lines directly after the request is parsed into `body`, after the `catch
 Change nothing else in `doPost` or `doGet`. The old solar route lower down becomes unreachable. Fuel, Brent, LPG and unknown actions continue to the same code as before. Each handler checks `FUEL_API_SECRET` and takes the script lock itself, so no lock is nested.
 
 ## Inspecting the live `doPost` (owner, read-only, before any change)
-Done once on 23 Dec (see Status). **Repeat it immediately before installing.**
+Done on v40 on 26 Dec (see Status). **Repeat it immediately before installing.**
 1. Sign in as the account that owns the Apps Script project "OutreachNest Fuel Rates". Open the project; do not type, run or deploy anything.
 2. Confirm it is the correct project: under Deploy > Manage deployments, the deployment ID must match the one in `APPS_SCRIPT_URL` (`wrangler.toml`). Record the deployment ID and version number.
 3. Search all files for `function doPost`. There must be exactly one.
@@ -36,13 +40,13 @@ Done once on 23 Dec (see Status). **Repeat it immediately before installing.**
    - Apart from `readAllSolarRows_` and `handleSolarPost_`, no live function or `var` shares a name with one in the patch.
    - In the "Solar Prices" tab, no two rows have the same category and name. The patch refuses to update or delete such rows.
 
-**Stop and do not edit** if the active version is not 39, if the editor's code differs from the deployed version, or if any check above gives a different answer. Share the `doPost` code, with secrets removed, for review. No byte copy or hash of Version 39 was saved on 23 Dec, so "unchanged" rests on the version number and these checks.
+**Stop and do not edit** if the active version is not 40, if `Code.gs` does not match the length and SHA-256 under Status, or if any check above gives a different answer. Share the `doPost` code, with secrets removed, for review. 
 
 ## Rollback plan (record before installing)
 Do not start until all of these are saved outside this public repository:
-- the deployment ID and the current version number (39);
+- the deployment ID and the current version number (40);
 - a copy of **every** file in the Apps Script project, including `appsscript.json`;
-- a copy of the spreadsheet;
+- a **fresh** private copy of the spreadsheet, made just before installing and opened to confirm its three tabs and 9 Solar rows (the 26 Dec 20:20 copy is an older fallback);
 - the current `main` commit and the active Worker version;
 - the row count of "Solar Prices", and the current replies of the web app URL (fuel history: entry count and latest date) and of the same URL with `?type=solar`.
 
@@ -70,8 +74,8 @@ function zzCheckSolarRoute() {
    Expected before any evidence is entered: `ok` true, `solarSchema` 2, `count` equal to the recorded row count, every row `legacy`. Anything else: stop and roll back.
 7. Deploy a **new version of the existing deployment** (the URL does not change). Record the new version number and the deployment ID.
 8. Check the deployed web app with the current Worker, before merging: fuel history and `?type=solar` match what was recorded (each Solar item has `sheetRow`, `category`, `name`, `price`, `unit`, `updatedAt`), the public site is unchanged, and Executions shows no errors, including later trigger runs. These checks do not exercise Fuel, Brent or LPG writes; do not create test rows for them.
-9. With separate approval, merge the PR (deploys the Worker) and confirm the workflow run succeeded. Then:
-   - `/api/solar` in a private window returns no unverified rows, so it is empty until evidence is entered.
+9. With separate approval, merge (deploys the Worker) and confirm the workflow run succeeded. PR #5 conflicts with `main` on its own: first fast-forward its branch to the reviewed integration commit (`git push origin <commit>:feature/solar-phase1b-verified-records`), then merge. Then:
+   - `/api/solar` in a private window returns no unverified rows, so it is empty until evidence is entered; the public board then shows only the external rates link.
    - As a `solar_admin` verifier, save one clearly marked `ZZ-TEST` record with evidence. It is **public while it exists**. The save must succeed and `/api/solar` must list it, which exercises both the write and read paths.
    - Change its price by hand in the Sheet. Within about a minute it must leave `/api/solar`.
    - Cleanup delete it from the editor. Confirm the row count and the original rows match the record.

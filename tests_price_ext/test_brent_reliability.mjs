@@ -1,7 +1,7 @@
 // Brent / FRED reliability tests. No real network, no real timers: fetch and sleep are injected.
 // Run via: sh tests_price_ext/run_all.sh  (needs BASE_WORKER = production main, PATCHED_WORKER = this branch)
 import fs from 'fs';
-import { loadBlock, FakeKV, t, summary, stripFuelFix } from './harness.mjs';
+import { loadBlock, FakeKV, t, summary, stripFuelFix, fakeSheet } from './harness.mjs';
 const X = loadBlock();
 const NOW = Date.parse('2026-12-15T10:00:00Z');
 const FRED = 'https://fred.stlouisfed.org';
@@ -25,8 +25,9 @@ function net(script) {
   f.calls = calls; f.count = p => calls.filter(c => c.u.startsWith(p)).length; return f;
 }
 const sleeps = []; const sleepFn = async ms => { sleeps.push(ms); };
-const sheetOK = (u, o) => ok('', { ok: true, results: JSON.parse(o.body).rows.map(r => ({ date: r.date, status: 'inserted' })) });
-const mkEnv = (extra) => ({ LICENSE_KV: new FakeKV(), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', ...extra });
+const sheetOK = fakeSheet();
+const upserts = f => f.calls.filter(c => c.u.startsWith('https://script.test') && c.o.body.includes('brent-upsert'));
+const mkEnv = (extra) => (sheetOK.reset(), { LICENSE_KV: new FakeKV(), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', ...extra });
 const status = env => JSON.parse(env.LICENSE_KV.m.get('brent_status') || '{}');
 const hist = env => JSON.parse(env.LICENSE_KV.m.get('brent_history') || '[]');
 const run = (env, f, extra) => X.refreshBrent(env, { fetchFn: f, nowMs: NOW, sleepFn, ...extra });
@@ -104,7 +105,7 @@ for (const code of [400, 401, 403, 404]) {
   const env = mkEnv({ EIA_API_KEY: 'SECRETKEY123' }), f = net({ 'https://api.eia.gov': [http(503)], [FRED]: [http(520)] });
   const r = await run(env, f);
   t('EIA + FRED both fail: ok=false, error recorded', !r.ok && status(env).error === 'all Brent sources failed');
-  t('all fail: bounded outbound requests (max 2 per source = 6)', f.count('https://api.eia.gov') === 2 && f.count(FRED) === 2 && f.count(MIRROR) === 2 && f.calls.length === 6);
+  t('all fail: bounded outbound requests (max 2 per source = 6)', f.count('https://api.eia.gov') === 2 && f.count(FRED) === 2 && f.count(MIRROR) === 2 && f.calls.filter(c => !c.u.startsWith('https://script.test')).length === 6);
   t('both fail: per-source diagnostics kept, API key never stored', /EIA: HTTP 503/.test(JSON.stringify(status(env).attempts)) && /FRED: HTTP 520/.test(JSON.stringify(status(env).attempts)) && !JSON.stringify([...env.LICENSE_KV.m.values()]).includes('SECRETKEY123'));
   const env2 = mkEnv({ EIA_API_KEY: 'SECRETKEY123' }), f2 = net({ 'https://api.eia.gov': [new Error('boom https://api.eia.gov/?api_key=SECRETKEY123')], [FRED]: [ok(csvOk)] });
   const r2 = await run(env2, f2);
@@ -113,7 +114,7 @@ for (const code of [400, 401, 403, 404]) {
   const r3 = await run(env3, f3);
   t('EIA success: FRED is never requested (primary/fallback order preserved)', r3.ok && f3.count(FRED) === 0 && /EIA/.test(hist(env3)[0].source));
   const env4 = mkEnv(), f4 = net({ [FRED]: [http(520)] }); await run(env4, f4);
-  t('no EIA key: failure run makes at most 4 outbound requests', f4.calls.length === 4 && f4.count(FRED) === 2 && f4.count(MIRROR) === 2 && /EIA_API_KEY not configured/.test(JSON.stringify(status(env4).attempts)));
+  t('no EIA key: failure run makes at most 4 outbound requests', f4.calls.filter(c => !c.u.startsWith('https://script.test')).length === 4 && f4.count(FRED) === 2 && f4.count(MIRROR) === 2 && /EIA_API_KEY not configured/.test(JSON.stringify(status(env4).attempts)));
 }
 // ── 8. existing history preserved on failure; Apps Script only when valid new data exists
 {
@@ -123,20 +124,20 @@ for (const code of [400, 401, 403, 404]) {
   const r = await run(env, f);
   t('failure: existing valid history preserved exactly', !r.ok && JSON.stringify(hist(env)) === JSON.stringify(old));
   t('failure: lastSuccess untouched (111), error recorded, failure counter incremented', status(env).lastSuccess === 111 && status(env).error && status(env).failures === 1);
-  t('failure with nothing pending: Apps Script is NOT called', f.count('https://script.test') === 0);
+  t('failure with nothing pending: Apps Script is NOT called', upserts(f).length === 0);
   const a = X.brentApiPayload(hist(env), status(env), NOW);
   t('failure: public API still serves the preserved price', a.latest && a.latest.price === 73.55);
 }
 {
   const env = mkEnv(), f = net({ [FRED]: [ok(csvOk)], 'https://script.test': [sheetOK] });
   await run(env, f);
-  t('valid new data: exactly one brent-upsert with the 3 new rows', f.count('https://script.test') === 1 && JSON.parse(f.calls.find(c => c.u.startsWith('https://script.test')).o.body).rows.length === 3 && hist(env).every(h => h.sheetSynced));
+  t('valid new data: exactly one brent-upsert with the 3 new rows', upserts(f).length === 1 && JSON.parse(upserts(f)[0].o.body).rows.length === 3 && hist(env).every(h => h.sheetSynced));
   const f2 = net({ [FRED]: [ok(csvOk)], 'https://script.test': [sheetOK] });
   await X.refreshBrent(env, { fetchFn: f2, nowMs: NOW + 7 * 3600e3, sleepFn });
-  t('same data fetched again: no new rows, Apps Script NOT called', f2.count('https://script.test') === 0 && hist(env).length === 3);
+  t('same data fetched again: no new rows, Apps Script NOT called', upserts(f2).length === 0 && hist(env).length === 3);
   const f3 = net({ [FRED]: [ok(csvOk + '2026-12-14,75.00\n')], 'https://script.test': [sheetOK] });
   await X.refreshBrent(env, { fetchFn: f3, nowMs: NOW + 14 * 3600e3, sleepFn });
-  const sent = JSON.parse(f3.calls.find(c => c.u.startsWith('https://script.test')).o.body).rows;
+  const sent = JSON.parse(upserts(f3)[0].o.body).rows;
   t('one genuinely new day: only that row is sent to Apps Script', sent.length === 1 && sent[0].date === '2026-12-14');
 }
 // ── 9. retry interval: hourly after failure, 6h after success

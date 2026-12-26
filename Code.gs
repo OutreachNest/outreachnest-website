@@ -350,6 +350,7 @@ function doPost(e) {
 
     // ── Route Brent / LPG-consumer actions (own tabs; never touch the "Fuel Prices" tab) ──
     if (body.action === 'brent-upsert')        { return handleBrentUpsert_(body, true); }
+    if (body.action === 'brent-read')          { return handleBrentRead_(body, true); }
     if (body.action === 'lpg-consumer-upsert') { return handleLpgConsumerUpsert_(body, true); }
 
     // ── Fuel: delete ──────────────────────────────────────────────
@@ -1388,7 +1389,27 @@ function handleBrentUpsertLocked_(body) {
     existing[d] = p;
     results.push({ date: d, status: 'inserted' });
   });
+  if (sh.getLastRow() > 2) sh.getRange(2, 1, sh.getLastRow() - 1, BRENT_HEADERS.length).sort({ column: 1, ascending: false });   // newest date on top
   return jsonOut_({ ok: true, results: results });
+}
+
+/** Read-only: returns the "Brent" tab rows so the Worker publishes only what the Sheet really holds. Never creates or writes. */
+function handleBrentRead_(body, lockHeld) {
+  return withScriptLock_(lockHeld, function () {
+    var sh = SpreadsheetApp.openById(SHEET_ID).getSheetByName(BRENT_TAB_NAME);
+    if (!sh || sh.getLastRow() < 1) return jsonOut_({ ok: false, error: 'Brent tab not found or empty' });
+    var head = sh.getRange(1, 1, 1, BRENT_HEADERS.length).getValues()[0];
+    for (var h = 0; h < BRENT_HEADERS.length; h++) {
+      if (String(head[h] || '').trim() !== BRENT_HEADERS[h]) return jsonOut_({ ok: false, error: 'Brent tab has unexpected headers' });
+    }
+    var last = sh.getLastRow();
+    var data = last >= 2 ? sh.getRange(2, 1, last - 1, 6).getValues() : [];
+    var rows = data.map(function (v) {
+      return { date: cellIso_(v[0]), price: parseFloat(v[1]), source: String(v[3] || ''), series: String(v[4] || ''),
+               fetchedAt: v[5] instanceof Date ? v[5].toISOString() : String(v[5] || '') };
+    });
+    return jsonOut_({ ok: true, action: 'brent-read', rows: rows });
+  });
 }
 
 /** body.record = validated record from the Worker. One row per effective date; never overwritten. */

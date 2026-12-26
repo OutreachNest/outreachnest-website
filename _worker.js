@@ -2935,9 +2935,11 @@ const __siteWorker = {
       if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
       try {
         if (url.pathname === "/api/brent") {
-          const hist = JSON.parse((await env.LICENSE_KV.get('brent_history')) || '[]');
+          // Only Sheet-confirmed rows. Before the first read-back, fall back to rows the Sheet already acknowledged.
+          let rows = JSON.parse((await env.LICENSE_KV.get('brent_public')) || 'null');
+          if (!rows) rows = JSON.parse((await env.LICENSE_KV.get('brent_history')) || '[]').filter(h => h.sheetSynced === true);
           const st = JSON.parse((await env.LICENSE_KV.get('brent_status')) || '{}');
-          return pxJson(brentApiPayload(hist, st, Date.now()));
+          return pxJson(brentApiPayload(rows, st, Date.now()));
         }
         const hist = JSON.parse((await env.LICENSE_KV.get('lpg_consumer_history')) || '[]');
         const lpgCur = hist[0] && typeof hist[0].effective === 'string' && hist[0].effective >= LPG_CONSUMER_POLICY.since;
@@ -4206,6 +4208,29 @@ async function fetchBrentRows(env, fetchFn, nowMs, sleepFn) {
   return { ok: false, error: 'all Brent sources failed', attempts };
 }
 const BRENT_SHEET_BATCH = 100;   // Apps Script brent-upsert accepts at most 100 rows per call
+// ── Sheet-first publication: the public API serves only what was READ BACK from the "Brent" tab (KV 'brent_public' is a cache of the Sheet). ──
+function brentSheetRows(rows) {
+  const byDate = new Map(), ambiguous = new Set();
+  for (const r of (Array.isArray(rows) ? rows : [])) {
+    const date = String((r && r.date) || ''), price = Number(r && r.price);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !isFinite(price) || price < 10 || price > 300) continue;
+    const prev = byDate.get(date);
+    if (prev && Math.abs(prev.price - price) >= 0.005) { ambiguous.add(date); continue; }
+    if (!prev) byDate.set(date, { date, price, unit: 'USD/bbl', source: String(r.source || ''), series: String(r.series || ''), fetchedAt: String(r.fetchedAt || '') });
+  }
+  for (const d of ambiguous) byDate.delete(d);   // two different prices for one date: publish neither, never guess
+  return [...byDate.values()].sort((a, b) => (a.date < b.date ? 1 : -1)).slice(0, 800);
+}
+async function brentSheetReadBack(env, fetchFn) {
+  try {
+    const r = await fetchFn(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secret: env.FUEL_API_SECRET, action: 'brent-read' }), signal: AbortSignal.timeout(30000) });
+    const j = await r.json();
+    if (!j || !j.ok || j.action !== 'brent-read' || !Array.isArray(j.rows)) return { err: String((j && j.error) || 'unexpected brent-read reply').slice(0, 160) };
+    const rows = brentSheetRows(j.rows);
+    return rows.length ? { rows } : { err: 'Brent tab returned no valid rows' };
+  } catch (e) { return { err: String((e && e.message) || e).slice(0, 160) }; }
+}
 // Cron entry. Never writes a price it did not fetch; on failure keeps stored data and records the error.
 async function refreshBrent(env, opts) {
   const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now();
@@ -4213,9 +4238,9 @@ async function refreshBrent(env, opts) {
   const status = JSON.parse((await kv.get('brent_status')) || '{}');
   let history = JSON.parse((await kv.get('brent_history')) || '[]');
   // Records the Sheet reported as conflict/invalid are preserved for investigation and NOT re-sent every run.
-  const syncable = () => history.filter(h => !h.sheetSynced && h.sheetState !== 'conflict' && h.sheetState !== 'invalid');
+  const syncable = () => history.filter(h => !h.sheetSynced && !['conflict', 'invalid', 'removed'].includes(h.sheetState));
   // Healthy -> at most one attempt per 6h. After a failure -> retry on the next hourly cron (never wait 6h for a recovered source).
-  const minGap = status.error ? BRENT_RETRY_AFTER_FAILURE_MS : BRENT_THROTTLE_MS;
+  const minGap = (status.error || status.readBackFailed) ? BRENT_RETRY_AFTER_FAILURE_MS : BRENT_THROTTLE_MS;
   if (!o.force && status.lastAttempt && nowMs - status.lastAttempt < minGap && !syncable().length) return { skipped: 'throttled' };
   const fetchedAt = new Date(nowMs).toISOString();
   const res = await fetchBrentRows(env, fetchFn, nowMs, o.sleepFn);
@@ -4248,17 +4273,34 @@ async function refreshBrent(env, opts) {
         const byDate = new Map((j.results || []).map(x => [x.date, x.status]));
         for (const h of batch) {
           const s = byDate.get(h.date);
-          if (s === 'inserted' || s === 'unchanged') { h.sheetSynced = true; delete h.sheetState; }
+          if (s === 'inserted' || s === 'unchanged') delete h.sheetState;   // confirmed only by the read-back below
           else if (s === 'conflict' || s === 'invalid') h.sheetState = s;
           else { h.sheetState = 'failed'; failed++; }
         }
       } catch (e) { status.sheetError = String(e && e.message || e).slice(0, 200); break; }
     }
-    const held = history.filter(h => !h.sheetSynced && (h.sheetState === 'conflict' || h.sheetState === 'invalid'));
-    status.sheetConflicts = held.slice(0, 50).map(h => ({ date: h.date, price: h.price, state: h.sheetState }));
-    if (!status.sheetError) status.sheetError = (held.length || failed) ? (held.length + ' conflict/invalid, ' + failed + ' failed (kept, not marked synced)') : null;
+    if (failed && !status.sheetError) status.sheetError = failed + ' row(s) not written (kept, will retry)';
   } else if (toSync.length) status.sheetError = 'APPS_SCRIPT_URL/FUEL_API_SECRET not configured';
-  else status.sheetError = status.sheetConflicts && status.sheetConflicts.length ? status.sheetError : null;
+  // Read the Sheet back. Only this may confirm a row or change the public data.
+  if (env.APPS_SCRIPT_URL && env.FUEL_API_SECRET) {
+    const rb = await brentSheetReadBack(env, fetchFn);
+    status.readBackFailed = !!rb.err;
+    if (rb.err) status.sheetError = ('Sheet read-back failed: ' + rb.err).slice(0, 200);   // last Sheet-confirmed data stays public
+    else {
+      const sheet = new Map(rb.rows.map(r => [r.date, r]));
+      for (const h of history) {
+        const r = sheet.get(h.date);
+        if (r && Math.abs(r.price - h.price) < 0.005 && r.source === String(h.source || '').substring(0, 120)) { h.sheetSynced = true; delete h.sheetState; }
+        else if (r) { h.sheetSynced = false; h.sheetState = 'conflict'; }      // Sheet value wins publicly; nothing is overwritten
+        else if (h.sheetSynced) { h.sheetSynced = false; h.sheetState = 'removed'; }   // deleted in the Sheet: not re-inserted
+      }
+      const held = history.filter(h => !h.sheetSynced);
+      status.sheetConflicts = held.filter(h => ['conflict', 'invalid', 'removed'].includes(h.sheetState)).slice(0, 50).map(h => ({ date: h.date, price: h.price, state: h.sheetState }));
+      status.sheetError = held.length ? held.length + ' row(s) not confirmed in the Sheet' : null;
+      if (!held.length) status.sheetConfirmedAt = nowMs;
+      await kv.put('brent_public', JSON.stringify(rb.rows), { expirationTtl: 86400 * 800 });
+    }
+  }
   await kv.put('brent_history', JSON.stringify(history), { expirationTtl: 86400 * 800 });
   await kv.put('brent_status', JSON.stringify(status), { expirationTtl: 86400 * 800 });
   return { ok: !!(res.ok && res.rows.length), added: merged.added.length, unchanged: merged.unchanged.length, conflicts: merged.conflicts.length, rejected, error: res.ok ? null : res.error };
@@ -4280,7 +4322,7 @@ function brentApiPayload(history, status, nowMs) {
                        fetchedAt: latest.fetchedAt, ageDays: fr.ageDays, stale: fr.stale } : null,
     history: (history || []).slice(0, 30).map(h => ({ marketDate: h.date, price: h.price, unit: 'USD/bbl', source: h.source })),
     // Public status is deliberately generic: source/Apps Script error text and per-source diagnostics stay in protected KV (brent_status).
-    status: { lastSuccess: status.lastSuccess || null, lastAttempt: status.lastAttempt || null,
+    status: { lastSuccess: status.sheetConfirmedAt || (status.sheetError ? null : status.lastSuccess) || null, lastAttempt: status.lastAttempt || null,
               sourceError: status.error ? 'source temporarily unavailable' : null, sheetError: status.sheetError ? 'archive sync pending' : null }
   };
 }

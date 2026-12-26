@@ -23,7 +23,8 @@ globalThis.fetch = async (u, o) => { u = String(u);
   return new Response('', { status: 503 }); };
 let puts = []; const kv = { m: new Map(), async get(k, type) { const v = this.m.get(k) ?? null; return type === 'json' && v ? JSON.parse(v) : v; }, async put(k, v) { puts.push(k); this.m.set(k, v); }, async delete() {}, async list() { return { keys: [] }; } };
 const A = 'https://feed-a.test/p.json', B = 'https://feed-b.test/p.json';
-const env = { LICENSE_KV: kv, APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SESSION_SECRET: 's', ADMIN_PASS: 'x', ASSETS: { fetch: async () => new Response('a') } };
+kv.m.set('solar_auto_enabled', 'on');   // collection is off until an administrator enables it
+const env = { SOLAR_MARKET_PUBLIC: 'yes', LICENSE_KV: kv, APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SESSION_SECRET: 's', ADMIN_PASS: 'x', ASSETS: { fetch: async () => new Response('a') } };
 let now = Date.parse('2026-12-20T01:00:00Z'); const RealNow = Date.now; Date.now = () => now; const log = console.log; console.error = console.warn = () => {};
 const cron = async () => { const p = []; console.log = () => {}; await W.scheduled({}, env, { waitUntil: x => p.push(x) }); await Promise.allSettled(p); console.log = log; };
 const smPuts = () => puts.filter(k => k.startsWith('solar_market')).length;

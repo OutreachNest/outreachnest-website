@@ -60,7 +60,7 @@ const write = (path, body) => req(path, { method: 'POST', headers: { ...base, Co
 const pub = async () => (await req('/api/solar', { headers: { Referer: ORIGIN + '/market' } })).b;
 const priv = async () => (await req('/api/solar', { headers: { Referer: ORIGIN + '/market', Cookie: cookie } })).b;
 const day = (off) => new Date(Date.now() + 5 * 3600000 - off * 86400000).toISOString().slice(0, 10);
-const legacy = { category: 'Panels', name: 'ZZ-TEST Panel', price: 100, unit: 'per panel' };
+const legacy = { category: 'Panels', name: 'QA-ITEM Panel', price: 100, unit: 'per panel' };
 const full = { ...legacy, brand: 'ZZ', model: 'T1', specs: '1W', source: 'Test quotation (not real)', sourceCount: 1, lastVerified: day(0), status: 'verified', gstTreatment: 'unknown' };
 const snap = () => JSON.stringify(GS.sheet.rows.filter((r) => LEGACY.some((l) => l[1] === r[1])).map((r) => r.slice(0, 5)));
 const before = snap();
@@ -138,7 +138,7 @@ for (const kind of ['throw-half', 'drop-cell']) {
   t(kind + ' on update: not ok, previous row restored exactly', r.b.ok !== true && frozen() === keep);
   t(kind + ' on update: unverified price is not public', !/555/.test(JSON.stringify(await pub())));
   keep = frozen(); failing(kind);
-  r = await write('/api/solar-update', { ...full, name: 'ZZ-TEST New', price: 556 });
+  r = await write('/api/solar-update', { ...full, name: 'QA-ITEM New', price: 556 });
   GS.sheet.getRange = realRange;
   t(kind + ' on insert: not ok, inserted row removed', r.b.ok !== true && frozen() === keep);
 }
@@ -147,14 +147,14 @@ for (const kind of ['throw-half', 'drop-cell']) {
 GS.sheet.rows.push(row().slice()); keep = frozen(); await kv.delete('solar_prices');
 r = await write('/api/solar-update', { ...full, price: 600 });
 t('duplicate category/name: update refused, nothing changed', r.s === 409 && r.b.error === 'upstream_duplicate_record' && frozen() === keep);
-r = await write('/api/solar-delete', { category: 'Panels', name: '  zz-test   PANEL ' });
+r = await write('/api/solar-delete', { category: 'Panels', name: '  qa-item   PANEL ' });
 t('duplicate category/name: delete refused, no row removed', r.s === 409 && frozen() === keep);
 GS.sheet.rows.pop();
-r = await write('/api/solar-delete', { category: 'Panels', name: 'ZZ-TEST Panel' });
+r = await write('/api/solar-delete', { category: 'Panels', name: 'QA-ITEM Panel' });
 t('delete removes exactly the test row', r.s === 200 && GS.sheet.rows.length === rowsBefore && snap() === before);
-r = await write('/api/solar-update', { ...legacy, name: 'ZZ-TEST Legacy' });
+r = await write('/api/solar-update', { ...legacy, name: 'QA-ITEM Legacy' });
 t('four-field write on a row without evidence still works and stays unpublished', r.s === 200 && r.b.verified === false && (await pub()).allItems.length === 0);
-r = await write('/api/solar-delete', { category: 'Panels', name: 'ZZ-TEST Legacy' });
+r = await write('/api/solar-delete', { category: 'Panels', name: 'QA-ITEM Legacy' });
 t('legacy rows A-E unchanged after the whole run', r.s === 200 && snap() === before);
 
 // ---- new Worker + script without the patch (or without the routing line): nothing may be written

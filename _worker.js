@@ -1791,6 +1791,48 @@ function svValidate(op, body) {
   }
   return { value: v };
 }
+// Edit: the full evidence record, plus which record was loaded and whether the evidence was checked again.
+const SV_EDIT_FIELDS = ['originalCategory', 'expectPrice', 'expectLastVerified', 'reverified'];
+function svValidateEdit(body) {
+  if (!body || typeof body !== 'object') return { err: ['malformed_json', 400] };
+  for (const k of SV_EDIT_FIELDS.concat(SV_REC_FIELDS)) if (!Object.prototype.hasOwnProperty.call(body, k)) return { err: ['missing_field', 400] };
+  const rest = Object.assign({}, body); for (const k of SV_EDIT_FIELDS) delete rest[k];
+  const r = svValidate('solar-upsert', rest);
+  if (r.err) return r;
+  if (SV_CATEGORIES.indexOf(body.originalCategory) < 0) return { err: ['bad_category', 400] };
+  if (typeof body.expectPrice !== 'number' || !isFinite(body.expectPrice)) return { err: ['bad_price', 400] };
+  if (typeof body.expectLastVerified !== 'string' || !/^(\d{4}-\d{2}-\d{2})?$/.test(body.expectLastVerified)) return { err: ['bad_last_verified', 400] };
+  if (typeof body.reverified !== 'boolean') return { err: ['bad_reverified', 400] };
+  return { value: Object.assign(r.value, { originalCategory: body.originalCategory, expectPrice: body.expectPrice, expectLastVerified: body.expectLastVerified, reverified: body.reverified }) };
+}
+// Current Sheet rows with evidence (authenticated read). null = could not be read; callers must not guess.
+async function svReadRows(env) {
+  try {
+    const r = await fetch(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ secret: env.FUEL_API_SECRET, action: 'solar-read-v2' }), signal: AbortSignal.timeout(SV_LOOKUP_TIMEOUT_MS) });
+    const d = JSON.parse(await r.text());
+    return d && d.ok === true && d.solarSchema === SOLAR_SCHEMA && Array.isArray(d.items) ? d.items : null;
+  } catch (e) { return null; }
+}
+const svSame = (i, category, name) => i && String(i.category).trim().toLowerCase() === category.toLowerCase() && String(i.name).trim().toLowerCase() === name.toLowerCase();
+// Rules for an edit, judged against the row as it is now. The item name is the record ID and never changes here.
+function svEditCheck(rows, v) {
+  const hit = rows.filter((i) => svSame(i, v.originalCategory, v.name));
+  if (!hit.length) return { err: 'record_not_found' };
+  const moved = v.category !== v.originalCategory;
+  if (hit.length > 1 || (moved && rows.some((i) => svSame(i, v.category, v.name)))) return { err: 'duplicate_record' };
+  const old = hit[0];
+  if (Math.abs(v.expectPrice - Number(old.price)) > 0.005 || v.expectLastVerified !== String(old.lastVerified || '')) return { err: 'stale_record' };
+  const changed = old.status !== 'verified' || moved || Math.abs(v.price - Number(old.price)) > 0.005 || v.lastVerified !== String(old.lastVerified || '') ||
+    ['unit', 'brand', 'model', 'specs', 'source', 'sourceCount', 'gstTreatment'].some((k) => String(v[k]) !== String(old[k] == null ? '' : old[k]));
+  if (changed && !v.reverified) return { err: 'reverification_required' };
+  if (old.lastVerified && v.lastVerified < old.lastVerified) return { err: 'date_moved_back' };
+  return { old, moved };
+}
+// Read the Sheet again after a delete: 'confirmed', 'still_present' or 'unavailable' (never guessed).
+async function svDeleteReadback(env, v) {
+  const rows = await svReadRows(env);
+  return rows === null ? 'unavailable' : rows.some((i) => svSame(i, v.category, v.name)) ? 'still_present' : 'confirmed';
+}
 function svCheckHeaders(request) {
   const key = request.headers.get('Idempotency-Key');
   if (!key) return { err: ['missing_key', 400] };
@@ -1841,16 +1883,17 @@ function svUpstreamCode(msg) {
 // ── Write handler (solar-upsert / solar-delete) ─────────────────────────
 async function svHandleWrite(op, request, url, env) {
   if (request.method !== 'POST') return svJson(405, { ok: false, error: 'method_not_allowed' }, { Allow: 'POST' });
-  const perm = op === 'solar-upsert' ? 'solar:update' : 'solar:delete';
+  const isSave = op !== 'solar-delete';   // solar-upsert and solar-edit
+  const perm = isSave ? 'solar:update' : 'solar:delete';
   const gate = await svRequireVerifier(request, url, env, perm);
   if (gate.resp) return gate.resp;
   const verifier = gate.verifier;
 
-  const rb = await svReadJson(request, op === 'solar-upsert' ? 2048 : 1024);
+  const rb = await svReadJson(request, isSave ? 2048 : 1024);
   if (rb.err) return svErr(rb.err[1], rb.err[0]);
   const hd = svCheckHeaders(request);
   if (hd.err) return svErr(hd.err[1], hd.err[0]);
-  const vr = svValidate(op, rb.body);
+  const vr = op === 'solar-edit' ? svValidateEdit(rb.body) : svValidate(op, rb.body);
   if (vr.err) return svErr(vr.err[1], vr.err[0]);
   const v = vr.value;
 
@@ -1858,7 +1901,7 @@ async function svHandleWrite(op, request, url, env) {
 
   const keyHash = await svSha256Hex(hd.key);
   const idemRef = keyHash.slice(0, 12);
-  const payloadHash = await svSha256Hex(JSON.stringify({ op, category: v.category, name: v.name, price: op === 'solar-upsert' ? v.price : null, unit: op === 'solar-upsert' ? v.unit : null, ...(v.cleanup ? { cleanup: true } : {}), ...(v.brand ? { rec: [v.brand, v.model, v.specs, v.source, v.sourceCount, v.lastVerified, v.status, v.gstTreatment] } : {}) }));
+  const payloadHash = await svSha256Hex(JSON.stringify({ op, category: v.category, name: v.name, price: isSave ? v.price : null, unit: isSave ? v.unit : null, ...(op === 'solar-edit' ? { edit: [v.originalCategory, v.expectPrice, v.expectLastVerified, v.reverified] } : {}), ...(v.cleanup ? { cleanup: true } : {}), ...(v.brand ? { rec: [v.brand, v.model, v.specs, v.source, v.sourceCount, v.lastVerified, v.status, v.gstTreatment] } : {}) }));
   const idemKey = `solar_idem:${verifier.id}:${keyHash}`;
 
   // Idempotency reservation: best-effort (KV has no compare-and-set); real safety is the idempotent Apps Script upsert.
@@ -1877,22 +1920,39 @@ async function svHandleWrite(op, request, url, env) {
   const nowIso = new Date().toISOString();
   const auditKey = `solar_audit:${nowIso.replace(/[-:.TZ]/g, '')}:${idemRef}:${svBytesToHex(crypto.getRandomValues(new Uint8Array(3)))}`;
   const rec = { ts: nowIso, verifierId: verifier.id, verifierName: verifier.name, op, category: v.category, name: v.name,
-    prevPrice: null, prevLookup: 'pending', newPrice: op === 'solar-upsert' ? v.price : null, unit: op === 'solar-upsert' ? v.unit : null,
+    prevPrice: null, prevLookup: 'pending', newPrice: isSave ? v.price : null, unit: isSave ? v.unit : null,
     idemRef, payloadHash, outcome: 'pending', upstreamStatus: null };
   if (v.cleanup) rec.cleanup = true;
   if (v.brand) Object.assign(rec, { brand: v.brand, model: v.model, specs: v.specs, source: v.source, sourceCount: v.sourceCount, lastVerified: v.lastVerified, status: v.status, gstTreatment: v.gstTreatment });
+  if (op === 'solar-edit') Object.assign(rec, { originalCategory: v.originalCategory, reverified: v.reverified });
   try { await svAuditPut(env, auditKey, rec); }
   catch (e) { try { await env.LICENSE_KV.delete(idemKey); } catch (e2) {} return svErr(503, 'audit_unavailable'); }
   // Previous price (read-only GET, bounded); recorded in the final audit record. Failure never blocks the edit.
-  const prev = await svLookupPrev(env, v);
+  const prev = await svLookupPrev(env, op === 'solar-edit' ? { category: v.originalCategory, name: v.name } : v);
   rec.prevPrice = prev.prevPrice; rec.prevLookup = prev.prevLookup;
+
+  // Edit: check the row as it is now. Nothing is written unless it is still the row the editor loaded.
+  let edit = null;
+  if (op === 'solar-edit') {
+    const rows = await svReadRows(env);
+    edit = rows === null ? { err: 'read_failed' } : svEditCheck(rows, v);
+    if (!edit.err && edit.moved && SV_ROLES[verifier.role].indexOf('solar:delete') < 0) edit = { err: 'category_move_forbidden' };
+    if (edit.err) {
+      await setIdem('failed', edit.err);
+      const fin = await svAuditFinalize(env, auditKey, rec, 'rejected', edit.err);
+      return svErr(edit.err === 'read_failed' ? 502 : edit.err === 'category_move_forbidden' ? 403 : 409, edit.err, { retryable: edit.err === 'read_failed', auditFinalized: fin, ref: idemRef });
+    }
+    const o = edit.old;   // full before-values
+    rec.previous = { category: o.category, price: o.price, unit: o.unit, brand: o.brand, model: o.model, specs: o.specs, source: o.source, sourceCount: o.sourceCount, lastVerified: o.lastVerified, gstTreatment: o.gstTreatment, status: o.status || 'unverified' };
+  }
 
   // Upstream call (shape unchanged: {secret, action, category, name, price, unit}).
   // '-v2' action names: a script without the current solar patch has no route for them and rejects the request before writing anything.
-  const payload = { secret: env.FUEL_API_SECRET, action: op + '-v2', category: v.category, name: v.name };
-  if (op === 'solar-upsert') { payload.price = v.price; payload.unit = v.unit; }
+  const payload = { secret: env.FUEL_API_SECRET, action: (op === 'solar-edit' ? 'solar-upsert' : op) + '-v2', category: v.category, name: v.name };
+  if (isSave) { payload.price = v.price; payload.unit = v.unit; }
   if (v.cleanup) payload.cleanup = true;
-  if (op === 'solar-upsert' && v.brand) Object.assign(payload, { brand: v.brand, model: v.model, specs: v.specs, source: v.source, sourceCount: v.sourceCount, lastVerified: v.lastVerified, status: v.status, gstTreatment: v.gstTreatment, verifiedBy: verifier.name });   // verifiedBy is always the logged-in account, never client-supplied
+  if (edit && !edit.moved && (edit.old.brand || edit.old.model) && (edit.old.brand !== v.brand || edit.old.model !== v.model)) payload.identityChange = true;   // needs the one-line Apps Script update
+  if (isSave && v.brand) Object.assign(payload, { brand: v.brand, model: v.model, specs: v.specs, source: v.source, sourceCount: v.sourceCount, lastVerified: v.lastVerified, status: v.status, gstTreatment: v.gstTreatment, verifiedBy: verifier.name });   // verifiedBy is always the logged-in account, never client-supplied
   let shData;
   try {
     const shResp = await fetch(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(SV_UPSTREAM_TIMEOUT_MS) });
@@ -1928,7 +1988,8 @@ async function svHandleWrite(op, request, url, env) {
       const fin = await svAuditFinalize(env, auditKey, rec, 'already_applied', 'not_found');
       return svJson(200, { ok: true, status: 'already_applied', auditFinalized: fin, ref: idemRef });
     }
-    const [code, st] = svUpstreamCode(shData.error || shData.message);
+    let [code, st] = svUpstreamCode(shData.error || shData.message);
+    if (payload.identityChange && code === 'upstream_identity_conflict') code = 'identity_change_not_installed';
     // The script's own diagnostics go to the audit record only, never to the client.
     if (shData.originalError || shData.restoreError) rec.upstreamDetail = { cause: String(shData.cause || '').slice(0, 40), originalError: String(shData.originalError || '').slice(0, 200), restoreError: String(shData.restoreError || '').slice(0, 200), sheetRow: Number(shData.sheetRow) || null, quarantined: shData.quarantined === true, sheetState: String(shData.sheetState || '').slice(0, 20) };
     const unsure = code === 'upstream_restore_failed' || code === 'upstream_delete_unconfirmed' || code === 'upstream_hold_not_cleared' || code === 'upstream_record_not_registered';   // the Sheet may have changed
@@ -1939,7 +2000,7 @@ async function svHandleWrite(op, request, url, env) {
   }
 
   // An Apps Script without the v40 solar patch answers ok but drops the evidence fields: never report that as a verified save.
-  if (op === 'solar-upsert' && v.brand && shData.evidence !== true) {
+  if (isSave && v.brand && shData.evidence !== true) {
     let invalidated = true;
     try { await svSolarDirty(env); } catch (e) { invalidated = false; }
     await setIdem('failed', 'evidence_not_saved');
@@ -1950,9 +2011,34 @@ async function svHandleWrite(op, request, url, env) {
   // Write applied: invalidate the Worker cache (existing key, same call as before), then finalise the audit.
   let cacheInvalidated = true;
   try { await svSolarDirty(env); } catch (e) { cacheInvalidated = false; }
+  // Category move: the record is saved in the new category first, only then is the old row removed (never the reverse).
+  if (edit && edit.moved) {
+    let removed = false;
+    try {
+      const body = { secret: env.FUEL_API_SECRET, action: 'solar-delete-v2', category: v.originalCategory, name: v.name, ...(edit.old.status === 'modified' || edit.old.status === 'incomplete' ? { cleanup: true } : {}) };
+      const d = JSON.parse(await (await fetch(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(SV_UPSTREAM_TIMEOUT_MS) })).text());
+      removed = d.ok === true && (await svDeleteReadback(env, { category: v.originalCategory, name: v.name })) === 'confirmed';
+    } catch (e) {}
+    try { await svSolarDirty(env); } catch (e) { cacheInvalidated = false; }
+    if (!removed) {
+      await setIdem('unknown', 'category_move_incomplete');
+      const fin = await svAuditFinalize(env, auditKey, rec, 'category_move_incomplete', 'saved_old_row_present');
+      return svErr(502, 'category_move_incomplete', { retryable: false, auditFinalized: fin, ref: idemRef });
+    }
+  }
+  let readback;
+  if (op === 'solar-delete') {
+    readback = await svDeleteReadback(env, v);
+    rec.readback = readback;
+    if (readback === 'still_present') {
+      await setIdem('unknown', 'delete_unconfirmed');
+      const fin = await svAuditFinalize(env, auditKey, rec, 'delete_unconfirmed', 'ok_but_row_present');
+      return svErr(502, 'upstream_delete_unconfirmed', { retryable: false, auditFinalized: fin, ref: idemRef });
+    }
+  }
   await setIdem('done', cacheInvalidated ? 'ok' : 'cache_invalidation_failed');
   const fin = await svAuditFinalize(env, auditKey, rec, cacheInvalidated ? 'ok' : 'cache_invalidation_failed', 'ok');
-  return svJson(200, { ok: true, status: typeof shData.status === 'string' ? shData.status.slice(0, 40) : 'ok', verified: !!v.brand, cacheInvalidated, auditFinalized: fin, ref: idemRef });
+  return svJson(200, { ok: true, status: typeof shData.status === 'string' ? shData.status.slice(0, 40) : 'ok', verified: !!v.brand, cacheInvalidated, ...(readback ? { readback } : {}), auditFinalized: fin, ref: idemRef });
 }
 
 // ── Login / logout / session ────────────────────────────────────────────
@@ -3019,6 +3105,8 @@ const __siteWorker = {
     // ── SOLAR_MARKET route: Sheet-confirmed market price range (GET, same-origin, one KV read, edge-cacheable) ──
     if (url.pathname === "/api/solar-market" && request.method === "GET") {
       if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
+      // Collected prices are Pending until a verifier enters them with evidence. The public range stays empty unless the owner opts in.
+      if (env.SOLAR_MARKET_PUBLIC !== 'yes') return pxJson({ ok: true, items: [] });
       try { return pxJson(solarMarketPayload(JSON.parse((await env.LICENSE_KV.get('solar_market')) || '[]'), Date.now())); }
       catch (e) { return pxJson({ ok: false, error: 'read failed' }, 500); }
     }
@@ -3541,7 +3629,7 @@ const __siteWorker = {
           } catch (eV) { return false; }
         };
         const solarPublicView = (d) => {
-          const items = (Array.isArray(d.allItems) ? d.allItems : []).filter(solarVerifiedRecord).map((i) => { const o = Object.assign({}, i); delete o.sheetRow; return o; });
+          const items = (Array.isArray(d.allItems) ? d.allItems : []).filter(solarVerifiedRecord).filter((i) => !/^\s*ZZ-TEST/i.test(String(i.name || ''))).map((i) => { const o = Object.assign({}, i); delete o.sheetRow; return o; });
           const cat = (i) => solarField(solarKeyMap(i), 'category');   // same header aliasing the predicate used
           // Evidence-format records identify themselves by brand + model, not by a 'name' column; keep the legacy array/group entries identifiable (never invented: both parts come from the record itself).
           const nm = (i) => solarStr(i.name) || [solarField(solarKeyMap(i), 'brand'), solarField(solarKeyMap(i), 'model')].filter(Boolean).join(' ');
@@ -3672,6 +3760,8 @@ const __siteWorker = {
     if (url.pathname === "/api/verifier-session") return svHandleSession(request, url, env);
     if (url.pathname === "/api/solar-update")     return svHandleWrite('solar-upsert', request, url, env);
     if (url.pathname === "/api/solar-delete")     return svHandleWrite('solar-delete', request, url, env);
+    if (url.pathname === "/api/solar-edit")       return svHandleWrite('solar-edit', request, url, env);
+    { const _a = /^\/api\/solar-auto\/(status|run|enable|disable)$/.exec(url.pathname); if (_a) return svHandleAuto(_a[1], request, url, env); }
 
     // ── Gold/Silver proxy (session-authenticated) ─────────────────────────
     // Dashboard fetches /api/gold — Worker fetches xaus.com server-side
@@ -4171,8 +4261,8 @@ const __siteWorker = {
     ctx.waitUntil(fetchAndSaveSolarPrices(env));
     // Brent crude (USD/bbl): independent of the fuel pipeline; failures are logged and never affect fuel.
     ctx.waitUntil(refreshBrent(env).catch(e => console.error('[brent] cron error:', e && e.message)));
-    // Solar market price range: once a day, only from permitted feeds; no-op until SOLAR_MARKET_FEEDS is set.
-    ctx.waitUntil(refreshSolarMarket(env).catch(e => console.error('[solar-market] cron error:', e && e.message)));
+    // Solar market collection: once a day, only when an administrator has switched it on AND permitted feeds are set.
+    ctx.waitUntil(runSolarAuto(env).catch(e => console.error('[solar-market] cron error:', e && e.message)));
     // Observed solar irradiation (NASA POWER, no key): independent of every other pipeline; failures only log.
     ctx.waitUntil(refreshSolarIrr(env).catch(e => console.error('[solar-irr] cron error:', e && e.message)));
     // PSX KSE-100 session store (final results of each trading day) — independent of every other pipeline.
@@ -4622,7 +4712,7 @@ async function refreshSolarMarket(env, opts) {
   const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now(), feeds = solarMarketFeeds(env);
   if (!feeds.length || !env.APPS_SCRIPT_URL || !env.FUEL_API_SECRET) return { skipped: 'not-configured' };
   const status = JSON.parse((await env.LICENSE_KV.get('solar_market_status')) || '{}');
-  if (status.lastAttempt && (status.error ? nowMs - status.lastAttempt < SM_RETRY_MS : smPktDay(status.lastAttempt) === smPktDay(nowMs))) return { skipped: 'throttled' };
+  if (!o.force && status.lastAttempt && (status.error ? nowMs - status.lastAttempt < SM_RETRY_MS : smPktDay(status.lastAttempt) === smPktDay(nowMs))) return { skipped: 'throttled' };
   status.lastAttempt = nowMs; status.error = null; status.held = []; status.sources = {};
   const candidates = [];
   for (const f of feeds) {
@@ -4648,9 +4738,71 @@ async function refreshSolarMarket(env, opts) {
     if (next !== await env.LICENSE_KV.get('solar_market')) await env.LICENSE_KV.put('solar_market', next);
     status.lastSuccess = nowMs;
   } catch (e) { status.error = String(e && e.message || e).slice(0, 150); console.error('[solar-market]', status.error); }
+  status.history = [{ at: new Date(nowMs).toISOString(), ok: !status.error, error: status.error, held: status.held.length, sources: status.sources }].concat(status.history || []).slice(0, 20);
   await env.LICENSE_KV.put('solar_market_status', JSON.stringify(status));
   return { ok: !status.error, held: status.held.length };
 }
+// ── Automation control (editor "Automatic Updates" tab). OFF unless an administrator switches it on. ──
+const SM_ENABLED_KEY = 'solar_auto_enabled';
+async function solarAutoEnabled(env) { try { return (await env.LICENSE_KV.get(SM_ENABLED_KEY)) === 'on'; } catch (e) { return false; } }
+async function runSolarAuto(env, opts) {
+  if (!(await solarAutoEnabled(env))) return { skipped: 'disabled' };
+  return refreshSolarMarket(env, opts);
+}
+async function solarAutoStatus(env, nowMs) {
+  const feeds = solarMarketFeeds(env), enabled = await solarAutoEnabled(env);
+  const get = async (k, d) => { try { return JSON.parse((await env.LICENSE_KV.get(k)) || d); } catch (e) { return JSON.parse(d); } };
+  const st = await get('solar_market_status', '{}'), rows = await get('solar_market', '[]');
+  const iso = (ms) => ms ? new Date(ms).toISOString() : null;
+  let next = null;
+  if (enabled && feeds.length) {   // the cron runs on the hour: once per PKT day after success, about 6 h after a failure
+    let t = Math.floor(nowMs / 3600000) * 3600000 + 3600000;
+    for (let i = 0; st.lastAttempt && i < 48 && (st.error ? t - st.lastAttempt < SM_RETRY_MS : smPktDay(t) === smPktDay(st.lastAttempt)); i++) t += 3600000;
+    next = iso(t);
+  }
+  const categories = {};
+  for (const c of ['panel', 'inverter', 'battery']) categories[c] = rows.filter((r) => r.category === c).length;
+  return { ok: true, enabled, sources: feeds.map((f) => ({ name: smText(f.name, 60), result: (st.sources || {})[f.name] || null })),   // never URLs: they may carry keys
+    lastAttempt: iso(st.lastAttempt), lastSuccess: iso(st.lastSuccess), nextRun: next, error: st.error || null, categories,
+    pending: rows.slice(0, 100).map((r) => ({ category: r.category, model: r.model, spec: r.spec, unit: r.unit, price: r.price, city: r.city, source: r.source, url: r.url, published: r.published })),
+    failed: (st.held || []).slice(0, 30), history: (st.history || []).slice(0, 20) };
+}
+// GET status: any signed-in verifier. POST run / enable / disable: administrators only (the delete permission is admin-only).
+async function svHandleAuto(action, request, url, env) {
+  if (action === 'status') {
+    if (request.method !== 'GET') return svJson(405, { ok: false, error: 'method_not_allowed' }, { Allow: 'GET' });
+    const cfg = svConfig(env); if (!cfg) return svErr(503, 'not_configured');
+    const sfs = request.headers.get('Sec-Fetch-Site'); if (sfs && sfs !== 'same-origin') return svErr(403, 'forbidden');
+    const o = request.headers.get('Origin'); if (o && o !== url.origin) return svErr(403, 'forbidden');
+    if (!(await svVerifyToken(env, svGetCookie(request, SV_COOKIE), cfg.accounts))) return svErr(401, 'unauthenticated');
+    return svJson(200, await solarAutoStatus(env, Date.now()));
+  }
+  if (request.method !== 'POST') return svJson(405, { ok: false, error: 'method_not_allowed' }, { Allow: 'POST' });
+  const gate = await svRequireVerifier(request, url, env, 'solar:delete');
+  if (gate.resp) return gate.resp;
+  const rb = await svReadJson(request, 256);
+  if (rb.err) return svErr(rb.err[1], rb.err[0]);
+  if (!rb.body || Object.keys(rb.body).length) return svErr(400, 'unexpected_field');
+  const hd = svCheckHeaders(request);
+  if (hd.err) return svErr(hd.err[1], hd.err[0]);
+  const idemKey = `solar_idem:${gate.verifier.id}:${await svSha256Hex(hd.key)}`;
+  if (await env.LICENSE_KV.get(idemKey)) return svErr(409, 'duplicate_request');
+  if (action !== 'disable' && !solarMarketFeeds(env).length) return svErr(409, 'no_authorized_sources');
+  const nowIso = new Date().toISOString();
+  const auditKey = `solar_audit:${nowIso.replace(/[-:.TZ]/g, '')}:auto:${svBytesToHex(crypto.getRandomValues(new Uint8Array(3)))}`;
+  try {
+    await svAuditPut(env, auditKey, { ts: nowIso, verifierId: gate.verifier.id, verifierName: gate.verifier.name, op: 'solar-auto-' + action });
+    await env.LICENSE_KV.put(idemKey, '{"state":"done"}', { expirationTtl: 86400 });
+  } catch (e) { return svErr(503, 'audit_unavailable'); }
+  if (action === 'run') {
+    const r = await runSolarAuto(env, { force: true });
+    if (r.skipped) return svErr(409, r.skipped === 'disabled' ? 'automation_disabled' : 'run_skipped');
+    return svJson(200, { ok: true, run: r, status: await solarAutoStatus(env, Date.now()) });
+  }
+  await env.LICENSE_KV.put(SM_ENABLED_KEY, action === 'enable' ? 'on' : 'off');
+  return svJson(200, { ok: true, status: await solarAutoStatus(env, Date.now()) });
+}
+
 function solarMarketPayload(rows, nowMs) {
   const groups = new Map();
   for (const r of rows) { const k = smIdentity(r); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }

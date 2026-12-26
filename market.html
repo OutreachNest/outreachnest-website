@@ -2444,12 +2444,20 @@ async function fadmSave(){
         <button onclick="sadmLogout()" style="background:none;border:1px solid #3a3010;color:#a16207;border-radius:6px;padding:3px 8px;font-size:11px;cursor:pointer">Sign out</button>
       </div>
       <div class="fadm-tabs">
-        <button class="fadm-tab active" id="sadm-tab-add" onclick="sadmSwitchTab('add')">➕ Add / Update</button>
-        <button class="fadm-tab" id="sadm-tab-del" onclick="sadmSwitchTab('del')">🗑️ Delete</button>
+        <button class="fadm-tab active" id="sadm-tab-add" onclick="sadmSwitchTab('add')">➕ Add New</button>
+        <button class="fadm-tab" id="sadm-tab-edit" onclick="sadmSwitchTab('edit')">✏️ Edit Existing</button>
+        <button class="fadm-tab" id="sadm-tab-del" onclick="sadmSwitchTab('del')">🗑️ Delete Records</button>
+        <button class="fadm-tab" id="sadm-tab-auto" onclick="sadmSwitchTab('auto')">🔄 Automatic Updates</button>
       </div>
 
       <!-- TAB: ADD / UPDATE -->
       <div id="sadm-pane-add">
+        <div id="sadm-edit-banner" style="display:none;border:1px solid #f59e0b;border-radius:8px;padding:8px 10px;margin-bottom:12px;font-size:12px;color:#f59e0b">
+          <div id="sadm-edit-title" style="font-weight:700"></div>
+          <div style="color:#9aa4b2;margin:4px 0">Item name record ki ID hai, badalta nahi. Verification date khud nahi badalti.</div>
+          <label style="display:flex;gap:6px;align-items:flex-start;color:#a3c4a8"><input type="checkbox" id="sadm-reverified"> Maine price aur evidence dobara check kiya hai (kuch badlein to zaroori)</label>
+          <button type="button" onclick="sadmCancelEdit()" style="margin-top:6px;background:none;border:1px solid #3a3010;color:#a16207;border-radius:6px;padding:3px 8px;font-size:11px;cursor:pointer">Cancel edit</button>
+        </div>
         <div style="margin-bottom:12px">
           <div class="fadm-label">Category *</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px" id="sadm-cat-btns">
@@ -2492,6 +2500,27 @@ async function fadmSave(){
         <a href="https://docs.google.com/spreadsheets/d/15Qzjr9tgA5gYz3QnHBuhEJPp9VGyu6hgNaG1pV7m2fk/edit" target="_blank" rel="noopener" class="fadm-btn" style="display:block;margin-top:10px;text-align:center;text-decoration:none;background:#0f3460;color:#60a5fa;padding:12px;border-radius:10px;font-size:14px;font-weight:700;">📊 Open Solar Sheet</a>
       </div>
 
+      <!-- TAB: EDIT EXISTING -->
+      <div id="sadm-pane-edit" style="display:none">
+        <input id="sadm-edit-search" type="search" placeholder="Search category, name, brand, model…" oninput="sadmBuildEditList()" class="fadm-input" style="margin-bottom:10px">
+        <div style="max-height:340px;overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:12px">
+          <thead><tr style="color:#a16207;text-align:left"><th>Record</th><th>Price</th><th>Verified on</th><th></th></tr></thead>
+          <tbody id="sadm-edit-rows"></tbody></table></div>
+        <div id="sadm-edit-status" style="margin-top:10px;font-size:12px;text-align:center;color:#9aa4b2"></div>
+      </div>
+
+      <!-- TAB: AUTOMATIC UPDATES -->
+      <div id="sadm-pane-auto" style="display:none">
+        <div id="sadm-auto-info" style="font-size:12px;color:#a3c4a8;line-height:1.7"></div>
+        <div id="sadm-auto-actions" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">
+          <button type="button" id="sadm-auto-enable" onclick="sadmAuto('enable')" class="sadm-cat-btn">Enable</button>
+          <button type="button" id="sadm-auto-disable" onclick="sadmAuto('disable')" class="sadm-cat-btn">Disable</button>
+          <button type="button" id="sadm-auto-run" onclick="sadmAuto('run')" class="sadm-cat-btn">▶ Run Now</button>
+          <button type="button" onclick="sadmLoadAuto()" class="sadm-cat-btn">Refresh</button>
+        </div>
+        <div id="sadm-auto-status" role="status" style="margin-top:8px;font-size:12px;text-align:center"></div>
+      </div>
+
       <!-- TAB: DELETE -->
       <div id="sadm-pane-del" style="display:none">
         <div style="font-size:12px;color:#7a9e7a;margin-bottom:12px">Sheet se item select karke delete karo:</div>
@@ -2508,6 +2537,7 @@ async function fadmSave(){
 .sadm-cat-btn.active,.sadm-cat-btn:hover{background:#3a2d10;color:#f59e0b;border-color:#f59e0b}
 .sadm-item-row{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:8px;margin-bottom:4px;background:#111f16;font-size:12px}
 .sadm-item-row:hover{background:#1a1a0d}
+.sadm-cat-btn:disabled{opacity:.4;cursor:not-allowed}
 .sadm-cat-header{font-size:10px;font-weight:700;color:#a16207;text-transform:uppercase;letter-spacing:.06em;padding:8px 0 4px}
 </style>
 
@@ -2526,13 +2556,23 @@ function sadmShowSignedIn(info){
     document.getElementById('sadm-who').textContent = info.name + ' (' + (info.role==='solar_admin' ? 'admin' : 'editor') + ')';
     var canDel = (info.permissions||[]).indexOf('solar:delete') >= 0;
     document.getElementById('sadm-tab-del').style.display = canDel ? '' : 'none';
+    document.getElementById('sadm-auto-actions').style.display = canDel ? 'flex' : 'none';   // admin only; the server enforces it
     sadmSwitchTab('add');
     // The public /api/solar carries verified records only; a signed-in verifier gets every row, so refetch for the delete list.
-    sadmReloadSolar().then(function(){ var p=document.getElementById('sadm-panel-del'); if(p && p.style.display!=='none') sadmBuildDelList(); });
+    sadmReloadSolar().then(function(){ var p=document.getElementById('sadm-pane-del'); if(p && p.style.display!=='none') sadmBuildDelList(); });
   }
 }
 function sadmMsg(code, status){
   var m = {
+    record_not_found:'Kuch nahi badla: yeh record Sheet mein nahi mila. List refresh karein.',
+    identity_change_not_installed:'Kuch nahi badla: Brand/Model badalne ke liye Apps Script ka chota update (docs/solar-price-manager.md) abhi install nahi hua.',
+    duplicate_record:'Kuch nahi badla: is category aur naam ka record pehle se mojood hai.',
+    stale_record:'Kuch nahi badla: record load hone ke baad badal gaya. List se dobara Edit karein.',
+    reverification_required:'Kuch nahi badla: price ya evidence badla hai. Dobara check karke tick lagayein.',
+    date_moved_back:'Kuch nahi badla: verification date purani date se peechay nahi ja sakti.',
+    category_move_forbidden:'Category sirf admin badal sakta hai.',
+    category_move_incomplete:'Nayi category mein save ho gaya lekin purani row delete NAHI hui. Delete Records se purani row hatayein.',
+    read_failed:'Sheet parhi nahi ja saki; kuch nahi badla.',
     unauthenticated:'Session khatam ya sign-in nahi — dobara sign in karein.',
     forbidden:'Is account ko yeh action karne ki ijazat nahi.',
     duplicate_request:'Yeh request pehle se maujood hai — nateeja confirm nahi.',
@@ -2591,6 +2631,7 @@ async function openSolarAdmin(){
   document.getElementById('sadm-err').style.display='none';
   document.getElementById('sadm-pass').value='';
   document.getElementById('sadm-status').innerHTML='';
+  if(sadmEditing) sadmCancelEdit(true);
   sadmSetCat('Panels');
   document.getElementById('sadm-name').value='';
   document.getElementById('sadm-price').value='';
@@ -2617,11 +2658,115 @@ function sadmSetCat(cat){
 }
 
 function sadmSwitchTab(tab){
-  ['add','del'].forEach(function(t){
+  if(sadmEditing) sadmCancelEdit(true);
+  ['add','edit','del','auto'].forEach(function(t){
     document.getElementById('sadm-tab-'+t).classList.toggle('active', tab===t);
     document.getElementById('sadm-pane-'+t).style.display = tab===t ? 'block' : 'none';
   });
   if(tab==='del') sadmBuildDelList();
+  if(tab==='edit'){ sadmBuildEditList(); sadmReloadSolar().then(sadmBuildEditList); }
+  if(tab==='auto') sadmLoadAuto();
+}
+
+// ── Edit existing ─────────────────────────────────────────────────────
+var sadmEditing = null;   // the record loaded into the form, exactly as the server sent it
+var SADM_FIELDS = ['name','price','brand','model','specs','source','date','gst'];
+function sadmEl(tag, txt, css){ var e = document.createElement(tag); if(txt != null) e.textContent = txt; if(css) e.style.cssText = css; return e; }
+function sadmBuildEditList(){
+  var q = document.getElementById('sadm-edit-search').value.trim().toLowerCase();
+  var items = ((SOLAR && SOLAR.allItems) || []).filter(function(i){
+    return !q || [i.category, i.name, i.brand, i.model, i.specs, i.source].join(' ').toLowerCase().indexOf(q) >= 0;
+  });
+  var body = document.getElementById('sadm-edit-rows'); body.textContent = '';
+  items.forEach(function(item){
+    var tr = sadmEl('tr', null, 'border-top:1px solid #1f3325'), left = sadmEl('td', null, 'padding:6px 4px;color:#a3c4a8');
+    left.appendChild(sadmEl('b', sadmLabel(item)));
+    left.appendChild(sadmEl('div', String(item.category||'') + (item.status === 'verified' ? '' : ' · ⚠ ' + (item.status || 'unverified')), 'color:#6b8f72;font-size:10px'));
+    tr.appendChild(left);
+    tr.appendChild(sadmEl('td', 'Rs ' + Number(item.price||0).toLocaleString(), 'color:#f59e0b'));
+    tr.appendChild(sadmEl('td', item.lastVerified || '—', 'color:#6b8f72'));
+    var b = sadmEl('button', '✏️ Edit', 'background:#3a2d10;color:#f59e0b;border:none;padding:4px 10px;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer');
+    b.type = 'button'; b.disabled = !sadmHasDeleteId(item) || ['Panels','Inverters','Batteries'].indexOf(item.category) < 0;
+    b.addEventListener('click', function(){ sadmStartEdit(item); });
+    var td = sadmEl('td'); td.appendChild(b); tr.appendChild(td); body.appendChild(tr);
+  });
+  document.getElementById('sadm-edit-status').textContent = items.length ? items.length + ' record(s)' : 'Koi record nahi mila.';
+}
+function sadmStartEdit(item){
+  sadmSwitchTab('add');
+  sadmEditing = item;
+  document.getElementById('sadm-tab-add').classList.remove('active');
+  document.getElementById('sadm-tab-edit').classList.add('active');
+  sadmSetCat(item.category);
+  var v = { name:item.name, price:item.price, brand:item.brand, model:item.model, specs:item.specs, source:item.source, date:item.lastVerified, gst:item.gstTreatment };
+  SADM_FIELDS.forEach(function(f){ document.getElementById('sadm-'+f).value = v[f] == null ? '' : v[f]; });
+  if(item.unit) document.getElementById('sadm-unit').value = item.unit;
+  document.getElementById('sadm-srccount').value = item.sourceCount || '1';
+  document.getElementById('sadm-name').readOnly = true;
+  document.getElementById('sadm-reverified').checked = false;
+  document.getElementById('sadm-edit-title').textContent = 'Editing: ' + item.category + ' / ' + item.name;
+  document.getElementById('sadm-edit-banner').style.display = 'block';
+  document.getElementById('sadm-save-btn').textContent = '💾 Save changes';
+  document.getElementById('sadm-status').textContent = '';
+}
+function sadmCancelEdit(silent){
+  sadmEditing = null;
+  SADM_FIELDS.forEach(function(f){ document.getElementById('sadm-'+f).value = ''; });
+  document.getElementById('sadm-name').readOnly = false;
+  document.getElementById('sadm-edit-banner').style.display = 'none';
+  document.getElementById('sadm-save-btn').textContent = '💾 Save to Sheet';
+  if(silent !== true) sadmSwitchTab('edit');
+}
+
+// ── Automatic updates ─────────────────────────────────────────────────
+var SADM_AUTO_ERR = { no_authorized_sources:'Koi authorized source set nahi. Pehle written permission wala feed chahiye.', automation_disabled:'Automation Disabled hai. Pehle Enable karein.' };
+function sadmRenderAuto(d){
+  var box = document.getElementById('sadm-auto-info'); box.textContent = '';
+  function line(label, value, color){ var p = sadmEl('div'); p.appendChild(sadmEl('b', label + ': ')); p.appendChild(sadmEl('span', value, color ? 'color:'+color : '')); box.appendChild(p); }
+  function when(t){ return t ? new Date(t).toLocaleString('en-GB', { timeZone:'Asia/Karachi' }) + ' PKT' : '—'; }
+  line('Automation status', !d.sources.length ? '⚪ Not configured (no authorized source)' : d.error ? '🔴 Last run had errors' : d.enabled ? '🟢 Running daily' : '⚪ Off');
+  line('Enabled / Disabled', d.enabled ? '🟢 Enabled' : '⚪ Disabled');
+  line('Last successful run', when(d.lastSuccess));
+  line('Next scheduled run', when(d.nextRun));
+  line('Sources configured', String(d.sources.length) + (d.sources.length ? ' (' + d.sources.map(function(x){ return x.name; }).join(', ') + ')' : ''));
+  [['panel','Panels'],['inverter','Inverters'],['battery','Batteries']].forEach(function(c){
+    var n = d.categories[c[0]] || 0; line(c[1] + ' collection status', n ? '🟢 ' + n + ' collected' : '⚪ Nothing collected'); });
+  line('Pending records', String(d.pending.length));
+  d.pending.forEach(function(r){ box.appendChild(sadmEl('div', '🟡 Pending — ' + r.category + ' · ' + r.model + ' ' + r.spec + ' · Rs ' + r.price + ' ' + r.unit + ' · ' + r.source + ' (' + r.published + ') ' + (r.url||''), 'color:#facc15;font-size:11px')); });
+  line('Failed records', String(d.failed.length));
+  d.failed.forEach(function(h){ box.appendChild(sadmEl('div', '🔴 ' + String(typeof h === 'string' ? h : JSON.stringify(h)).slice(0,200), 'color:#f87171;font-size:11px')); });
+  if(d.error) line('Last error', String(d.error), '#f87171');
+  line('Collection history', d.history.length ? '' : 'none yet');
+  d.history.forEach(function(h){ box.appendChild(sadmEl('div', (h.ok ? '✅ ' : '❌ ') + when(h.at) + (h.error ? ' — ' + h.error : '') + (h.held ? ' — ' + h.held + ' rejected/held' : ''), 'font-size:11px;color:#6b8f72')); });
+  box.appendChild(sadmEl('div', 'Collected data hamesha Pending rehta hai. Public karne ke liye evidence check karke "Add New" se save karein.', 'color:#9aa4b2;font-size:11px;margin-top:6px'));
+  document.getElementById('sadm-auto-run').disabled = !d.enabled || !d.sources.length;
+  document.getElementById('sadm-auto-enable').disabled = d.enabled || !d.sources.length;
+  document.getElementById('sadm-auto-disable').disabled = !d.enabled;
+}
+async function sadmLoadAuto(){
+  var st = document.getElementById('sadm-auto-status');
+  try {
+    var r = await fetch('/api/solar-auto/status', { credentials:'same-origin' });
+    var d = await r.json();
+    if(r.status === 401){ sadmShowSignedIn(null); return; }
+    if(!r.ok || !d.ok){ st.style.color='#f87171'; st.textContent='❌ ' + sadmMsg(d.error, r.status); return; }
+    sadmRenderAuto(d); st.textContent='';
+  } catch(e) { st.style.color='#f87171'; st.textContent='❌ Status load nahi hua'; }
+}
+async function sadmAuto(action){
+  if(sadmBusy) return;
+  var st = document.getElementById('sadm-auto-status');
+  sadmBusy = true; st.style.color='#facc15'; st.textContent='⏳ …';
+  try {
+    var r = await sadmApi('/api/solar-auto/' + action, {}, crypto.randomUUID());
+    if(r.status === 401){ sadmShowSignedIn(null); return; }
+    if(r.status !== 200 || !r.data.ok){ st.style.color='#f87171'; st.textContent='❌ ' + (SADM_AUTO_ERR[r.data.error] || sadmMsg(r.data.error, r.status)); return; }
+    sadmRenderAuto(r.data.status);
+    var bad = action === 'run' && r.data.run && r.data.run.ok === false;
+    st.style.color = bad ? '#f87171' : '#4ade80';
+    st.textContent = bad ? '❌ Run mein error — neeche dekhein' : '✅ Done';
+  } catch(e) { st.style.color='#facc15'; st.textContent='⚠️ Jawab nahi mila — Refresh karke check karein'; }
+  finally { sadmBusy = false; }
 }
 
 async function sadmVerify(){
@@ -2684,14 +2829,22 @@ async function sadmSave(){
   var srcCount=Number(document.getElementById('sadm-srccount').value);
   if(!brand||!model||!specs||!source||!sdate||!gst){ st.style.color='#f87171'; st.textContent='⚠️ Brand, model, specs, source, date aur GST zaroori hain (verified record ke liye)'; return; }
   var btn = document.getElementById('sadm-save-btn');
+  var editing = sadmEditing, path = editing ? '/api/solar-edit' : '/api/solar-update';
+  var idle = editing ? '💾 Save changes' : '💾 Save to Sheet';
+  if(!editing && ((SOLAR && SOLAR.allItems) || []).some(function(i){ return i.category===cat && String(i.name||'').trim().toLowerCase()===name.toLowerCase(); })
+     && !confirm('"'+name+'" ('+cat+') pehle se mojood hai. Add New se save karne par wohi record update hoga. Jari rakhein?')) return;
   sadmBusy = true; btn.textContent='Saving…'; btn.disabled=true;
   st.style.color='#facc15'; st.textContent='⏳ Google Sheet mein save ho raha hai...';
   var body = { category: cat, name: name, price: price, unit: unit, brand: brand, model: model, specs: specs, source: source, sourceCount: srcCount, lastVerified: sdate, status: 'verified', gstTreatment: gst };
-  var kk = sadmKeyFor('/api/solar-update', body);
+  if(editing){
+    body.originalCategory = editing.category; body.expectPrice = Number(editing.price||0); body.expectLastVerified = editing.lastVerified || '';
+    body.reverified = document.getElementById('sadm-reverified').checked;
+  }
+  var kk = sadmKeyFor(path, body);
   var keepDisabled = false;
   try {
     var r;
-    try { r = await sadmApi('/api/solar-update', body, kk.id); }
+    try { r = await sadmApi(path, body, kk.id); }
     catch(ne) { st.style.color='#facc15'; st.textContent='⚠️ ' + NET_UNKNOWN; return; }
     if(r.status === 401){ sadmShowSignedIn(null); }
     var c = sadmClassify(r);
@@ -2700,15 +2853,16 @@ async function sadmSave(){
     delete sadmKeys[kk.k];
     var reloaded = await sadmReloadSolar();
     st.style.color='#4ade80';
+    if(editing){ sadmCancelEdit(true); document.getElementById('sadm-tab-add').classList.add('active'); }
     st.textContent='✅ "'+name+'" ('+cat+') save request qabool hui. Rs '+price.toLocaleString()+c.note+(r.data.auditFinalized===false?' (audit confirm nahi)':'')+(reloaded?'':' (list refresh nahi hui — page reload karein)');
     btn.textContent='✅ Saved!'; keepDisabled = true;
-    setTimeout(function(){ btn.textContent='💾 Save to Sheet'; btn.disabled=false; }, 2500);
+    setTimeout(function(){ btn.textContent = sadmEditing ? '💾 Save changes' : '💾 Save to Sheet'; btn.disabled=false; }, 2500);
     document.getElementById('sadm-name').value='';
     document.getElementById('sadm-price').value='';
     ['sadm-brand','sadm-model','sadm-specs','sadm-source','sadm-gst'].forEach(function(i){document.getElementById(i).value='';});
   } finally {
     sadmBusy = false;
-    if(!keepDisabled){ btn.textContent='💾 Save to Sheet'; btn.disabled=false; }
+    if(!keepDisabled){ btn.textContent=idle; btn.disabled=false; }
   }
 }
 
@@ -2792,8 +2946,10 @@ function sadmBuildDelList(){
 
 async function sadmDeleteItem(cat, name, cleanup){
   if(sadmBusy) return;
-  if(cleanup){ if(!confirm('CLEANUP delete (badli hui ya adhoori row): "'+name+'" ('+cat+')?\n\nPehle Google Sheet mein is row ko check karein. Delete permanent hai.')) return; }
-  else if(!confirm('Delete karo: "'+name+'" ('+cat+')?\n\nYeh Google Sheet se permanently delete ho ga aur audit log mein aap ke naam se record hoga.')) return;
+  var it = ((SOLAR && SOLAR.allItems) || []).filter(function(i){ return i.category===cat && i.name===name; })[0] || {};
+  var what = '\nModel: ' + (it.model || '—') + '\nPrice: ' + (it.price != null ? 'Rs ' + Number(it.price).toLocaleString() : '—');
+  if(cleanup){ if(!confirm('CLEANUP delete (badli hui ya adhoori row): "'+name+'" ('+cat+')?'+what+'\n\nPehle Google Sheet mein is row ko check karein. Delete permanent hai.')) return; }
+  else if(!confirm('Delete karo: "'+name+'" ('+cat+')?'+what+'\n\nYeh Google Sheet se permanently delete ho ga aur audit log mein aap ke naam se record hoga.')) return;
   var st = document.getElementById('sadm-del-status');
   sadmBusy = true;
   st.style.color='#facc15'; st.textContent='⏳ Google Sheet se delete ho raha hai...';
@@ -2811,7 +2967,7 @@ async function sadmDeleteItem(cat, name, cleanup){
     delete sadmKeys[kk.k];
     var reloaded = await sadmReloadSolar();
     if(reloaded) sadmBuildDelList();
-    st.style.color='#4ade80'; st.textContent='✅ "'+name+'" delete request qabool hui'+(r.data.status==='already_applied'?' (item pehle hi nahi tha)':'')+c.note+(reloaded?'':' (list refresh nahi hui — page reload karein)')+'.';
+    st.style.color='#4ade80'; st.textContent='✅ "'+name+'" delete request qabool hui'+(r.data.readback==='confirmed'?' (Sheet se dobara parh kar confirm: row nahi hai)':r.data.readback==='unavailable'?' (⚠ Sheet read-back nahi ho saka — Sheet check karein)':'')+(r.data.status==='already_applied'?' (item pehle hi nahi tha)':'')+c.note+(reloaded?'':' (list refresh nahi hui — page reload karein)')+'.';
   } finally { sadmBusy = false; }
 }
 

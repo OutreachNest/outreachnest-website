@@ -51,4 +51,6 @@ node test_solar_phase1b.mjs
 node test_solar_end_to_end.mjs
 node test_solar_phase1b_recovery.mjs
 node test_solar_selftest_smoke.mjs
+node test_solar_price_manager.mjs
+node test_solar_manager_browser.mjs   # real headless Chrome
 echo "ALL SUITES PASSED"

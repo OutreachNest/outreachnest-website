@@ -282,7 +282,8 @@ function handleSolarWrite_(body) {
   if (old) {
     if (!full && state !== 'legacy') return solarReply_({ ok: false, error: 'evidence_required: this row is ' + state + '; a four-field write is not allowed.' });
     if (full && state === 'incomplete') return solarReply_({ ok: false, error: 'unexpected_row_data: row ' + old.sheetRow + ' has data in F-O that was never verified. Check it in the Sheet.' });
-    if ((old.brand || old.model) && solarKey_(old.brand, old.model) !== solarKey_(values[5], values[6]))
+    // identityChange: sent only by the editor's Edit action, after the Worker has checked the loaded row and the re-verification tick.
+    if (body.identityChange !== true && (old.brand || old.model) && solarKey_(old.brand, old.model) !== solarKey_(values[5], values[6]))
       return solarReply_({ ok: false, error: 'identity_conflict: same name but different brand/model.' });
   }
   return full ? solarHeldWrite_(sheet, old ? old.sheetRow : null, values, key) : solarWriteRow_(sheet, old ? old.sheetRow : null, values, full).reply;

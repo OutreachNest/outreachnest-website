@@ -2931,6 +2931,12 @@ const __siteWorker = {
     }
 
     // ── PRICE_EXT routes: /api/brent, /api/lpg-consumer (GET, same-origin) and /api/lpg-consumer-update (admin POST) ──
+    // ── SOLAR_MARKET route: Sheet-confirmed market price range (GET, same-origin, one KV read, edge-cacheable) ──
+    if (url.pathname === "/api/solar-market" && request.method === "GET") {
+      if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
+      try { return pxJson(solarMarketPayload(JSON.parse((await env.LICENSE_KV.get('solar_market')) || '[]'), Date.now())); }
+      catch (e) { return pxJson({ ok: false, error: 'read failed' }, 500); }
+    }
     if ((url.pathname === "/api/brent" || url.pathname === "/api/lpg-consumer") && request.method === "GET") {
       if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
       try {
@@ -3990,6 +3996,8 @@ const __siteWorker = {
     ctx.waitUntil(fetchAndSaveSolarPrices(env));
     // Brent crude (USD/bbl): independent of the fuel pipeline; failures are logged and never affect fuel.
     ctx.waitUntil(refreshBrent(env).catch(e => console.error('[brent] cron error:', e && e.message)));
+    // Solar market price range: once a day, only from permitted feeds; no-op until SOLAR_MARKET_FEEDS is set.
+    ctx.waitUntil(refreshSolarMarket(env).catch(e => console.error('[solar-market] cron error:', e && e.message)));
     // Observed solar irradiation (NASA POWER, no key): independent of every other pipeline; failures only log.
     ctx.waitUntil(refreshSolarIrr(env).catch(e => console.error('[solar-irr] cron error:', e && e.message)));
     // PSX KSE-100 session store (final results of each trading day) — independent of every other pipeline.
@@ -4365,6 +4373,119 @@ function mergeLpgConsumerHistory(history, rec) {
     : { status: 'conflict', history: h, stored: ex.pricePerKg };
   h.push(rec); h.sort((a, b) => (a.effective < b.effective ? 1 : -1));
   return { status: 'inserted', history: h.slice(0, 240) };
+}
+// ── Solar market price range (automatic). Collects ONLY from feeds that have given permission; with none configured it does nothing.
+// SOLAR_MARKET_FEEDS = [{"name":"…","url":"https://…","permission":"who allowed it, when"}]  Feed JSON: {"published":"YYYY-MM-DD","items":[{category,model,spec,unit,price,city?,available?}]}
+// Flow: feeds -> validation -> Google Sheet append -> read-back -> KV snapshot (written only when it changed) -> /api/solar-market.
+const SM_LIMITS = { panel: ['PKR/W', 15, 150], inverter: ['PKR/unit', 20000, 3000000], battery: ['PKR/unit', 10000, 3000000] };
+const SM_STALE_DAYS = 14, SM_MAX_JUMP = 0.25, SM_MAX_ITEMS = 300, SM_RETRY_MS = 6 * 3600 * 1000 - 600000;
+const smPktDay = ms => new Date(ms + 5 * 3600000).toISOString().slice(0, 10);
+const smText = (v, max) => { const s = String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, max); return /^[=+\-@]/.test(s) ? '' : s; };
+const smIdentity = r => [r.category, r.model, r.spec, r.unit, r.city].join('|').toLowerCase();
+const smObsId = r => [smIdentity(r), r.source.toLowerCase(), r.published].join('|');
+const smFar = (a, b) => Math.abs(a - b) / Math.min(a, b) > SM_MAX_JUMP;
+const smAge = (day, nowMs) => Math.round((Date.parse(smPktDay(nowMs)) - Date.parse(day)) / 86400000);
+
+function solarMarketFeeds(env) {
+  let list; try { list = JSON.parse(env.SOLAR_MARKET_FEEDS || '[]'); } catch (e) { return []; }
+  return (Array.isArray(list) ? list : []).filter(f => f && smText(f.name, 60) && /^https:\/\//.test(f.url || '') && smText(f.permission, 200)).slice(0, 6);
+}
+function solarMarketParse(json, feed, nowMs) {
+  const published = pxIsoDate(json && json.published) ? json.published : null;
+  if (!published) return { error: 'missing publication date' };
+  const age = smAge(published, nowMs);
+  if (age < 0) return { error: 'future publication date' };
+  if (age > SM_STALE_DAYS) return { error: 'stale source (' + published + ')' };
+  const seen = new Map(), conflicted = new Set();
+  for (const it of (Array.isArray(json.items) ? json.items : []).slice(0, SM_MAX_ITEMS)) {
+    const lim = it && Object.prototype.hasOwnProperty.call(SM_LIMITS, it.category) ? SM_LIMITS[it.category] : null;
+    const price = it ? Number(it.price) : NaN, model = it ? smText(it.model, 80) : '';
+    if (!lim || !model || it.unit !== lim[0] || !(price >= lim[1] && price <= lim[2])) continue;
+    const r = { category: it.category, model, spec: smText(it.spec, 80), unit: lim[0], price: Math.round(price * 100) / 100, city: smText(it.city, 40),
+      available: it.available === false ? 'no' : it.available === true ? 'yes' : '', source: smText(feed.name, 60), url: String(feed.url).slice(0, 300), published };
+    const key = smIdentity(r), had = seen.get(key);
+    if (had && had.price !== r.price) conflicted.add(key);
+    seen.set(key, r);
+  }
+  conflicted.forEach(k => seen.delete(k));
+  return seen.size ? { rows: [...seen.values()] } : { error: 'no valid prices' };
+}
+// New observations only (an unchanged publication date is never a new observation); implausible jumps and disagreeing sources are held back.
+function solarMarketSelect(candidates, sheetRows) {
+  const known = new Set(sheetRows.map(smObsId)), latest = new Map();
+  for (const r of sheetRows) { const k = smIdentity(r) + '|' + r.source.toLowerCase(), had = latest.get(k); if (!had || had.published < r.published) latest.set(k, r); }
+  const held = [], fresh = [];
+  const price = new Map(sheetRows.map(r => [smObsId(r), r.price]));
+  for (const c of candidates) {
+    if (known.has(smObsId(c))) { if (Math.abs(price.get(smObsId(c)) - c.price) >= 0.005) held.push({ id: smObsId(c), reason: 'changed-without-new-date', was: price.get(smObsId(c)), now: c.price }); continue; }
+    const prev = latest.get(smIdentity(c) + '|' + c.source.toLowerCase());
+    if (prev && prev.published > c.published) continue;
+    if (prev && smFar(prev.price, c.price)) held.push({ id: smObsId(c), reason: 'jump', was: prev.price, now: c.price });
+    else if (candidates.some(o => o !== c && smIdentity(o) === smIdentity(c) && smFar(o.price, c.price))) held.push({ id: smObsId(c), reason: 'sources-disagree', now: c.price });
+    else fresh.push(c);
+  }
+  return { fresh, held };
+}
+function solarMarketSnapshot(sheetRows) {
+  const latest = new Map();
+  for (const r of sheetRows) {
+    const lim = SM_LIMITS[r.category]; if (!lim || !pxIsoDate(r.published) || !(r.price >= lim[1] && r.price <= lim[2])) continue;
+    const k = smIdentity(r) + '|' + r.source.toLowerCase(), had = latest.get(k);
+    if (!had || had.published < r.published) latest.set(k, r);
+  }
+  return [...latest.values()].sort((a, b) => smObsId(a) < smObsId(b) ? -1 : 1)
+    .map(r => ({ category: r.category, model: r.model, spec: r.spec, unit: r.unit, price: r.price, city: r.city, source: r.source, url: r.url, published: r.published }));
+}
+async function solarMarketSheet(env, fetchFn, body) {
+  const res = await fetchFn(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(Object.assign({ secret: env.FUEL_API_SECRET }, body)), signal: AbortSignal.timeout(30000) });
+  const j = await res.json();
+  if (!j || !j.ok || j.action !== body.action) throw new Error(String((j && j.error) || 'unexpected Sheet reply').slice(0, 120));
+  return j;
+}
+async function refreshSolarMarket(env, opts) {
+  const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now(), feeds = solarMarketFeeds(env);
+  if (!feeds.length || !env.APPS_SCRIPT_URL || !env.FUEL_API_SECRET) return { skipped: 'not-configured' };
+  const status = JSON.parse((await env.LICENSE_KV.get('solar_market_status')) || '{}');
+  if (status.lastAttempt && (status.error ? nowMs - status.lastAttempt < SM_RETRY_MS : smPktDay(status.lastAttempt) === smPktDay(nowMs))) return { skipped: 'throttled' };
+  status.lastAttempt = nowMs; status.error = null; status.held = []; status.sources = {};
+  const candidates = [];
+  for (const f of feeds) {
+    let p;
+    try {
+      const res = await fetchFn(f.url, { headers: { 'User-Agent': BRENT_FETCH_UA }, signal: AbortSignal.timeout(10000) });
+      const body = res.ok ? await res.text() : null;
+      p = body === null ? { error: 'HTTP ' + res.status } : body.length > 500000 ? { error: 'feed too large' } : solarMarketParse(JSON.parse(body), f, nowMs);
+    } catch (e) { p = { error: String(e && e.message || e).slice(0, 100) }; }
+    status.sources[f.name] = p.error || (p.rows.length + ' rows, published ' + p.rows[0].published);
+    if (p.rows) candidates.push(...p.rows);
+  }
+  try {
+    if (!candidates.length) throw new Error('no source available');
+    const read = async () => (await solarMarketSheet(env, fetchFn, { action: 'solar-market-read' })).rows;
+    const pick = solarMarketSelect(candidates, await read());
+    status.held = pick.held.slice(0, 30);
+    const fetchedAt = new Date(nowMs).toISOString();
+    for (let i = 0; i < pick.fresh.length; i += 100) await solarMarketSheet(env, fetchFn, { action: 'solar-market-upsert', rows: pick.fresh.slice(i, i + 100).map(r => Object.assign({ fetchedAt }, r)) });
+    const back = await read(), confirmed = new Map(back.map(r => [smObsId(r), r.price]));
+    if (pick.fresh.some(r => Math.abs(confirmed.get(smObsId(r)) - r.price) >= 0.005 || !confirmed.has(smObsId(r)))) throw new Error('read-back did not confirm every row');
+    const next = JSON.stringify(solarMarketSnapshot(back));
+    if (next !== await env.LICENSE_KV.get('solar_market')) await env.LICENSE_KV.put('solar_market', next);
+    status.lastSuccess = nowMs;
+  } catch (e) { status.error = String(e && e.message || e).slice(0, 150); console.error('[solar-market]', status.error); }
+  await env.LICENSE_KV.put('solar_market_status', JSON.stringify(status));
+  return { ok: !status.error, held: status.held.length };
+}
+function solarMarketPayload(rows, nowMs) {
+  const groups = new Map();
+  for (const r of rows) { const k = smIdentity(r); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
+  const items = [...groups.values()].map(all => {
+    const fresh = all.filter(r => smAge(r.published, nowMs) <= SM_STALE_DAYS), use = fresh.length ? fresh : all;
+    return { category: use[0].category, model: use[0].model, spec: use[0].spec, unit: use[0].unit, city: use[0].city,
+      min: Math.min(...use.map(r => r.price)), max: Math.max(...use.map(r => r.price)), updated: use.map(r => r.published).sort().pop(), stale: !fresh.length,
+      sources: use.map(r => ({ name: r.source, url: r.url, published: r.published })) };
+  });
+  return { ok: true, items };
 }
 // ==== PRICE_EXT END ====
 

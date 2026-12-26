@@ -1,4 +1,4 @@
-import { loadBlock, FakeKV, t, summary } from './harness.mjs';
+import { loadBlock, FakeKV, t, summary , fakeSheet } from './harness.mjs';
 const X = loadBlock();
 const NOW = Date.parse('2026-12-15T10:00:00Z');
 const csv = h => h + '\n2026-12-08,74.10\n2026-12-09,.\n2026-12-10,73.55\n2026-12-11,73.55\n2026-12-12,\n';
@@ -37,7 +37,7 @@ function net(map, calls) { return async (u, o) => { calls.push({ u: String(u).re
   for (const [k, f] of Object.entries(map)) if (String(u).startsWith(k)) return f(u, o);
   throw new Error('unexpected url ' + u); }; }
 const ok = (body, json) => ({ ok: true, status: 200, json: async () => json ?? JSON.parse(body), text: async () => body });
-const sheetOK = (u, o) => ok('', { ok: true, results: JSON.parse(o.body).rows.map(r => ({ date: r.date, status: 'inserted' })) });
+const sheetOK = fakeSheet();
 { // EIA valid
   const kv = new FakeKV(), calls = [], env = { LICENSE_KV: kv, EIA_API_KEY: 'SECRETKEY123', APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs' };
   const f = net({ 'https://api.eia.gov': () => ok('', eia), 'https://script.test': sheetOK }, calls);
@@ -107,9 +107,9 @@ const mkRec = (i, extra = {}) => ({ date: new Date(Date.UTC(2025, 0, 1 + i)).toI
 { // >100 pending records -> batches <=100, per-row marking
   const kv = new FakeKV(), env = { LICENSE_KV: kv, APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs' };
   const recs = Array.from({ length: 250 }, (_, i) => mkRec(i)); await kv.put('brent_history', JSON.stringify(recs.slice().reverse()));
-  const sizes = [];
+  const sizes = []; const held = new Map();
   const f = async (u, o) => { u = String(u);
-    if (u.startsWith('https://script.test')) { const rows = JSON.parse(o.body).rows; sizes.push(rows.length);
+    if (u.startsWith('https://script.test')) { if (o.body.includes('brent-read')) return ok('', { ok: true, action: 'brent-read', rows: [...held.values()] }); const rows = JSON.parse(o.body).rows; sizes.push(rows.length); for (const x of rows) if (![recs[5].date, recs[120].date, recs[7].date].includes(x.date)) held.set(x.date, x);
       return ok('', { ok: true, results: rows.map(r => ({ date: r.date, status: r.date === recs[5].date ? 'conflict' : r.date === recs[120].date ? 'verify-failed' : r.date === recs[130].date ? 'unchanged' : r.date === recs[7].date ? undefined : 'inserted' }))
         .filter(x => x.status !== undefined) }); }
     return { ok: false, status: 503 }; };      // FRED down: Sheet sync still runs for old pending rows
@@ -124,7 +124,7 @@ const mkRec = (i, extra = {}) => ({ date: new Date(Date.UTC(2025, 0, 1 + i)).toI
   const st = JSON.parse(kv.m.get('brent_status'));
   t('conflicts listed in status for investigation', st.sheetConflicts.length === 1 && st.sheetConflicts[0].date === recs[5].date && !!st.sheetError);
   sizes.length = 0; const calls2 = [];
-  const f2 = async (u, o) => { u = String(u); if (u.startsWith('https://script.test')) { const rows = JSON.parse(o.body).rows; calls2.push(rows.map(x => x.date)); return ok('', { ok: true, results: rows.map(x => ({ date: x.date, status: 'inserted' })) }); } return { ok: false, status: 503 }; };
+  const f2 = async (u, o) => { u = String(u); if (u.startsWith('https://script.test')) { if (o.body.includes('brent-read')) return ok('', { ok: false, error: 'read off' }); const rows = JSON.parse(o.body).rows; calls2.push(rows.map(x => x.date)); return ok('', { ok: true, results: rows.map(x => ({ date: x.date, status: 'inserted' })) }); } return { ok: false, status: 503 }; };
   await X.refreshBrent(env, { fetchFn: f2, nowMs: NOW + 1000, force: true });
   const flat = calls2.flat();
   t('retry sends only failed rows; conflict row NOT re-sent', flat.length === 2 && !flat.includes(recs[5].date) && flat.includes(recs[120].date) && flat.includes(recs[7].date));
@@ -133,7 +133,7 @@ const mkRec = (i, extra = {}) => ({ date: new Date(Date.UTC(2025, 0, 1 + i)).toI
 { // batch HTTP-level failure stops later batches; nothing marked synced
   const kv = new FakeKV(), env = { LICENSE_KV: kv, APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs' };
   await kv.put('brent_history', JSON.stringify(Array.from({ length: 150 }, (_, i) => mkRec(i)).reverse())); let n = 0;
-  const f = async (u) => { if (String(u).startsWith('https://script.test')) { n++; return ok('', { ok: false, error: 'busy' }); } return { ok: false, status: 503 }; };
+  const f = async (u, o) => { if (String(u).startsWith('https://script.test')) { if (o.body.includes('brent-read')) return ok('', { ok: false, error: 'busy' }); n++; return ok('', { ok: false, error: 'busy' }); } return { ok: false, status: 503 }; };
   await X.refreshBrent(env, { fetchFn: f, nowMs: NOW, force: true });
   t('failed batch: stops after first call, no row marked synced', n === 1 && JSON.parse(kv.m.get('brent_history')).every(x => !x.sheetSynced));
 }

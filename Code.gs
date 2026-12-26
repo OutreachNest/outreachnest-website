@@ -350,6 +350,9 @@ function doPost(e) {
 
     // ── Route Brent / LPG-consumer actions (own tabs; never touch the "Fuel Prices" tab) ──
     if (body.action === 'brent-upsert')        { return handleBrentUpsert_(body, true); }
+    if (body.action === 'brent-read')          { return handleBrentRead_(body, true); }
+    if (body.action === 'solar-market-upsert') { return handleSolarMarketUpsert_(body); }
+    if (body.action === 'solar-market-read')   { return handleSolarMarketRead_(); }
     if (body.action === 'lpg-consumer-upsert') { return handleLpgConsumerUpsert_(body, true); }
 
     // ── Fuel: delete ──────────────────────────────────────────────
@@ -1388,7 +1391,27 @@ function handleBrentUpsertLocked_(body) {
     existing[d] = p;
     results.push({ date: d, status: 'inserted' });
   });
+  if (sh.getLastRow() > 2) sh.getRange(2, 1, sh.getLastRow() - 1, BRENT_HEADERS.length).sort({ column: 1, ascending: false });   // newest date on top
   return jsonOut_({ ok: true, results: results });
+}
+
+/** Read-only: returns the "Brent" tab rows so the Worker publishes only what the Sheet really holds. Never creates or writes. */
+function handleBrentRead_(body, lockHeld) {
+  return withScriptLock_(lockHeld, function () {
+    var sh = SpreadsheetApp.openById(SHEET_ID).getSheetByName(BRENT_TAB_NAME);
+    if (!sh || sh.getLastRow() < 1) return jsonOut_({ ok: false, error: 'Brent tab not found or empty' });
+    var head = sh.getRange(1, 1, 1, BRENT_HEADERS.length).getValues()[0];
+    for (var h = 0; h < BRENT_HEADERS.length; h++) {
+      if (String(head[h] || '').trim() !== BRENT_HEADERS[h]) return jsonOut_({ ok: false, error: 'Brent tab has unexpected headers' });
+    }
+    var last = sh.getLastRow();
+    var data = last >= 2 ? sh.getRange(2, 1, last - 1, 6).getValues() : [];
+    var rows = data.map(function (v) {
+      return { date: cellIso_(v[0]), price: parseFloat(v[1]), source: String(v[3] || ''), series: String(v[4] || ''),
+               fetchedAt: v[5] instanceof Date ? v[5].toISOString() : String(v[5] || '') };
+    });
+    return jsonOut_({ ok: true, action: 'brent-read', rows: rows });
+  });
 }
 
 /** body.record = validated record from the Worker. One row per effective date; never overwritten. */
@@ -1421,3 +1444,47 @@ function handleLpgConsumerUpsertLocked_(body) {
     return jsonOut_({ ok: false, error: 'Write verification failed.' });
   return jsonOut_({ ok: true, status: 'inserted', sheetRow: row });
 }
+
+// ==== SOLAR_MARKET BEGIN — append-only "Solar Market" tab (never touches Fuel, Brent or "Solar Prices") ====
+var SM_TAB = 'Solar Market';
+var SM_HEAD = ['Category','Model','Spec','Unit','Price','City','Available','Source','URL','Published','FetchedAt'];
+var SM_KEYS = ['category','model','spec','unit','price','city','available','source','url','published','fetchedAt'];
+function smSheet_() {
+  var ss = SpreadsheetApp.openById(SHEET_ID), sh = ss.getSheetByName(SM_TAB);
+  if (!sh) { sh = ss.insertSheet(SM_TAB); sh.getRange(1, 1, 1, SM_HEAD.length).setValues([SM_HEAD]); sh.setFrozenRows(1); }
+  if (sh.getRange(1, 1, 1, SM_HEAD.length).getValues()[0].join('|') !== SM_HEAD.join('|')) throw new Error('Solar Market tab has unexpected headers');
+  return sh;
+}
+function smRows_(sh) {
+  var n = sh.getLastRow() - 1;
+  if (n < 1) return [];
+  return sh.getRange(2, 1, n, SM_KEYS.length).getValues().map(function(v) {
+    var r = {}; SM_KEYS.forEach(function(k, i) { r[k] = k === 'price' ? Number(v[i]) : String(v[i]); }); return r;
+  });
+}
+function smId_(r) { return [r.category, r.model, r.spec, r.unit, r.city, r.source, r.published].join('|').toLowerCase(); }
+function handleSolarMarketUpsert_(body) {
+  try {
+    var rows = body.rows;
+    if (!Array.isArray(rows) || !rows.length || rows.length > 100) throw new Error('rows must hold 1-100 items');
+    var sh = smSheet_(), have = {}, add = [], results = [];
+    smRows_(sh).forEach(function(r) { have[smId_(r)] = r.price; });
+    rows.forEach(function(r) {
+      var values = SM_KEYS.map(function(k) { return k === 'price' ? Number(r[k]) : String(r[k] == null ? '' : r[k]).substring(0, 300); });
+      var bad = !(Number(r.price) > 0) || !/^\d{4}-\d{2}-\d{2}$/.test(String(r.published)) || values.some(function(v) { return typeof v === 'string' && /^[=+\-@]/.test(v); });
+      var id = smId_(r), status = bad ? 'invalid' : have[id] === undefined ? 'inserted' : have[id] === Number(r.price) ? 'unchanged' : 'conflict';
+      if (status === 'inserted') { add.push(values); have[id] = Number(r.price); }
+      results.push({ status: status });
+    });
+    if (add.length) {
+      var range = sh.getRange(sh.getLastRow() + 1, 1, add.length, SM_KEYS.length);
+      range.setNumberFormat('@'); range.setValues(add); SpreadsheetApp.flush();
+    }
+    return jsonOut_({ ok: true, action: 'solar-market-upsert', results: results });
+  } catch (err) { return jsonOut_({ ok: false, error: err.message }); }
+}
+function handleSolarMarketRead_() {
+  try { return jsonOut_({ ok: true, action: 'solar-market-read', rows: smRows_(smSheet_()) }); }
+  catch (err) { return jsonOut_({ ok: false, error: err.message }); }
+}
+// ==== SOLAR_MARKET END ====

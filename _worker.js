@@ -3016,13 +3016,21 @@ const __siteWorker = {
     }
 
     // ── PRICE_EXT routes: /api/brent, /api/lpg-consumer (GET, same-origin) and /api/lpg-consumer-update (admin POST) ──
+    // ── SOLAR_MARKET route: Sheet-confirmed market price range (GET, same-origin, one KV read, edge-cacheable) ──
+    if (url.pathname === "/api/solar-market" && request.method === "GET") {
+      if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
+      try { return pxJson(solarMarketPayload(JSON.parse((await env.LICENSE_KV.get('solar_market')) || '[]'), Date.now())); }
+      catch (e) { return pxJson({ ok: false, error: 'read failed' }, 500); }
+    }
     if ((url.pathname === "/api/brent" || url.pathname === "/api/lpg-consumer") && request.method === "GET") {
       if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
       try {
         if (url.pathname === "/api/brent") {
-          const hist = JSON.parse((await env.LICENSE_KV.get('brent_history')) || '[]');
+          // Only Sheet-confirmed rows. Before the first read-back, fall back to rows the Sheet already acknowledged.
+          let rows = JSON.parse((await env.LICENSE_KV.get('brent_public')) || 'null');
+          if (!rows) rows = JSON.parse((await env.LICENSE_KV.get('brent_history')) || '[]').filter(h => h.sheetSynced === true);
           const st = JSON.parse((await env.LICENSE_KV.get('brent_status')) || '{}');
-          return pxJson(brentApiPayload(hist, st, Date.now()));
+          return pxJson(brentApiPayload(rows, st, Date.now()));
         }
         const hist = JSON.parse((await env.LICENSE_KV.get('lpg_consumer_history')) || '[]');
         const lpgCur = hist[0] && typeof hist[0].effective === 'string' && hist[0].effective >= LPG_CONSUMER_POLICY.since;
@@ -4163,6 +4171,8 @@ const __siteWorker = {
     ctx.waitUntil(fetchAndSaveSolarPrices(env));
     // Brent crude (USD/bbl): independent of the fuel pipeline; failures are logged and never affect fuel.
     ctx.waitUntil(refreshBrent(env).catch(e => console.error('[brent] cron error:', e && e.message)));
+    // Solar market price range: once a day, only from permitted feeds; no-op until SOLAR_MARKET_FEEDS is set.
+    ctx.waitUntil(refreshSolarMarket(env).catch(e => console.error('[solar-market] cron error:', e && e.message)));
     // Observed solar irradiation (NASA POWER, no key): independent of every other pipeline; failures only log.
     ctx.waitUntil(refreshSolarIrr(env).catch(e => console.error('[solar-irr] cron error:', e && e.message)));
     // PSX KSE-100 session store (final results of each trading day) — independent of every other pipeline.
@@ -4187,6 +4197,10 @@ const BRENT_RETRY_AFTER_MAX_MS = 5000;               // a longer server "Retry-A
 const BRENT_FRED_LOOKBACK_DAYS = 60;                 // FRED request window (~40 trading days; only the 30 newest rows are used)
 const BRENT_FETCH_UA = 'OutreachNest-Market/1.0 (getoutreachnest.com)';
 const BRENT_HISTORY_MAX = 800;
+// Last-resort source, used only when both EIA and FRED fail: the DataHub open-data copy of the EIA daily series.
+const BRENT_MIRROR_URL = 'https://raw.githubusercontent.com/datasets/oil-prices/main/data/brent-daily.csv';
+const BRENT_MIRROR_MAX_AGE_DAYS = 14;                // an older mirror is treated as a failed source, never as a successful refresh
+const BRENT_MIRROR_TAIL_CHARS = 2000;                // the file runs from 1987; only the newest rows (about 100) are parsed
 const LPG_CONSUMER_KG_MIN = 50, LPG_CONSUMER_KG_MAX = 1000;
 // Policy CLAIM (NOT independently verified): press reports say OGRA stopped notifying a maximum LPG consumer price from 1 Dec 2026 and announces only the producer price.
 // The original OGRA notification PDFs could not be machine-read, so verified:false and consumerPriceNotified:null (unknown). Never presented as a confirmed fact; flip to true only after the original document is checked.
@@ -4280,6 +4294,21 @@ function mergeBrentHistory(history, rows, meta) {
   out.sort((a, b) => (a.date < b.date ? 1 : -1));
   return { history: out.slice(0, BRENT_HISTORY_MAX), added, unchanged, conflicts };
 }
+// Mirror CSV "Date,Price", oldest first. Only the tail is parsed (Worker CPU limit).
+function parseBrentMirrorCsv(text) {
+  const s = String(text || '');
+  if (!/^\uFEFF?Date,Price\s*\r?\n/.test(s)) return { ok: false, error: 'unexpected mirror CSV header', rows: [] };
+  let lines = s.slice(-BRENT_MIRROR_TAIL_CHARS).split(/\r?\n/);
+  if (s.length > BRENT_MIRROR_TAIL_CHARS) lines = lines.slice(1);   // first line of the tail may be cut in half
+  const rows = [];
+  for (const line of lines) {
+    const [d, v] = line.trim().split(',');
+    const date = pxIsoDate(d), val = pxStrictNum(v);
+    if (!date || val === null) continue;
+    rows.push({ date, value: val });
+  }
+  return { ok: true, rows };
+}
 // Fetch (network injected for tests). Primary EIA API (needs EIA_API_KEY secret), fallback FRED public CSV.
 // A source counts as successful ONLY if it yields at least one VALID observation (numeric, in range, not future,
 // no conflicting duplicate). A response that parses but has no usable rows falls through to the next source.
@@ -4303,7 +4332,10 @@ async function brentGet(fetchFn, url, init, kind, sleepFn) {
     try {
       const r = await fetchFn(url, { ...init, signal: AbortSignal.timeout(BRENT_FETCH_TIMEOUT_MS) });
       if (!r.ok) {
-        trace.push('HTTP ' + r.status + ' (attempt ' + n + ')');
+        // api.data.gov style errors carry a short code (e.g. API_KEY_INVALID). Only that code is kept, never the body.
+        let code = '';
+        try { const j = await r.json(); const c = j && j.error && j.error.code; if (/^[A-Z_]{3,40}$/.test(c)) code = ' ' + c; } catch (_) {}
+        trace.push('HTTP ' + r.status + code + ' (attempt ' + n + ')');
         if (!brentIsTransientStatus(r.status)) throw new Error(trace.join('; '));
         transient = true; delay = brentRetryDelayMs(r);
       } else {
@@ -4333,9 +4365,10 @@ async function fetchBrentRows(env, fetchFn, nowMs, sleepFn) {
     if (!v.good.length) throw new Error(label + ' returned no valid observations (' + parsed.rows.length + ' parsed, ' + v.rejected.length + ' rejected)');
     return v;
   };
-  if (env.EIA_API_KEY) {
+  const eiaKey = String(env.EIA_API_KEY || '').trim();   // a pasted secret with a trailing newline is rejected upstream
+  if (eiaKey) {
     try {
-      const u = 'https://api.eia.gov/v2/petroleum/pri/spt/data/?api_key=' + encodeURIComponent(env.EIA_API_KEY) +
+      const u = 'https://api.eia.gov/v2/petroleum/pri/spt/data/?api_key=' + encodeURIComponent(eiaKey) +
         '&frequency=daily&data[0]=value&facets[series][]=RBRTE&sort[0][column]=period&sort[0][direction]=desc&length=30';
       const body = await brentGet(fetchFn, u, { headers: { 'Accept': 'application/json', 'User-Agent': BRENT_FETCH_UA } }, 'json', sleep);
       const v = usable(parseEiaBrentJson(body), 'EIA');
@@ -4348,9 +4381,39 @@ async function fetchBrentRows(env, fetchFn, nowMs, sleepFn) {
     const v = usable(parseFredBrentCsv(body), 'FRED');
     return { ok: true, source: 'FRED / U.S. EIA (DCOILBRENTEU) Europe Brent spot', series: 'DCOILBRENTEU', rows: v.good.slice(0, 30), rejected: v.rejected, attempts };
   } catch (e) { attempts.push('FRED: ' + brentRedact(e && e.message || e)); }
+  try {
+    const body = await brentGet(fetchFn, BRENT_MIRROR_URL, { headers: { 'Accept': 'text/csv, text/plain;q=0.9, */*;q=0.5', 'User-Agent': BRENT_FETCH_UA } }, 'text', sleep);
+    const v = usable(parseBrentMirrorCsv(body), 'DataHub mirror');
+    const age = brentFreshness(v.good[0].date, now).ageDays;
+    if (age > BRENT_MIRROR_MAX_AGE_DAYS) throw new Error('mirror is out of date (newest ' + v.good[0].date + ')');
+    return { ok: true, source: 'DataHub open-data mirror of U.S. EIA Europe Brent spot', series: 'RBRTE', rows: v.good.slice(0, 30), rejected: v.rejected, attempts };
+  } catch (e) { attempts.push('DataHub mirror: ' + brentRedact(e && e.message || e)); }
   return { ok: false, error: 'all Brent sources failed', attempts };
 }
 const BRENT_SHEET_BATCH = 100;   // Apps Script brent-upsert accepts at most 100 rows per call
+// ── Sheet-first publication: the public API serves only what was READ BACK from the "Brent" tab (KV 'brent_public' is a cache of the Sheet). ──
+function brentSheetRows(rows) {
+  const byDate = new Map(), ambiguous = new Set();
+  for (const r of (Array.isArray(rows) ? rows : [])) {
+    const date = String((r && r.date) || ''), price = Number(r && r.price);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !isFinite(price) || price < 10 || price > 300) continue;
+    const prev = byDate.get(date);
+    if (prev && Math.abs(prev.price - price) >= 0.005) { ambiguous.add(date); continue; }
+    if (!prev) byDate.set(date, { date, price, unit: 'USD/bbl', source: String(r.source || ''), series: String(r.series || ''), fetchedAt: String(r.fetchedAt || '') });
+  }
+  for (const d of ambiguous) byDate.delete(d);   // two different prices for one date: publish neither, never guess
+  return [...byDate.values()].sort((a, b) => (a.date < b.date ? 1 : -1)).slice(0, 800);
+}
+async function brentSheetReadBack(env, fetchFn) {
+  try {
+    const r = await fetchFn(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secret: env.FUEL_API_SECRET, action: 'brent-read' }), signal: AbortSignal.timeout(30000) });
+    const j = await r.json();
+    if (!j || !j.ok || j.action !== 'brent-read' || !Array.isArray(j.rows)) return { err: String((j && j.error) || 'unexpected brent-read reply').slice(0, 160) };
+    const rows = brentSheetRows(j.rows);
+    return rows.length ? { rows } : { err: 'Brent tab returned no valid rows' };
+  } catch (e) { return { err: String((e && e.message) || e).slice(0, 160) }; }
+}
 // Cron entry. Never writes a price it did not fetch; on failure keeps stored data and records the error.
 async function refreshBrent(env, opts) {
   const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now();
@@ -4358,9 +4421,9 @@ async function refreshBrent(env, opts) {
   const status = JSON.parse((await kv.get('brent_status')) || '{}');
   let history = JSON.parse((await kv.get('brent_history')) || '[]');
   // Records the Sheet reported as conflict/invalid are preserved for investigation and NOT re-sent every run.
-  const syncable = () => history.filter(h => !h.sheetSynced && h.sheetState !== 'conflict' && h.sheetState !== 'invalid');
+  const syncable = () => history.filter(h => !h.sheetSynced && !['conflict', 'invalid', 'removed'].includes(h.sheetState));
   // Healthy -> at most one attempt per 6h. After a failure -> retry on the next hourly cron (never wait 6h for a recovered source).
-  const minGap = status.error ? BRENT_RETRY_AFTER_FAILURE_MS : BRENT_THROTTLE_MS;
+  const minGap = (status.error || status.readBackFailed) ? BRENT_RETRY_AFTER_FAILURE_MS : BRENT_THROTTLE_MS;
   if (!o.force && status.lastAttempt && nowMs - status.lastAttempt < minGap && !syncable().length) return { skipped: 'throttled' };
   const fetchedAt = new Date(nowMs).toISOString();
   const res = await fetchBrentRows(env, fetchFn, nowMs, o.sleepFn);
@@ -4393,17 +4456,34 @@ async function refreshBrent(env, opts) {
         const byDate = new Map((j.results || []).map(x => [x.date, x.status]));
         for (const h of batch) {
           const s = byDate.get(h.date);
-          if (s === 'inserted' || s === 'unchanged') { h.sheetSynced = true; delete h.sheetState; }
+          if (s === 'inserted' || s === 'unchanged') delete h.sheetState;   // confirmed only by the read-back below
           else if (s === 'conflict' || s === 'invalid') h.sheetState = s;
           else { h.sheetState = 'failed'; failed++; }
         }
       } catch (e) { status.sheetError = String(e && e.message || e).slice(0, 200); break; }
     }
-    const held = history.filter(h => !h.sheetSynced && (h.sheetState === 'conflict' || h.sheetState === 'invalid'));
-    status.sheetConflicts = held.slice(0, 50).map(h => ({ date: h.date, price: h.price, state: h.sheetState }));
-    if (!status.sheetError) status.sheetError = (held.length || failed) ? (held.length + ' conflict/invalid, ' + failed + ' failed (kept, not marked synced)') : null;
+    if (failed && !status.sheetError) status.sheetError = failed + ' row(s) not written (kept, will retry)';
   } else if (toSync.length) status.sheetError = 'APPS_SCRIPT_URL/FUEL_API_SECRET not configured';
-  else status.sheetError = status.sheetConflicts && status.sheetConflicts.length ? status.sheetError : null;
+  // Read the Sheet back. Only this may confirm a row or change the public data.
+  if (env.APPS_SCRIPT_URL && env.FUEL_API_SECRET) {
+    const rb = await brentSheetReadBack(env, fetchFn);
+    status.readBackFailed = !!rb.err;
+    if (rb.err) status.sheetError = ('Sheet read-back failed: ' + rb.err).slice(0, 200);   // last Sheet-confirmed data stays public
+    else {
+      const sheet = new Map(rb.rows.map(r => [r.date, r]));
+      for (const h of history) {
+        const r = sheet.get(h.date);
+        if (r && Math.abs(r.price - h.price) < 0.005 && r.source === String(h.source || '').substring(0, 120)) { h.sheetSynced = true; delete h.sheetState; }
+        else if (r) { h.sheetSynced = false; h.sheetState = 'conflict'; }      // Sheet value wins publicly; nothing is overwritten
+        else if (h.sheetSynced) { h.sheetSynced = false; h.sheetState = 'removed'; }   // deleted in the Sheet: not re-inserted
+      }
+      const held = history.filter(h => !h.sheetSynced);
+      status.sheetConflicts = held.filter(h => ['conflict', 'invalid', 'removed'].includes(h.sheetState)).slice(0, 50).map(h => ({ date: h.date, price: h.price, state: h.sheetState }));
+      status.sheetError = held.length ? held.length + ' row(s) not confirmed in the Sheet' : null;
+      if (!held.length) status.sheetConfirmedAt = nowMs;
+      await kv.put('brent_public', JSON.stringify(rb.rows), { expirationTtl: 86400 * 800 });
+    }
+  }
   await kv.put('brent_history', JSON.stringify(history), { expirationTtl: 86400 * 800 });
   await kv.put('brent_status', JSON.stringify(status), { expirationTtl: 86400 * 800 });
   return { ok: !!(res.ok && res.rows.length), added: merged.added.length, unchanged: merged.unchanged.length, conflicts: merged.conflicts.length, rejected, error: res.ok ? null : res.error };
@@ -4425,7 +4505,7 @@ function brentApiPayload(history, status, nowMs) {
                        fetchedAt: latest.fetchedAt, ageDays: fr.ageDays, stale: fr.stale } : null,
     history: (history || []).slice(0, 30).map(h => ({ marketDate: h.date, price: h.price, unit: 'USD/bbl', source: h.source })),
     // Public status is deliberately generic: source/Apps Script error text and per-source diagnostics stay in protected KV (brent_status).
-    status: { lastSuccess: status.lastSuccess || null, lastAttempt: status.lastAttempt || null,
+    status: { lastSuccess: status.sheetConfirmedAt || (status.sheetError ? null : status.lastSuccess) || null, lastAttempt: status.lastAttempt || null,
               sourceError: status.error ? 'source temporarily unavailable' : null, sheetError: status.sheetError ? 'archive sync pending' : null }
   };
 }
@@ -4468,6 +4548,119 @@ function mergeLpgConsumerHistory(history, rec) {
     : { status: 'conflict', history: h, stored: ex.pricePerKg };
   h.push(rec); h.sort((a, b) => (a.effective < b.effective ? 1 : -1));
   return { status: 'inserted', history: h.slice(0, 240) };
+}
+// ── Solar market price range (automatic). Collects ONLY from feeds that have given permission; with none configured it does nothing.
+// SOLAR_MARKET_FEEDS = [{"name":"…","url":"https://…","permission":"who allowed it, when"}]  Feed JSON: {"published":"YYYY-MM-DD","items":[{category,model,spec,unit,price,city?,available?}]}
+// Flow: feeds -> validation -> Google Sheet append -> read-back -> KV snapshot (written only when it changed) -> /api/solar-market.
+const SM_LIMITS = { panel: ['PKR/W', 15, 150], inverter: ['PKR/unit', 20000, 3000000], battery: ['PKR/unit', 10000, 3000000] };
+const SM_STALE_DAYS = 14, SM_MAX_JUMP = 0.25, SM_MAX_ITEMS = 300, SM_RETRY_MS = 6 * 3600 * 1000 - 600000;
+const smPktDay = ms => new Date(ms + 5 * 3600000).toISOString().slice(0, 10);
+const smText = (v, max) => { const s = String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, max); return /^[=+\-@]/.test(s) ? '' : s; };
+const smIdentity = r => [r.category, r.model, r.spec, r.unit, r.city].join('|').toLowerCase();
+const smObsId = r => [smIdentity(r), r.source.toLowerCase(), r.published].join('|');
+const smFar = (a, b) => Math.abs(a - b) / Math.min(a, b) > SM_MAX_JUMP;
+const smAge = (day, nowMs) => Math.round((Date.parse(smPktDay(nowMs)) - Date.parse(day)) / 86400000);
+
+function solarMarketFeeds(env) {
+  let list; try { list = JSON.parse(env.SOLAR_MARKET_FEEDS || '[]'); } catch (e) { return []; }
+  return (Array.isArray(list) ? list : []).filter(f => f && smText(f.name, 60) && /^https:\/\//.test(f.url || '') && smText(f.permission, 200)).slice(0, 6);
+}
+function solarMarketParse(json, feed, nowMs) {
+  const published = pxIsoDate(json && json.published) ? json.published : null;
+  if (!published) return { error: 'missing publication date' };
+  const age = smAge(published, nowMs);
+  if (age < 0) return { error: 'future publication date' };
+  if (age > SM_STALE_DAYS) return { error: 'stale source (' + published + ')' };
+  const seen = new Map(), conflicted = new Set();
+  for (const it of (Array.isArray(json.items) ? json.items : []).slice(0, SM_MAX_ITEMS)) {
+    const lim = it && Object.prototype.hasOwnProperty.call(SM_LIMITS, it.category) ? SM_LIMITS[it.category] : null;
+    const price = it ? Number(it.price) : NaN, model = it ? smText(it.model, 80) : '';
+    if (!lim || !model || it.unit !== lim[0] || !(price >= lim[1] && price <= lim[2])) continue;
+    const r = { category: it.category, model, spec: smText(it.spec, 80), unit: lim[0], price: Math.round(price * 100) / 100, city: smText(it.city, 40),
+      available: it.available === false ? 'no' : it.available === true ? 'yes' : '', source: smText(feed.name, 60), url: String(feed.url).slice(0, 300), published };
+    const key = smIdentity(r), had = seen.get(key);
+    if (had && had.price !== r.price) conflicted.add(key);
+    seen.set(key, r);
+  }
+  conflicted.forEach(k => seen.delete(k));
+  return seen.size ? { rows: [...seen.values()] } : { error: 'no valid prices' };
+}
+// New observations only (an unchanged publication date is never a new observation); implausible jumps and disagreeing sources are held back.
+function solarMarketSelect(candidates, sheetRows) {
+  const known = new Set(sheetRows.map(smObsId)), latest = new Map();
+  for (const r of sheetRows) { const k = smIdentity(r) + '|' + r.source.toLowerCase(), had = latest.get(k); if (!had || had.published < r.published) latest.set(k, r); }
+  const held = [], fresh = [];
+  const price = new Map(sheetRows.map(r => [smObsId(r), r.price]));
+  for (const c of candidates) {
+    if (known.has(smObsId(c))) { if (Math.abs(price.get(smObsId(c)) - c.price) >= 0.005) held.push({ id: smObsId(c), reason: 'changed-without-new-date', was: price.get(smObsId(c)), now: c.price }); continue; }
+    const prev = latest.get(smIdentity(c) + '|' + c.source.toLowerCase());
+    if (prev && prev.published > c.published) continue;
+    if (prev && smFar(prev.price, c.price)) held.push({ id: smObsId(c), reason: 'jump', was: prev.price, now: c.price });
+    else if (candidates.some(o => o !== c && smIdentity(o) === smIdentity(c) && smFar(o.price, c.price))) held.push({ id: smObsId(c), reason: 'sources-disagree', now: c.price });
+    else fresh.push(c);
+  }
+  return { fresh, held };
+}
+function solarMarketSnapshot(sheetRows) {
+  const latest = new Map();
+  for (const r of sheetRows) {
+    const lim = SM_LIMITS[r.category]; if (!lim || !pxIsoDate(r.published) || !(r.price >= lim[1] && r.price <= lim[2])) continue;
+    const k = smIdentity(r) + '|' + r.source.toLowerCase(), had = latest.get(k);
+    if (!had || had.published < r.published) latest.set(k, r);
+  }
+  return [...latest.values()].sort((a, b) => smObsId(a) < smObsId(b) ? -1 : 1)
+    .map(r => ({ category: r.category, model: r.model, spec: r.spec, unit: r.unit, price: r.price, city: r.city, source: r.source, url: r.url, published: r.published }));
+}
+async function solarMarketSheet(env, fetchFn, body) {
+  const res = await fetchFn(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(Object.assign({ secret: env.FUEL_API_SECRET }, body)), signal: AbortSignal.timeout(30000) });
+  const j = await res.json();
+  if (!j || !j.ok || j.action !== body.action) throw new Error(String((j && j.error) || 'unexpected Sheet reply').slice(0, 120));
+  return j;
+}
+async function refreshSolarMarket(env, opts) {
+  const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now(), feeds = solarMarketFeeds(env);
+  if (!feeds.length || !env.APPS_SCRIPT_URL || !env.FUEL_API_SECRET) return { skipped: 'not-configured' };
+  const status = JSON.parse((await env.LICENSE_KV.get('solar_market_status')) || '{}');
+  if (status.lastAttempt && (status.error ? nowMs - status.lastAttempt < SM_RETRY_MS : smPktDay(status.lastAttempt) === smPktDay(nowMs))) return { skipped: 'throttled' };
+  status.lastAttempt = nowMs; status.error = null; status.held = []; status.sources = {};
+  const candidates = [];
+  for (const f of feeds) {
+    let p;
+    try {
+      const res = await fetchFn(f.url, { headers: { 'User-Agent': BRENT_FETCH_UA }, signal: AbortSignal.timeout(10000) });
+      const body = res.ok ? await res.text() : null;
+      p = body === null ? { error: 'HTTP ' + res.status } : body.length > 500000 ? { error: 'feed too large' } : solarMarketParse(JSON.parse(body), f, nowMs);
+    } catch (e) { p = { error: String(e && e.message || e).slice(0, 100) }; }
+    status.sources[f.name] = p.error || (p.rows.length + ' rows, published ' + p.rows[0].published);
+    if (p.rows) candidates.push(...p.rows);
+  }
+  try {
+    if (!candidates.length) throw new Error('no source available');
+    const read = async () => (await solarMarketSheet(env, fetchFn, { action: 'solar-market-read' })).rows;
+    const pick = solarMarketSelect(candidates, await read());
+    status.held = pick.held.slice(0, 30);
+    const fetchedAt = new Date(nowMs).toISOString();
+    for (let i = 0; i < pick.fresh.length; i += 100) await solarMarketSheet(env, fetchFn, { action: 'solar-market-upsert', rows: pick.fresh.slice(i, i + 100).map(r => Object.assign({ fetchedAt }, r)) });
+    const back = await read(), confirmed = new Map(back.map(r => [smObsId(r), r.price]));
+    if (pick.fresh.some(r => Math.abs(confirmed.get(smObsId(r)) - r.price) >= 0.005 || !confirmed.has(smObsId(r)))) throw new Error('read-back did not confirm every row');
+    const next = JSON.stringify(solarMarketSnapshot(back));
+    if (next !== await env.LICENSE_KV.get('solar_market')) await env.LICENSE_KV.put('solar_market', next);
+    status.lastSuccess = nowMs;
+  } catch (e) { status.error = String(e && e.message || e).slice(0, 150); console.error('[solar-market]', status.error); }
+  await env.LICENSE_KV.put('solar_market_status', JSON.stringify(status));
+  return { ok: !status.error, held: status.held.length };
+}
+function solarMarketPayload(rows, nowMs) {
+  const groups = new Map();
+  for (const r of rows) { const k = smIdentity(r); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
+  const items = [...groups.values()].map(all => {
+    const fresh = all.filter(r => smAge(r.published, nowMs) <= SM_STALE_DAYS), use = fresh.length ? fresh : all;
+    return { category: use[0].category, model: use[0].model, spec: use[0].spec, unit: use[0].unit, city: use[0].city,
+      min: Math.min(...use.map(r => r.price)), max: Math.max(...use.map(r => r.price)), updated: use.map(r => r.published).sort().pop(), stale: !fresh.length,
+      sources: use.map(r => ({ name: r.source, url: r.url, published: r.published })) };
+  });
+  return { ok: true, items };
 }
 // ==== PRICE_EXT END ====
 

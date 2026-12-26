@@ -525,6 +525,11 @@ footer a{color:#4a7a6a;text-decoration:none}
         <div class="se-title">☀️ Solar Equipment Price Board <a href="#" onclick="openSolarAdmin();return false;" title="Update solar prices" style="background:none;border:none;cursor:pointer;font-size:13px;color:var(--muted);padding:2px 6px;border-radius:6px;opacity:0.4;transition:.2s;text-decoration:none" onmouseover="this.style.opacity='1'" onmouseout="this.style.opacity='0.4'">✏️</a></div>
         <div class="se-note">Current = re-verified within 14 days · older prices are marked STALE · history is kept</div>
       </div>
+      <div id="sm-range"></div>
+      <a id="se-daily-link" href="https://solarpricepakistan.com.pk/" target="_blank" rel="noopener noreferrer nofollow" style="display:block;margin:12px 0;padding:14px 18px;border:1px solid var(--green);border-radius:12px;text-decoration:none">
+        <span style="display:block;color:var(--green);font-weight:700">See solar market rates &#8599;</span>
+        <span style="display:block;color:var(--muted);font-size:12px;margin-top:4px">Published by Solar Price Pakistan, an independent website. Indicative prices, so please confirm with your dealer before buying.</span>
+      </a>
       <div id="se-body"><div class="loading">Loading solar equipment prices…</div></div>
     </div>
   </div>
@@ -594,7 +599,7 @@ footer a{color:#4a7a6a;text-decoration:none}
     <div class="card" id="brent-card">
       <div class="card-title">🛢️ Brent Crude Oil <span class="badge-src">USD / bbl</span></div>
       <div id="brent-body"><div class="loading"></div></div>
-      <div class="source-line" id="brent-src">📡 Europe Brent Spot price from the U.S. EIA (via EIA or FRED), in US dollars per barrel. This is a daily <strong>spot</strong> price, not an ICE Brent futures quote, and a different market and unit from Pakistan fuel prices (Rs./litre). <strong>Market date</strong> is the trading day of the price; <strong>Last fetched</strong> is when this site last retrieved data. Published on trading days only; weekends and holidays show the last market date.</div>
+      <div class="source-line" id="brent-src">📡 Europe Brent Spot price from the U.S. EIA (via EIA or FRED; via the DataHub open-data mirror if both are unreachable), in US dollars per barrel. This is a daily <strong>spot</strong> price, not an ICE Brent futures quote, and a different market and unit from Pakistan fuel prices (Rs./litre). <strong>Market date</strong> is the trading day of the price; <strong>Last fetched</strong> is when this site last retrieved data. Published on trading days only; weekends and holidays show the last market date.</div>
     </div>
 
     <!-- Brent price history: historical EIA observations from the same /api/brent response (not a live price) -->
@@ -1928,7 +1933,11 @@ function renderSolarEquipment(){
   var legacy=seLegacy((typeof SOLAR!=='undefined'&&SOLAR&&SOLAR.allItems)?SOLAR.allItems:[],Date.now());
   var tab=_seTab;
   if(!tab||!board[tab]){tab='panels';for(var i=0;i<SE_CATS.length;i++){if(board[SE_CATS[i].k].length||legacy[SE_CATS[i].k].length){tab=SE_CATS[i].k;break;}}}
-  el.innerHTML=seStaleNote()+seHtml(board,tab,_seFailed,legacy);
+  // With nothing to list, show only the market-rates link instead of an empty board; an outage (stale copy) warning is never hidden.
+  var stale=seStaleNote();
+  var empty=!stale&&!_seFailed&&SE_CATS.every(function(c){return !board[c.k].length&&!legacy[c.k].length;});
+  var note=document.querySelector('#se-board .se-note');if(note)note.style.display=empty?'none':'';
+  el.innerHTML=empty?'':stale+seHtml(board,tab,_seFailed,legacy);
 }
 
 // ── Solar Prices (fetched from /api/solar — weekly updated via cron) ─────────
@@ -2989,7 +2998,7 @@ window.addEventListener('load', function(){
     for(var j=0;j<rows.length;j++){var prev=rows[j+1];rows[j].change=null;
       if(prev){var gap=dayDiff(prev.marketDate,rows[j].marketDate);
         if(gap>=1&&gap<=MAX_GAP_DAYS){var diff=rows[j].price-prev.price;rows[j].change={diff:diff,pct:diff/prev.price*100};}}}
-    return {state:'ok',rows:rows,latestStale:latestStale,ageDays:Math.floor((nowMs-Date.parse(rows[0].marketDate+'T00:00:00Z'))/86400000)};
+    return {state:'ok',rows:rows,latestStale:latestStale,refreshFailing:!!(d.status&&d.status.sourceError),ageDays:Math.floor((nowMs-Date.parse(rows[0].marketDate+'T00:00:00Z'))/86400000)};
   }
   var HIST_INIT=5,histShowAll=false;   // Fuel Price History pattern: newest N by default, toggle for the complete available history
   function renderHistory(box,v){
@@ -3028,7 +3037,7 @@ window.addEventListener('load', function(){
       var sc=el('div','',r.source||'—');sc.style.cssText='font-size:11px;color:var(--dim);padding-top:2px';
       row.appendChild(dc);row.appendChild(pc);row.appendChild(mv);row.appendChild(sc);wrap.appendChild(row);});
     box.appendChild(wrap);
-    if(v.latestStale){var n=el('div','','⚠ Stale: the newest observation is '+v.ageDays+' days old and the source has not published a newer one.');n.style.cssText='font-size:11px;color:'+amber+';margin-top:8px';box.appendChild(n);}
+    if(v.latestStale){var n=el('div','','⚠ Stale: the newest observation is '+v.ageDays+' days old'+(v.refreshFailing?'. The most recent refresh attempt also failed, so a newer observation may exist.':' and the source has not published a newer one.'));n.style.cssText='font-size:11px;color:'+amber+';margin-top:8px';box.appendChild(n);}
   }
   function detailRow(label,value,last){
     var r=el('div','');r.style.cssText='display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:6px 0;'+(last?'':'border-bottom:1px solid var(--border)');
@@ -3070,7 +3079,8 @@ window.addEventListener('load', function(){
     det.appendChild(detailRow('Last fetched',(v.fetchedMs?fmtPkt(v.fetchedMs):null)||'Not available',true));
     box.appendChild(det);
     // notes
-    if(v.stale)box.appendChild(note('⚠ Stale: the latest market price is '+(v.ageDays!=null?v.ageDays+' days':'several days')+' old and the source has not published a newer one. Do not treat it as the current price.',amber));
+    // When the latest refresh attempt FAILED we must not claim the source has nothing newer: we do not know that.
+    if(v.stale)box.appendChild(note('⚠ Stale: the latest market price is '+(v.ageDays!=null?v.ageDays+' days':'several days')+' old'+(v.refreshFailing?'. The most recent refresh attempt also failed, so a newer observation may exist.':' and the source has not published a newer one.')+' Do not treat it as the current price.',amber));
     else if(v.ageDays!=null&&v.ageDays>=1)box.appendChild(note('Latest published market date (weekend/holiday or publication lag) — not a live quote.','var(--muted)'));
     if(v.refreshFailing&&!v.stale)box.appendChild(note('The most recent refresh attempt failed; showing the last stored price.','var(--muted)'));
   }
@@ -3085,5 +3095,32 @@ window.addEventListener('load', function(){
 })();
 // ==== BRENT_UI END ====
 </script>
+<!-- SOLAR_MARKET BEGIN -->
+<script>
+// Solar Market Price Range: Sheet-confirmed ranges from permitted sources. Stays empty (only the link shows) until such data exists.
+(function(){
+  function esc(s){return String(s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+  function money(n){return 'Rs '+Number(n).toLocaleString('en-PK');}
+  function day(s){var p=String(s).split('-'),m=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];return Number(p[2])+' '+m[p[1]-1]+' '+p[0];}
+  function draw(items){
+    var h='';
+    [['panel','Panels'],['inverter','Inverters'],['battery','Batteries']].forEach(function(c){
+      var list=items.filter(function(i){return i.category===c[0];});if(!list.length)return;
+      h+='<div style="margin-top:14px;font-weight:700">'+c[1]+'</div>';
+      list.forEach(function(i){
+        var range=money(i.min)+(i.max>i.min?' – '+money(i.max):'')+(i.unit==='PKR/W'?' per watt':' per unit');
+        var src=i.sources.filter(function(s){return /^https:\/\//.test(s.url);}).map(function(s){return '<a href="'+esc(s.url)+'" target="_blank" rel="noopener noreferrer nofollow" style="color:var(--green)">'+esc(s.name)+'</a>';}).join(', ');
+        h+='<div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.08)"><span>'+esc(i.model)+(i.spec?' · '+esc(i.spec):'')+(i.city?' · '+esc(i.city):'')+'</span><b>'+range+'</b>'+
+          '<span style="flex-basis:100%;font-size:12px;color:var(--muted)">Source: '+src+' · Last updated '+day(i.updated)+(i.stale?' · older price':'')+'</span></div>';
+      });
+    });
+    return h?'<div style="margin-top:8px"><div style="font-size:16px;font-weight:700">Solar Market Price Range</div>'+h+'<div style="font-size:12px;color:var(--muted);margin-top:8px">Prices vary by city, quantity and warranty. Please confirm with your dealer before buying.</div></div>':'';
+  }
+  fetch('/api/solar-market').then(function(r){return r.ok?r.json():null;}).then(function(d){
+    var el=document.getElementById('sm-range');if(el&&d&&d.ok)el.innerHTML=draw(d.items||[]);
+  }).catch(function(){});
+})();
+</script>
+<!-- SOLAR_MARKET END -->
 </body>
 </html>

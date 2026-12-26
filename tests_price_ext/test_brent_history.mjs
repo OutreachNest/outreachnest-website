@@ -84,6 +84,10 @@ t('stale status is kept in the collapsed and expanded states (tag + warning note
 r = await show(api({ latest: latest({ marketDate: '2026-12-04', ageDays: 11, stale: true }), history: [row('2026-12-04', 73.55), row('2026-12-03', 72.10)] }));
 t('stale latest: STALE tag on newest row + warning note with age', /STALE · latest published/.test(r.text) && /Stale: the newest observation is 11 days old/.test(r.text));
 t('stale: movement still computed only from valid previous obs (fine) and not labelled live', /▲ \+\$1\.45/.test(r.text) && !/\blive\b/i.test(r.text));
+r = await show(api({ latest: latest({ marketDate: '2026-12-04', ageDays: 11, stale: true }), history: [row('2026-12-04', 73.55), row('2026-12-03', 72.10)], status: { lastSuccess: Date.parse('2026-12-05T10:00:00Z'), sourceError: 'source temporarily unavailable' } }));
+t('stale + failed refresh (history card): does not claim the source has nothing newer; says refresh failed', /Stale: the newest observation is 11 days old/.test(r.text) && /most recent refresh attempt also failed/.test(r.text) && !/has not published a newer one/.test(r.text));
+r = await show(api({ latest: latest({ marketDate: '2026-12-04', ageDays: 11, stale: true }), history: [row('2026-12-04', 73.55), row('2026-12-03', 72.10)] }));
+t('stale, refresh healthy (history card): original wording kept', /has not published a newer one/.test(r.text) && !/also failed/.test(r.text));
 
 // failures
 for (const [name, a, o] of [['reject', api(), { reject: true }], ['ok:false', { ok: false }, {}], ['no history', api({ history: undefined }), {}], ['all invalid', api({ history: [{ marketDate: 'x', price: 1 }] }), {}], ['null', null, {}]]) {

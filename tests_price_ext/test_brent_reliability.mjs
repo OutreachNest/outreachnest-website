@@ -1,10 +1,11 @@
 // Brent / FRED reliability tests. No real network, no real timers: fetch and sleep are injected.
 // Run via: sh tests_price_ext/run_all.sh  (needs BASE_WORKER = production main, PATCHED_WORKER = this branch)
 import fs from 'fs';
-import { loadBlock, FakeKV, t, summary, stripFuelFix } from './harness.mjs';
+import { loadBlock, FakeKV, t, summary, stripFuelFix, fakeSheet } from './harness.mjs';
 const X = loadBlock();
 const NOW = Date.parse('2026-12-15T10:00:00Z');
 const FRED = 'https://fred.stlouisfed.org';
+const MIRROR = 'https://raw.githubusercontent.com';
 const csvOk = 'observation_date,DCOILBRENTEU\n2026-12-08,74.10\n2026-12-09,.\n2026-12-10,73.55\n2026-12-11,73.55\n';
 const eiaOk = { response: { data: [{ period: '2026-12-11', series: 'RBRTE', value: '73.55' }] } };
 const ok = (body, json, headers) => ({ ok: true, status: 200, headers: { get: k => (headers || {})[k] ?? null }, json: async () => json ?? JSON.parse(body), text: async () => body });
@@ -24,8 +25,9 @@ function net(script) {
   f.calls = calls; f.count = p => calls.filter(c => c.u.startsWith(p)).length; return f;
 }
 const sleeps = []; const sleepFn = async ms => { sleeps.push(ms); };
-const sheetOK = (u, o) => ok('', { ok: true, results: JSON.parse(o.body).rows.map(r => ({ date: r.date, status: 'inserted' })) });
-const mkEnv = (extra) => ({ LICENSE_KV: new FakeKV(), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', ...extra });
+const sheetOK = fakeSheet();
+const upserts = f => f.calls.filter(c => c.u.startsWith('https://script.test') && c.o.body.includes('brent-upsert'));
+const mkEnv = (extra) => (sheetOK.reset(), { LICENSE_KV: new FakeKV(), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', ...extra });
 const status = env => JSON.parse(env.LICENSE_KV.m.get('brent_status') || '{}');
 const hist = env => JSON.parse(env.LICENSE_KV.m.get('brent_history') || '[]');
 const run = (env, f, extra) => X.refreshBrent(env, { fetchFn: f, nowMs: NOW, sleepFn, ...extra });
@@ -62,7 +64,7 @@ for (const code of [500, 502, 503, 504, 522, 524]) {
   sleeps.length = 0; const env = mkEnv(), f = net({ [FRED]: [http(429, { 'Retry-After': '2' }), ok(csvOk)] });
   const r = await run(env, f);
   t('HTTP 429 + Retry-After 2s: waited 2000ms then succeeded', r.ok && sleeps.length === 1 && sleeps[0] === 2000 && f.count(FRED) === 2);
-  sleeps.length = 0; const env2 = mkEnv(), f2 = net({ [FRED]: [http(429, { 'Retry-After': '600' })] });
+  sleeps.length = 0; const env2 = mkEnv(), f2 = net({ [FRED]: [http(429, { 'Retry-After': '600' })], [MIRROR]: [http(404)] });
   await run(env2, f2);
   t('HTTP 429 + long Retry-After: NOT waited for, no second request (next cron retries)', f2.count(FRED) === 1 && sleeps.length === 0);
   const env3 = mkEnv(), f3 = net({ [FRED]: [http(429)] }); sleeps.length = 0; await run(env3, f3);
@@ -103,7 +105,7 @@ for (const code of [400, 401, 403, 404]) {
   const env = mkEnv({ EIA_API_KEY: 'SECRETKEY123' }), f = net({ 'https://api.eia.gov': [http(503)], [FRED]: [http(520)] });
   const r = await run(env, f);
   t('EIA + FRED both fail: ok=false, error recorded', !r.ok && status(env).error === 'all Brent sources failed');
-  t('both fail: bounded outbound requests (max 2 per source = 4)', f.count('https://api.eia.gov') === 2 && f.count(FRED) === 2 && f.calls.length === 4);
+  t('all fail: bounded outbound requests (max 2 per source = 6)', f.count('https://api.eia.gov') === 2 && f.count(FRED) === 2 && f.count(MIRROR) === 2 && f.calls.filter(c => !c.u.startsWith('https://script.test')).length === 6);
   t('both fail: per-source diagnostics kept, API key never stored', /EIA: HTTP 503/.test(JSON.stringify(status(env).attempts)) && /FRED: HTTP 520/.test(JSON.stringify(status(env).attempts)) && !JSON.stringify([...env.LICENSE_KV.m.values()]).includes('SECRETKEY123'));
   const env2 = mkEnv({ EIA_API_KEY: 'SECRETKEY123' }), f2 = net({ 'https://api.eia.gov': [new Error('boom https://api.eia.gov/?api_key=SECRETKEY123')], [FRED]: [ok(csvOk)] });
   const r2 = await run(env2, f2);
@@ -112,7 +114,7 @@ for (const code of [400, 401, 403, 404]) {
   const r3 = await run(env3, f3);
   t('EIA success: FRED is never requested (primary/fallback order preserved)', r3.ok && f3.count(FRED) === 0 && /EIA/.test(hist(env3)[0].source));
   const env4 = mkEnv(), f4 = net({ [FRED]: [http(520)] }); await run(env4, f4);
-  t('no EIA key: failure run makes at most 2 outbound requests', f4.calls.length === 2 && /EIA_API_KEY not configured/.test(JSON.stringify(status(env4).attempts)));
+  t('no EIA key: failure run makes at most 4 outbound requests', f4.calls.filter(c => !c.u.startsWith('https://script.test')).length === 4 && f4.count(FRED) === 2 && f4.count(MIRROR) === 2 && /EIA_API_KEY not configured/.test(JSON.stringify(status(env4).attempts)));
 }
 // ── 8. existing history preserved on failure; Apps Script only when valid new data exists
 {
@@ -122,20 +124,20 @@ for (const code of [400, 401, 403, 404]) {
   const r = await run(env, f);
   t('failure: existing valid history preserved exactly', !r.ok && JSON.stringify(hist(env)) === JSON.stringify(old));
   t('failure: lastSuccess untouched (111), error recorded, failure counter incremented', status(env).lastSuccess === 111 && status(env).error && status(env).failures === 1);
-  t('failure with nothing pending: Apps Script is NOT called', f.count('https://script.test') === 0);
+  t('failure with nothing pending: Apps Script is NOT called', upserts(f).length === 0);
   const a = X.brentApiPayload(hist(env), status(env), NOW);
   t('failure: public API still serves the preserved price', a.latest && a.latest.price === 73.55);
 }
 {
   const env = mkEnv(), f = net({ [FRED]: [ok(csvOk)], 'https://script.test': [sheetOK] });
   await run(env, f);
-  t('valid new data: exactly one brent-upsert with the 3 new rows', f.count('https://script.test') === 1 && JSON.parse(f.calls.find(c => c.u.startsWith('https://script.test')).o.body).rows.length === 3 && hist(env).every(h => h.sheetSynced));
+  t('valid new data: exactly one brent-upsert with the 3 new rows', upserts(f).length === 1 && JSON.parse(upserts(f)[0].o.body).rows.length === 3 && hist(env).every(h => h.sheetSynced));
   const f2 = net({ [FRED]: [ok(csvOk)], 'https://script.test': [sheetOK] });
   await X.refreshBrent(env, { fetchFn: f2, nowMs: NOW + 7 * 3600e3, sleepFn });
-  t('same data fetched again: no new rows, Apps Script NOT called', f2.count('https://script.test') === 0 && hist(env).length === 3);
+  t('same data fetched again: no new rows, Apps Script NOT called', upserts(f2).length === 0 && hist(env).length === 3);
   const f3 = net({ [FRED]: [ok(csvOk + '2026-12-14,75.00\n')], 'https://script.test': [sheetOK] });
   await X.refreshBrent(env, { fetchFn: f3, nowMs: NOW + 14 * 3600e3, sleepFn });
-  const sent = JSON.parse(f3.calls.find(c => c.u.startsWith('https://script.test')).o.body).rows;
+  const sent = JSON.parse(upserts(f3)[0].o.body).rows;
   t('one genuinely new day: only that row is sent to Apps Script', sent.length === 1 && sent[0].date === '2026-12-14');
 }
 // ── 9. retry interval: hourly after failure, 6h after success
@@ -154,6 +156,28 @@ for (const code of [400, 401, 403, 404]) {
   const envF = mkEnv(), ff = net({ [FRED]: [http(520), http(520), ok(csvOk)], 'https://script.test': [sheetOK] });
   await run(envF, ff); const r5 = await X.refreshBrent(envF, { fetchFn: ff, nowMs: NOW + 3600e3, sleepFn });
   t('recovery on the next hourly run: data stored, error cleared', r5.ok && hist(envF).length === 3 && status(envF).error === null);
+}
+// ── mirror fallback (production case: EIA 403 + FRED 520)
+{
+  const head = 'Date,Price\n' + '1987-05-20,18.63\n'.repeat(400);
+  const mirrorCsv = head + '2026-12-10,73.55\n2026-12-11,73.90\n2026-12-14,75.10\n';
+  const prod = () => ({ 'https://api.eia.gov': [{ ok: false, status: 403, headers: { get: () => null }, json: async () => ({ error: { code: 'API_KEY_INVALID', message: 'secret text' } }) }], [FRED]: [http(520)], 'https://script.test': [sheetOK] });
+  const env = mkEnv({ EIA_API_KEY: ' KEY123\n' }), f = net({ ...prod(), [MIRROR]: [ok(mirrorCsv)] });
+  const r = await run(env, f);
+  t('mirror: EIA 403 + FRED 520 -> mirror refresh succeeds, error cleared', r.ok && status(env).error === null && status(env).lastSuccess === NOW);
+  t('mirror: source is labelled as the mirror, series RBRTE, newest first', /DataHub/.test(hist(env)[0].source) && hist(env)[0].series === 'RBRTE' && hist(env)[0].date === '2026-12-14' && hist(env)[0].price === 75.10);
+  t('mirror: only the newest 30 rows at most are stored', hist(env).length <= 30);
+  t('mirror: EIA error code recorded, error message text is not', /EIA: HTTP 403 API_KEY_INVALID/.test(JSON.stringify(status(env).attempts)) && !/secret text/.test(JSON.stringify(status(env))));
+  t('mirror: EIA key is trimmed before use', new URL(f.calls.find(c => c.u.startsWith('https://api.eia.gov')).u).searchParams.get('api_key') === 'KEY123');
+  const env2 = mkEnv(); await env2.LICENSE_KV.put('brent_history', JSON.stringify([{ date: '2026-12-10', price: 70.00, unit: 'USD/bbl', source: 'S', series: 'X', fetchedAt: 'F', sheetSynced: true }]));
+  await run(env2, net({ ...prod(), [MIRROR]: [ok(mirrorCsv)] }));
+  t('mirror: a stored price is never overwritten (conflict recorded)', hist(env2).find(h => h.date === '2026-12-10').price === 70 && status(env2).conflicts.length === 1);
+  const env3 = mkEnv(); await run(env3, net({ ...prod(), [MIRROR]: [ok('Date,Price\n2026-11-02,70.00\n')] }));
+  t('mirror: out-of-date mirror is a failure, nothing stored', status(env3).error === 'all Brent sources failed' && hist(env3).length === 0 && !status(env3).lastSuccess && /out of date/.test(JSON.stringify(status(env3).attempts)));
+  const env4 = mkEnv(); await run(env4, net({ ...prod(), [MIRROR]: [ok('<html>rate limited</html>')] }));
+  t('mirror: unexpected body is a failure', !status(env4).lastSuccess && hist(env4).length === 0);
+  const env5 = mkEnv(), f5 = net({ [FRED]: [ok(csvOk)], 'https://script.test': [sheetOK] }); await run(env5, f5);
+  t('mirror: not requested while FRED works', f5.count(MIRROR) === 0);
 }
 // ── 10. public API does not expose internal errors / infrastructure
 {

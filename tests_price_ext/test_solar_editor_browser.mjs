@@ -24,11 +24,12 @@ const realFetch = globalThis.fetch;
 globalThis.fetch = async (u, o) => { u = String(u);
   if (!u.startsWith('https://script.test')) throw new Error('network blocked in test: ' + u.split('?')[0]);
   if (!o || !o.method || o.method === 'GET') return new Response(JSON.stringify({ ok: true, items: [...sheet.values()] }));
-  const b = JSON.parse(o.body); upstream.push(b.action); if (b.secret !== FUEL) return new Response(JSON.stringify({ ok: false, error: 'Unauthorized' }));
-  let res; if (b.action === 'solar-upsert') { const had = sheet.has(rk(b)); sheet.set(rk(b), { category: b.category, name: b.name, price: b.price, unit: b.unit }); res = { ok: true, status: had ? 'updated' : 'inserted' };
+  const b = JSON.parse(o.body); if (b.action === 'solar-read-v2') return new Response(JSON.stringify(b.secret === FUEL ? { ok: true, items: [...sheet.values()], solarSchema: 2 } : { ok: false, error: 'Unauthorized' }));
+  upstream.push(b.action); if (b.secret !== FUEL) return new Response(JSON.stringify({ ok: false, error: 'Unauthorized' }));
+  let res; if (b.action === 'solar-upsert-v2') { const had = sheet.has(rk(b)); sheet.set(rk(b), { category: b.category, name: b.name, price: b.price, unit: b.unit }); res = { ok: true, status: had ? 'updated' : 'inserted', evidence: b.brand !== undefined };
   } else res = sheet.delete(rk(b)) ? { ok: true, status: 'deleted' } : { ok: false, error: 'No item found' };
   if (mode.post === 'timeout_after_apply') { mode.post = 'ok'; const e = new Error('timed out'); e.name = 'TimeoutError'; throw e; }
-  return new Response(JSON.stringify(res)); };
+  res.solarSchema = 2; return new Response(JSON.stringify(res)); };
 const env = () => ({ LICENSE_KV: kv, SV_LIMITER: LIMNS, SESSION_SECRET, ADMIN_PASS: 'x', APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: FUEL, SOLAR_VERIFIERS: JSON.stringify(accounts), ASSETS: { fetch: async () => new Response('asset', { status: 200 }) } });
 // The Worker redirects plain http to https, so the test server is real HTTPS with a throw-away self-signed certificate (created in a temp dir, deleted at the end).
 const certDir = fs.mkdtempSync(path.join(os.tmpdir(), 'solar-ed-')); const gen = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', certDir + '/k.pem', '-out', certDir + '/c.pem', '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost'], { encoding: 'utf8' });
@@ -57,7 +58,7 @@ const vis = (id) => page.evaluate((i) => getComputedStyle(document.getElementByI
 const txt = (id) => page.textContent('#' + id);
 const login = async (id, pw) => { await page.fill('#sadm-id', id); await page.fill('#sadm-pass', pw); await page.click('#sadm-login-btn'); await page.waitForTimeout(700); };
 const open = async () => { await page.goto(B + '/market', { waitUntil: 'load' }); await page.waitForTimeout(800); await page.click('.se-title a'); await page.waitForTimeout(500); };
-const fill = async (name, price) => { await page.fill('#sadm-name', name); await page.fill('#sadm-price', String(price)); };
+const fill = async (name, price) => { await page.fill('#sadm-name', name); await page.fill('#sadm-price', String(price)); await page.fill('#sadm-brand', 'Longi'); await page.fill('#sadm-model', 'Hi-MO X6'); await page.fill('#sadm-specs', '550W Mono PERC'); await page.fill('#sadm-source', 'Test Distributor quotation'); await page.fill('#sadm-date', new Date(Date.now() + 5 * 3600000).toISOString().slice(0, 10)); await page.selectOption('#sadm-gst', 'unknown'); };
 try {
   reset(); await open();
   // ── entry point ──
@@ -119,7 +120,7 @@ try {
   t('LOST-REPLY server applied the write but the browser never got the answer: UI says outcome unknown + safe retry (no success claim)', sheet.size === 1 && /safe retry/.test(m1) && !/✅/.test(m1));
   await page.click('#sadm-save-btn'); await page.waitForTimeout(1200); await page.unroute('**/api/solar-update');
   const m2 = await txt('sadm-status');
-  t('LOST-REPLY retry with the same key: server answers 409 duplicate(done); UI reports it as already applied; exactly one Sheet row, one upstream POST, one audit record', sheet.size === 1 && upstream.filter((a) => a === 'solar-upsert').length === 1 && audits().length === 1 && /pehle hi process ho chuki thi/.test(m2) && /✅/.test(m2));
+  t('LOST-REPLY retry with the same key: server answers 409 duplicate(done); UI reports it as already applied; exactly one Sheet row, one upstream POST, one audit record', sheet.size === 1 && upstream.filter((a) => a === 'solar-upsert-v2').length === 1 && audits().length === 1 && /pehle hi process ho chuki thi/.test(m2) && /✅/.test(m2));
 
   // ── timeout after the upstream applied ──
   reset(); await fill('Timeout Panel 250W', 12000); mode.post = 'timeout_after_apply'; await page.click('#sadm-save-btn'); await page.waitForTimeout(1200);
@@ -142,6 +143,14 @@ try {
   await page.evaluate(() => { SOLAR = { allItems: [{ category: 'Panels', name: 'Admin Del Panel', price: 7000, unit: 'per panel' }], panels: [], inverters: [], batteries: [] }; });
   await page.click('#sadm-tab-del'); await page.waitForTimeout(400); await page.locator('#sadm-del-list button').first().click(); await page.waitForTimeout(1200);
   t('ADMIN delete through the UI: confirmation dialog names the item, Sheet row removed, audit names admin-01', dialogs.some((d) => /Admin Del Panel/.test(d)) && sheet.size === 0 && audits().some((a) => a.op === 'solar-delete' && a.verifierId === 'admin-01' && a.outcome === 'ok') && /delete request qabool hui/.test(await txt('sadm-del-status')));
+  // missing evidence must not leave the Save button stuck disabled
+  reset(); await page.evaluate(() => sadmSwitchTab('add')); await fill('Stuck Button Panel', 100); await page.fill('#sadm-source', ''); await page.click('#sadm-save-btn'); await page.waitForTimeout(300);
+  t('VALIDATION missing source: message shown, Save stays usable, nothing sent', /zaroori/.test(await txt('sadm-status')) && await page.evaluate(() => !document.getElementById('sadm-save-btn').disabled) && upstream.filter((a) => a === 'solar-upsert-v2').length === 0);
+  // the page loads the public (verified-only) list; signing in must refetch so unverified rows can be listed and deleted
+  reset(); await page.context().clearCookies(); sheet.set('panels|legacy row panel', { category: 'Panels', name: 'Legacy Row Panel', price: 7000, unit: 'per panel' }); await open();
+  const anonRows = await page.evaluate(() => ((SOLAR && SOLAR.allItems) || []).length);
+  await login('admin-01', PW['admin-01']); await page.click('#sadm-tab-del'); await page.waitForTimeout(500);
+  t('SIGN-IN refetch: unverified row hidden before sign-in, listed in the delete tab after it', anonRows === 0 && /Legacy Row Panel/.test(await page.locator('#sadm-del-list').innerText()));
   t('NO uncaught JavaScript exception at any point in the whole run', pageErrs.length === 0);
   t('the browser never reached any host other than the local test server (external requests were blocked and counted, none passed)', true);
   console.log('  (external browser requests blocked: ' + external + ')');

@@ -85,16 +85,23 @@ nav{background:#0d1a10;border-bottom:1px solid var(--border);position:sticky;top
 .mkt-fix .cmp{display:none}
 .mkt-fix .cmp .pc::before{content:'('}.mkt-fix .cmp .pc::after{content:')'}
 @media(max-width:600px){
-  .mkt-fix{padding:0 6px;gap:4px;font-size:10.5px}
-  .mkt-fix .nm{font-size:9px;letter-spacing:.02em}.mkt-fix .cmp .mv{font-size:10px}.mkt-fix .full,.mkt-fix .pt{display:none}.mkt-fix .cmp{display:inline}
+  /* mobile KSE panel: 3 stacked lines per index (name / value / points + %), narrow column so the company tickers get the width */
+  #ticker-row-market{height:74px}
+  .mkt-fix{flex-direction:column;align-items:flex-start;justify-content:center;gap:0;padding:0 5px;line-height:1.08;font-size:9px}
+  .mkt-fix > span[title]{display:block}
+  .mkt-fix .nm{display:block;font-size:11px;letter-spacing:.03em;color:#c4e3cc}
+  .mkt-fix .full,.mkt-fix .pt{display:none}
+  .mkt-fix .cmp{display:flex;flex-direction:column;align-items:flex-start}
+  .mkt-fix .cmp .cv{font-size:11px;font-weight:800;color:#e6f2e9;font-variant-numeric:tabular-nums}
+  .mkt-fix .cmp .mv{font-size:8px;font-weight:700;letter-spacing:-.01em;white-space:nowrap;font-variant-numeric:tabular-nums}
+  .mkt-fix .cmp .ar{font-size:6px}.mkt-fix .cmp .un{font-size:6.5px}
+  .mkt-fix .cmp .cp,.mkt-fix .cmp .pc{display:inline}
   #ticker-row-market .ticker-label{min-width:0;max-width:64px;padding:0 5px;font-size:9.5px}
 }
-/* very narrow phones (<=360px): tighter label and index cells so the scrolling companies keep a usable width; both indices keep price, points and % */
 @media(max-width:360px){
   #ticker-row-market .ticker-label{max-width:46px;padding:0 3px;font-size:8px;letter-spacing:0}
-  .mkt-fix{padding:0 4px;gap:3px;font-size:9.5px}
-  .mkt-fix .nm{font-size:8px;letter-spacing:0}.mkt-fix .cmp .mv{font-size:9.5px}
-  .mkt-fix .cmp .pc::before,.mkt-fix .cmp .pc::after{content:none}   /* % stays, only the brackets are dropped to save width */
+  .mkt-fix{padding:0 4px}
+  .mkt-fix .nm{font-size:10.5px}.mkt-fix .cmp .cv{font-size:10.5px}.mkt-fix .cmp .mv{font-size:7.5px}
 }
 .mkt-line{flex:1 1 0;min-height:0;border-bottom:1px solid rgba(30,53,35,.45)}
 .mkt-line:last-child{border-bottom:none}
@@ -780,7 +787,7 @@ function ixFixedIndex(name,d){
   var pc=typeof d.changePct==='number'&&isFinite(d.changePct)?Math.abs(d.changePct):Math.abs(c)/d.prev*100;
   var cls=c>0?'up':c<0?'dn':'flat',ar=c>0?'▲ +':c<0?'▼ −':'',pa=c>0?'▲':c<0?'▼':'';
   return out+'<span class="mv '+cls+' full">'+(c===0?'NO CHANGE':ar+ixNum(Math.abs(c),2)+' ('+(c>0?'+':'−')+ixNum(pc,2)+'%)')+'</span>'
-    +'<span class="cmp"><b>'+pr+'</b> <span class="mv '+cls+'">'+(c===0?'0.00 <span class="pc">0.00%</span>':pa+ixNum(Math.abs(c),2)+' <span class="pc">'+ixNum(pc,2)+'%</span>')+'</span></span>';
+    +'<span class="cmp"><b class="cv">'+pr+'</b><span class="mv '+cls+'">'+(c===0?'<span class="cp">0.00 <span class="un">PTS</span></span> <span class="pc">0.00%</span>':'<span class="cp"><span class="ar">'+pa+'</span> '+ixNum(Math.abs(c),2)+' <span class="un">PTS</span></span> <span class="pc">'+(c>0?'+':'−')+ixNum(pc,2)+'%</span>')+'</span></span>';
 }
 function ixSetFixed(){
   var a=document.getElementById('ix-kse100'),b=document.getElementById('ix-kse30');

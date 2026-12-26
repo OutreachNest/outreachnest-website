@@ -1934,10 +1934,9 @@ function renderSolarEquipment(){
   var tab=_seTab;
   if(!tab||!board[tab]){tab='panels';for(var i=0;i<SE_CATS.length;i++){if(board[SE_CATS[i].k].length||legacy[SE_CATS[i].k].length){tab=SE_CATS[i].k;break;}}}
   // With nothing to list, show only the market-rates link instead of an empty board; an outage (stale copy) warning is never hidden.
-  var stale=seStaleNote();
-  var empty=!stale&&!_seFailed&&SE_CATS.every(function(c){return !board[c.k].length&&!legacy[c.k].length;});
+  var empty=!seStaleNote()&&!_seFailed&&SE_CATS.every(function(c){return !board[c.k].length&&!legacy[c.k].length;});
   var note=document.querySelector('#se-board .se-note');if(note)note.style.display=empty?'none':'';
-  el.innerHTML=empty?'':stale+seHtml(board,tab,_seFailed,legacy);
+  el.innerHTML=seStaleNote()+(empty?'':seHtml(board,tab,_seFailed,legacy));
 }
 
 // ── Solar Prices (fetched from /api/solar — weekly updated via cron) ─────────

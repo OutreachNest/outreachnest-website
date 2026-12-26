@@ -4012,6 +4012,10 @@ const BRENT_RETRY_AFTER_MAX_MS = 5000;               // a longer server "Retry-A
 const BRENT_FRED_LOOKBACK_DAYS = 60;                 // FRED request window (~40 trading days; only the 30 newest rows are used)
 const BRENT_FETCH_UA = 'OutreachNest-Market/1.0 (getoutreachnest.com)';
 const BRENT_HISTORY_MAX = 800;
+// Last-resort source, used only when both EIA and FRED fail: the DataHub open-data copy of the EIA daily series.
+const BRENT_MIRROR_URL = 'https://raw.githubusercontent.com/datasets/oil-prices/main/data/brent-daily.csv';
+const BRENT_MIRROR_MAX_AGE_DAYS = 14;                // an older mirror is treated as a failed source, never as a successful refresh
+const BRENT_MIRROR_TAIL_CHARS = 2000;                // the file runs from 1987; only the newest rows (about 100) are parsed
 const LPG_CONSUMER_KG_MIN = 50, LPG_CONSUMER_KG_MAX = 1000;
 // Policy CLAIM (NOT independently verified): press reports say OGRA stopped notifying a maximum LPG consumer price from 1 Dec 2026 and announces only the producer price.
 // The original OGRA notification PDFs could not be machine-read, so verified:false and consumerPriceNotified:null (unknown). Never presented as a confirmed fact; flip to true only after the original document is checked.
@@ -4105,6 +4109,21 @@ function mergeBrentHistory(history, rows, meta) {
   out.sort((a, b) => (a.date < b.date ? 1 : -1));
   return { history: out.slice(0, BRENT_HISTORY_MAX), added, unchanged, conflicts };
 }
+// Mirror CSV "Date,Price", oldest first. Only the tail is parsed (Worker CPU limit).
+function parseBrentMirrorCsv(text) {
+  const s = String(text || '');
+  if (!/^\uFEFF?Date,Price\s*\r?\n/.test(s)) return { ok: false, error: 'unexpected mirror CSV header', rows: [] };
+  let lines = s.slice(-BRENT_MIRROR_TAIL_CHARS).split(/\r?\n/);
+  if (s.length > BRENT_MIRROR_TAIL_CHARS) lines = lines.slice(1);   // first line of the tail may be cut in half
+  const rows = [];
+  for (const line of lines) {
+    const [d, v] = line.trim().split(',');
+    const date = pxIsoDate(d), val = pxStrictNum(v);
+    if (!date || val === null) continue;
+    rows.push({ date, value: val });
+  }
+  return { ok: true, rows };
+}
 // Fetch (network injected for tests). Primary EIA API (needs EIA_API_KEY secret), fallback FRED public CSV.
 // A source counts as successful ONLY if it yields at least one VALID observation (numeric, in range, not future,
 // no conflicting duplicate). A response that parses but has no usable rows falls through to the next source.
@@ -4128,7 +4147,10 @@ async function brentGet(fetchFn, url, init, kind, sleepFn) {
     try {
       const r = await fetchFn(url, { ...init, signal: AbortSignal.timeout(BRENT_FETCH_TIMEOUT_MS) });
       if (!r.ok) {
-        trace.push('HTTP ' + r.status + ' (attempt ' + n + ')');
+        // api.data.gov style errors carry a short code (e.g. API_KEY_INVALID). Only that code is kept, never the body.
+        let code = '';
+        try { const j = await r.json(); const c = j && j.error && j.error.code; if (/^[A-Z_]{3,40}$/.test(c)) code = ' ' + c; } catch (_) {}
+        trace.push('HTTP ' + r.status + code + ' (attempt ' + n + ')');
         if (!brentIsTransientStatus(r.status)) throw new Error(trace.join('; '));
         transient = true; delay = brentRetryDelayMs(r);
       } else {
@@ -4158,9 +4180,10 @@ async function fetchBrentRows(env, fetchFn, nowMs, sleepFn) {
     if (!v.good.length) throw new Error(label + ' returned no valid observations (' + parsed.rows.length + ' parsed, ' + v.rejected.length + ' rejected)');
     return v;
   };
-  if (env.EIA_API_KEY) {
+  const eiaKey = String(env.EIA_API_KEY || '').trim();   // a pasted secret with a trailing newline is rejected upstream
+  if (eiaKey) {
     try {
-      const u = 'https://api.eia.gov/v2/petroleum/pri/spt/data/?api_key=' + encodeURIComponent(env.EIA_API_KEY) +
+      const u = 'https://api.eia.gov/v2/petroleum/pri/spt/data/?api_key=' + encodeURIComponent(eiaKey) +
         '&frequency=daily&data[0]=value&facets[series][]=RBRTE&sort[0][column]=period&sort[0][direction]=desc&length=30';
       const body = await brentGet(fetchFn, u, { headers: { 'Accept': 'application/json', 'User-Agent': BRENT_FETCH_UA } }, 'json', sleep);
       const v = usable(parseEiaBrentJson(body), 'EIA');
@@ -4173,6 +4196,13 @@ async function fetchBrentRows(env, fetchFn, nowMs, sleepFn) {
     const v = usable(parseFredBrentCsv(body), 'FRED');
     return { ok: true, source: 'FRED / U.S. EIA (DCOILBRENTEU) Europe Brent spot', series: 'DCOILBRENTEU', rows: v.good.slice(0, 30), rejected: v.rejected, attempts };
   } catch (e) { attempts.push('FRED: ' + brentRedact(e && e.message || e)); }
+  try {
+    const body = await brentGet(fetchFn, BRENT_MIRROR_URL, { headers: { 'Accept': 'text/csv, text/plain;q=0.9, */*;q=0.5', 'User-Agent': BRENT_FETCH_UA } }, 'text', sleep);
+    const v = usable(parseBrentMirrorCsv(body), 'DataHub mirror');
+    const age = brentFreshness(v.good[0].date, now).ageDays;
+    if (age > BRENT_MIRROR_MAX_AGE_DAYS) throw new Error('mirror is out of date (newest ' + v.good[0].date + ')');
+    return { ok: true, source: 'DataHub open-data mirror of U.S. EIA Europe Brent spot', series: 'RBRTE', rows: v.good.slice(0, 30), rejected: v.rejected, attempts };
+  } catch (e) { attempts.push('DataHub mirror: ' + brentRedact(e && e.message || e)); }
   return { ok: false, error: 'all Brent sources failed', attempts };
 }
 const BRENT_SHEET_BATCH = 100;   // Apps Script brent-upsert accepts at most 100 rows per call

@@ -4,7 +4,7 @@ export function loadBlock(file = root + '_worker.js') {
   const src = fs.readFileSync(file, 'utf8');
   const a = src.indexOf('// ==== PRICE_EXT BEGIN'), b = src.indexOf('// ==== PRICE_EXT END ====');
   if (a < 0 || b < 0) throw new Error('block markers missing');
-  const code = src.slice(a, b) + '\nreturn {pxSameOrigin,parseFredBrentCsv,parseEiaBrentJson,validBrentRows,brentFreshness,mergeBrentHistory,fetchBrentRows,refreshBrent,brentApiPayload,validateLpgConsumerEntry,mergeLpgConsumerHistory};';
+  const code = src.slice(a, b) + '\nreturn {pxSameOrigin,parseFredBrentCsv,parseBrentMirrorCsv,parseEiaBrentJson,validBrentRows,brentFreshness,mergeBrentHistory,fetchBrentRows,refreshBrent,brentApiPayload,validateLpgConsumerEntry,mergeLpgConsumerHistory};';
   return new Function('AbortSignal', 'Response', 'console', code)(AbortSignal, Response, console);
 }
 export class FakeKV { constructor(){this.m=new Map();this.puts=[];}

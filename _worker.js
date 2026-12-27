@@ -388,7 +388,7 @@ function postDateToISO(dateStr) {
   if (!m || !MONTHS[m[1]]) return SITE_PUB_DATE;
   return m[2] + "-" + MONTHS[m[1]] + "-01";
 } // Publication date used in BlogPosting schema
-const CACHE_VERSION = "v162"; // nav update
+const CACHE_VERSION = "v163"; // nav update
 
 // v24: Related posts map — 2-3 relevant slugs per post, grouped by topic.
 // Injected as a "Read Next" section before </body> to fix Ahrefs warning
@@ -435,9 +435,9 @@ const RELATED_POSTS = {
 
 
   // Solar tech comparison cluster (new Sep 2026)
-  "longi-vs-canadian-solar-vs-jinko-panel-brand-comparison": ["topcon-vs-perc-vs-hjt-solar-panel-technology", "string-inverter-vs-hybrid-vs-microinverter-comparison", "solar-niche-goldmine"],
-  "string-inverter-vs-hybrid-vs-microinverter-comparison":   ["longi-vs-canadian-solar-vs-jinko-panel-brand-comparison", "topcon-vs-perc-vs-hjt-solar-panel-technology", "choosing-solar-installer-guide"],
-  "topcon-vs-perc-vs-hjt-solar-panel-technology":            ["longi-vs-canadian-solar-vs-jinko-panel-brand-comparison", "string-inverter-vs-hybrid-vs-microinverter-comparison", "solar-niche-goldmine"],
+  "longi-vs-canadian-solar-vs-jinko-panel-brand-comparison": ["topcon-vs-perc-vs-hjt-solar-panel-technology", "string-inverter-vs-hybrid-vs-microinverter-comparison", "solar-niche-goldmine", "how-to-choose-solar-panel-guide"],
+  "string-inverter-vs-hybrid-vs-microinverter-comparison":   ["longi-vs-canadian-solar-vs-jinko-panel-brand-comparison", "topcon-vs-perc-vs-hjt-solar-panel-technology", "choosing-solar-installer-guide", "how-to-choose-solar-panel-guide"],
+  "topcon-vs-perc-vs-hjt-solar-panel-technology":            ["longi-vs-canadian-solar-vs-jinko-panel-brand-comparison", "string-inverter-vs-hybrid-vs-microinverter-comparison", "solar-niche-goldmine", "how-to-choose-solar-panel-guide"],
 
   // DA/DR/traffic + niche relevance cluster (new Sep 2026)
   "high-da-zero-traffic-explained":           ["da-dr-traffic-which-matters-guest-posting", "niche-relevance-guest-posts-explained", "spot-real-guest-post-site"],
@@ -778,7 +778,9 @@ async function handlePostPage(request, env, ctx, slug) {
   }
 
   const postDate = postDateToISO(postData ? postData.date : "");
-  const fullTitle = meta.title + " — OutreachNest";
+  // Keep titles short enough for search results: drop the brand suffix on long ones.
+  const branded = meta.title + " — OutreachNest";
+  const fullTitle = branded.length <= 60 ? branded : meta.title;
   const canonical = "https://getoutreachnest.com/blog/" + slug;
   let modified = injectPostMeta(html, fullTitle, meta.desc, canonical, meta.title, slug, postDate);
 

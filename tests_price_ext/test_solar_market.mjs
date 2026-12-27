@@ -26,7 +26,7 @@ const A = 'https://feed-a.test/p.json', B = 'https://feed-b.test/p.json';
 kv.m.set('solar_auto_enabled', 'on');   // collection is off until an administrator enables it
 const env = { SOLAR_MARKET_PUBLIC: 'yes', LICENSE_KV: kv, APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SESSION_SECRET: 's', ADMIN_PASS: 'x', ASSETS: { fetch: async () => new Response('a') } };
 let now = Date.parse('2026-12-20T01:00:00Z'); const RealNow = Date.now; Date.now = () => now; const log = console.log; console.error = console.warn = () => {};
-const cron = async () => { const p = []; console.log = () => {}; await W.scheduled({}, env, { waitUntil: x => p.push(x) }); await Promise.allSettled(p); console.log = log; };
+const cron = async () => { const p = []; console.log = () => {}; await W.scheduled({ cron: '30 * * * *' }, env, { waitUntil: x => p.push(x) }); await Promise.allSettled(p); console.log = log; };
 const smPuts = () => puts.filter(k => k.startsWith('solar_market')).length;
 const api = async () => { const o = 'https://getoutreachnest.com'; return (await W.fetch(new Request(o + '/api/solar-market', { headers: { Referer: o + '/market' } }), env, { waitUntil() {} })).json(); };
 const status = () => JSON.parse(kv.m.get('solar_market_status') || '{}'); const rows = () => (sheets['Solar Market'] ? sheets['Solar Market'].rows.length - 1 : 0);
@@ -38,9 +38,10 @@ feeds = { [A]: feed('2026-12-19', [item(40)]), [B]: feed('2026-12-19', [item(44)
 await cron(); let d = await api();
 t('daily cron: collect -> Sheet -> read-back -> publish range with both sources', d.items.length === 1 && d.items[0].min === 40 && d.items[0].max === 44 && d.items[0].sources.length === 2 && rows() === 2);
 t('order is read, write, read', calls.filter(c => /solar-market/.test(c)).join() === 'solar-market-read,solar-market-upsert,solar-market-read');
-t('KV cost on a change day is 2 writes', smPuts() === 2);
+// +1 write per real run since the attempt is recorded before the work (a CPU-killed run must not repeat hourly)
+t('KV cost on a change day is 3 writes', smPuts() === 3);
 puts = []; calls = []; now += 3600e3; await cron(); t('second run the same day is skipped (no fetch, no write)', !calls.length && smPuts() === 0);
-now += 86400e3; await cron(); t('unchanged page next day: no new observation, snapshot not rewritten', rows() === 2 && smPuts() === 1);
+now += 86400e3; await cron(); t('unchanged page next day: no new observation, snapshot not rewritten', rows() === 2 && smPuts() === 2);
 now += 86400e3; delete feeds[A]; feeds[B] = feed('2026-12-22', [item(45)]); await cron(); d = await api();
 t('primary source down: fallback still publishes', d.items[0].max === 45 && /HTTP 500/.test(status().sources.Alpha));
 t('history is kept (old rows not overwritten)', rows() === 3);

@@ -4400,14 +4400,18 @@ const __siteWorker = {
 
   // ── Cron: runs every hour (0 * * * *) — scrapes live fuel prices ────────
   async scheduled(event, env, ctx) {
+    // Solar market collection has its own trigger (SM_CRON): if it exceeds its CPU limit, only that invocation is stopped.
+    // It runs once a day, and only when an administrator has switched it on AND permitted feeds are set.
+    if (event && event.cron === SM_CRON) {
+      ctx.waitUntil(runSolarAuto(env).catch(e => console.error('[solar-market] cron error:', e && e.message)));
+      return;
+    }
     ctx.waitUntil(fetchAndSaveFuelRates(env));
     // Solar prices: scrape weekly (cron.triggers in wrangler.toml already fires this every 6h;
     // solar scrape is cheap so we run it every time but KV TTL is 7 days)
     ctx.waitUntil(fetchAndSaveSolarPrices(env));
     // Brent crude (USD/bbl): independent of the fuel pipeline; failures are logged and never affect fuel.
     ctx.waitUntil(refreshBrent(env).catch(e => console.error('[brent] cron error:', e && e.message)));
-    // Solar market collection: once a day, only when an administrator has switched it on AND permitted feeds are set.
-    ctx.waitUntil(runSolarAuto(env).catch(e => console.error('[solar-market] cron error:', e && e.message)));
     // Observed solar irradiation (NASA POWER, no key): independent of every other pipeline; failures only log.
     ctx.waitUntil(refreshSolarIrr(env).catch(e => console.error('[solar-irr] cron error:', e && e.message)));
     // PSX KSE-100 session store (final results of each trading day) — independent of every other pipeline.
@@ -4793,6 +4797,12 @@ function mergeLpgConsumerHistory(history, rec) {
 const SM_UNITS = { panel: { 'PKR/W': [15, 150], 'PKR/panel': [3000, 100000] }, inverter: { 'PKR/unit': [20000, 3000000] }, battery: { 'PKR/unit': [10000, 3000000] } };
 const SM_STALE_DAYS = 14, SM_MAX_JUMP = 0.25, SM_MAX_ITEMS = 300, SM_RETRY_MS = 6 * 3600 * 1000 - 600000;
 const SM_MAX_PAGES = 6, SM_MAX_HTML = 1500000, SM_MAX_RETRIES = 2;
+// Work limits. Over any of them the page is rejected with a reason; nothing from it is used.
+const SM_MAX_JSON = 500000, SM_MAX_ROBOTS = 100000, SM_MAX_ROBOTS_RULES = 1000, SM_MAX_RUN_BYTES = 4000000;
+const SM_MAX_TAGS = 30000, SM_MAX_TAG = 65536, SM_MAX_RAW = 600, SM_MAX_LD = 500000, SM_MAX_LD_NODES = 20000, SM_MAX_CELL = 300;
+// The collector has its own cron trigger, so its CPU budget is never shared with the Fuel, Brent and other jobs.
+const SM_CRON = '30 * * * *';
+const smNextSlot = ms => Math.floor((ms - 1800000) / 3600000) * 3600000 + 5400000;   // next :30 after ms
 const smPktDay = ms => new Date(ms + 5 * 3600000).toISOString().slice(0, 10);
 // A feed URL may carry an access key in its path or query. Only an address that is safe to store and show leaves the Worker's settings.
 const smPublicUrl = (feed) => { try { const u = new URL(/^https:\/\//.test(feed.link || '') ? feed.link : new URL(feed.url || feed.pages[0].url).origin); return (u.origin + u.pathname).slice(0, 300); } catch (e) { return ''; } };
@@ -4812,10 +4822,9 @@ const smDecode = s => String(s).replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (m, e) => {
   if (e[0] !== '#') return SM_ENTITIES[e.toLowerCase()] ?? m;
   const n = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
   return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m; });
-const smStrip = html => smDecode(String(html).replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<!--[\s\S]*?-->/g, ' ').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
 const SM_MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
 function smDate(s) {
-  const v = String(s || '').trim();
+  const v = String(s || '').slice(0, 40).trim();
   let m = /^(\d{4}-\d{2}-\d{2})(T[\d:.+\-Z]*)?$/.exec(v);
   if (m) return pxIsoDate(m[1]);
   let d, mon, y;
@@ -4825,19 +4834,88 @@ function smDate(s) {
   const i = SM_MONTHS.findIndex(n => mon.length >= 3 && n.startsWith(mon.toLowerCase()));
   return i < 0 ? null : pxIsoDate(y + '-' + String(i + 1).padStart(2, '0') + '-' + String(d).padStart(2, '0'));
 }
-function smJsonLd(html) {
-  const out = [], re = /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi; let m;
-  const walk = (o, depth) => { if (!o || typeof o !== 'object' || depth > 8 || out.length > 2000) return; if (Array.isArray(o)) return o.forEach(x => walk(x, depth + 1)); out.push(o); Object.values(o).forEach(x => walk(x, depth + 1)); };
-  while ((m = re.exec(html))) { try { walk(JSON.parse(m[1]), 0); } catch (e) { /* a broken block is ignored */ } }
-  return out;
+// One forward pass over the page: no backtracking patterns, so the time grows with the size only. Unclosed markup rejects the page.
+function smScan(html) {
+  const tokens = [], n = html.length; let i = 0, from = 0, tags = 0;
+  const text = to => { if (to > from) tokens.push(html.slice(from, to)); };
+  while (i < n) {
+    const lt = html.indexOf('<', i); if (lt < 0) break;
+    const c = html.charCodeAt(lt + 1), letter = x => (x | 32) >= 97 && (x | 32) <= 122;
+    if (!(letter(c) || c === 47 || c === 33 || c === 63)) { i = lt + 1; continue; }   // a lone "<" is text
+    if (++tags > SM_MAX_TAGS) throw new Error('too many tags');
+    text(lt);
+    if (html.startsWith('<!--', lt)) { const e = html.indexOf('-->', lt + 4); if (e < 0) throw new Error('malformed page (unclosed comment)'); i = from = e + 3; continue; }
+    let j = lt + 1, quote = 0, afterEq = false;
+    for (const stop = Math.min(n, lt + SM_MAX_TAG); j < stop; j++) {
+      const ch = html.charCodeAt(j);
+      if (quote) { if (ch === quote) quote = 0; continue; }
+      if (ch === 62) break;
+      if (afterEq && (ch === 34 || ch === 39)) quote = ch;
+      if (ch === 61) afterEq = true; else if (ch !== 32 && ch !== 10 && ch !== 13 && ch !== 9) afterEq = false;
+    }
+    if (html.charCodeAt(j) !== 62 || quote) throw new Error('malformed page (unclosed or oversized tag)');
+    const end = c === 47; let k = lt + (end ? 2 : 1), m = k;
+    while (m < j && m - k < 20) { const x = html.charCodeAt(m); if (!letter(x) && !(x >= 48 && x <= 57)) break; m++; }
+    const tag = { n: html.slice(k, m).toLowerCase(), end, a: end ? '' : html.slice(m, j) };
+    tokens.push(tag); i = from = j + 1;
+    if (!end && (tag.n === 'script' || tag.n === 'style')) {
+      const close = new RegExp('</' + tag.n + '[\\s/>]', 'ig'); close.lastIndex = i;
+      const found = close.exec(html); if (!found) throw new Error('malformed page (unclosed ' + tag.n + ')');
+      tag.body = html.slice(i, found.index); i = from = found.index;
+    }
+  }
+  text(n);
+  return tokens;
+}
+function smAttr(tag, name) {
+  const re = /([^\s=\/"'>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g; let m;
+  for (let count = 0; count < 100 && (m = re.exec(tag.a)); count++) if (m[1].toLowerCase() === name) return m[2] ?? m[3] ?? m[4] ?? '';
+  return '';
+}
+const smClasses = tag => smAttr(tag, 'class').split(/\s+/);
+// Visible text of tokens[from, to).
+function smTextOf(tokens, from, to, max) {
+  const parts = []; let size = 0;
+  for (let i = from; i < to && !(max && size > max); i++) if (typeof tokens[i] === 'string') { parts.push(tokens[i]); size += tokens[i].length; }
+  const t = smDecode(parts.join(' ')).replace(/\s+/g, ' ').trim();
+  return max ? t.slice(0, max) : t;
+}
+// Index of the tag that closes the element opened at i (same name, nesting counted), or -1.
+function smClose(tokens, i, limit) {
+  const name = tokens[i].n; let depth = 0;
+  for (let k = i; k < Math.min(limit, i + 500); k++) {
+    const t = tokens[k];
+    if (typeof t === 'string' || t.n !== name) continue;
+    if (!t.end) depth++; else if (--depth === 0) return k;
+  }
+  return -1;
+}
+function smDocument(html) {
+  const tokens = smScan(html), ld = []; let bytes = 0, seen = 0;
+  for (const t of tokens) {
+    if (typeof t === 'string' || t.n !== 'script' || !t.body || smAttr(t, 'type').toLowerCase() !== 'application/ld+json') continue;
+    if ((bytes += t.body.length) > SM_MAX_LD) throw new Error('too much structured data');
+    let data; try { data = JSON.parse(t.body); } catch (e) { continue; }   // a broken block is ignored
+    const stack = [[data, 0]];
+    while (stack.length) {
+      const [o, depth] = stack.pop();
+      if (++seen > SM_MAX_LD_NODES) throw new Error('too much structured data');
+      if (!o || typeof o !== 'object' || depth > 8) continue;
+      if (!Array.isArray(o)) ld.push(o);
+      const kids = Object.values(o); for (let k = kids.length - 1; k >= 0; k--) if (kids[k] && typeof kids[k] === 'object') stack.push([kids[k], depth + 1]);
+    }
+  }
+  return { tokens, ld };
 }
 const smType = (o, t) => [].concat(o['@type'] || []).includes(t);
 // The page's OWN date only. The day we fetched it is never used as a price date.
-function smPageDate(html) {
-  for (const o of smJsonLd(html)) if (o.dateModified && smDate(o.dateModified)) return smDate(o.dateModified);
-  const meta = /<meta\b[^>]*property=["'](?:article:modified_time|og:updated_time)["'][^>]*content=["']([^"']+)["']/i.exec(html);
-  if (meta && smDate(meta[1])) return smDate(meta[1]);
-  const m = /\bupdated(?:\s+on)?\s*:?\s*(\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\.?,?\s+\d{4}|[A-Za-z]+\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}|\d{4}-\d{2}-\d{2})/i.exec(smStrip(html));
+function smPageDate(doc) {
+  for (const o of doc.ld) if (o.dateModified && smDate(o.dateModified)) return smDate(o.dateModified);
+  for (const t of doc.tokens) {
+    if (typeof t === 'string' || t.n !== 'meta' || !/^(article:modified_time|og:updated_time)$/i.test(smAttr(t, 'property'))) continue;
+    const d = smDate(smAttr(t, 'content')); if (d) return d;
+  }
+  const m = /\bupdated(?:\s+on)?\s*:?\s*(\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\.?,?\s+\d{4}|[A-Za-z]+\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}|\d{4}-\d{2}-\d{2})/i.exec(smTextOf(doc.tokens, 0, doc.tokens.length));
   return m ? smDate(m[1]) : null;
 }
 function smGstFrom(text) {
@@ -4847,7 +4925,9 @@ function smGstFrom(text) {
 }
 // "Rs 43,000 to 44,000", "250,000 – 450,000", "Rs.30k" -> {price, priceMax}. Anything else (call for price, "3,500,000+") is rejected.
 function smPriceRange(text) {
-  const s = String(text || '').replace(/(?:PKR|Rs\.?|₨)/gi, ' ').replace(/\/-/g, ' ').replace(/per\s*(?:watt|w|panel|unit|piece)\b|\/\s*(?:watt|w)\b/gi, ' ').trim();
+  const raw = String(text || '');
+  if (raw.length > 80) return null;
+  const s = raw.replace(/(?:PKR|Rs\.?|₨)/gi, ' ').replace(/\/-/g, ' ').replace(/per\s*(?:watt|w|panel|unit|piece)\b|\/\s*(?:watt|w)\b/gi, ' ').trim();
   const m = /^(\d[\d,]*(?:\.\d+)?)\s*(k)?(?:\s*(?:-|–|—|to)\s*(\d[\d,]*(?:\.\d+)?)\s*(k)?)?$/i.exec(s);
   if (!m) return null;
   const n = (v, k) => Number(v.replace(/,/g, '')) * (k ? 1000 : 1);
@@ -4855,56 +4935,83 @@ function smPriceRange(text) {
   return low > 0 && high >= low ? { price: low, priceMax: high > low ? high : '' } : null;
 }
 
-// ---- Extractors: page HTML -> raw items {name, price, priceMax, brand?, url?, available?, gst?, unitHint?} ----
+// ---- Extractors: scanned page -> raw items {name, price, priceMax, brand?, url?, available?, gst?, unitHint?} ----
+const smLimitItems = list => { if (list.length > SM_MAX_RAW) throw new Error('too many price entries'); return list; };
 const SM_EXTRACTORS = {
   // schema.org Product data that many shops publish inside the page.
-  jsonld(html) {
+  jsonld(doc) {
     const out = [];
-    for (const p of smJsonLd(html).filter(o => smType(o, 'Product') && o.name)) {
+    for (const p of smLimitItems(doc.ld.filter(o => smType(o, 'Product') && o.name))) {
       const offer = [].concat(p.offers || [])[0]; if (!offer) continue;
       const spec = [].concat(offer.priceSpecification || [])[0] || {};
       if ((offer.priceCurrency || spec.priceCurrency) !== 'PKR') continue;
       const low = Number(offer.lowPrice ?? offer.price ?? spec.price), high = Number(offer.highPrice);
-      out.push({ name: smDecode(p.name), price: low, priceMax: high > low ? high : '', brand: smDecode((p.brand && (p.brand.name || p.brand)) || ''), url: p.url || offer.url || '',
+      out.push({ name: smDecode(String(p.name).slice(0, 500)), price: low, priceMax: high > low ? high : '', brand: smDecode(String((p.brand && (p.brand.name || p.brand)) || '').slice(0, 100)), url: String(p.url || offer.url || '').slice(0, 500),
         available: /OutOfStock|Discontinued/i.test(offer.availability || '') ? false : /InStock/i.test(offer.availability || '') ? true : undefined,
         gst: spec.valueAddedTaxIncluded === true ? 'inclusive' : spec.valueAddedTaxIncluded === false ? 'exclusive' : '' });
     }
     return out;
   },
-  // Standard WooCommerce category page (product cards).
-  woocommerce(html) {
-    const out = [], parts = String(html).split(/(?=<(?:li|div)\b[^>]*class=["'][^"']*\btype-product\b)/i).slice(1);
-    for (const card of parts.slice(0, SM_MAX_ITEMS)) {
-      const head = card.slice(0, card.indexOf('>') + 1);
-      const name = /class=["'][^"']*(?:woocommerce-loop-product__title|product[_-]title)[^"']*["'][^>]*>([\s\S]*?)<\/(?:h\d|a|div|p)>/i.exec(card) || /<h[23]\b[^>]*>([\s\S]*?)<\/h[23]>/i.exec(card);
-      const box = /<span\b[^>]*class=["']price["'][^>]*>([\s\S]*?)(?=<\/a>|<a\b|<\/li>|<div\b|$)/i.exec(card);
-      if (!name || !box) continue;
-      const sale = /<ins\b[\s\S]*?<\/ins>/i.exec(box[1]), area = sale ? sale[0] : box[1].replace(/<del\b[\s\S]*?<\/del>/gi, '');
-      const amounts = [...area.matchAll(/class=["'][^"']*woocommerce-Price-amount[^"']*["'][^>]*>([\s\S]*?)<\/bdi>/gi)].map(a => smStrip(a[1]));
-      if (!amounts.length || !amounts.every(a => /(PKR|Rs|₨)/i.test(a))) continue;
+  // Standard WooCommerce category page (product cards). A card runs from its opening tag to the next card.
+  woocommerce(doc) {
+    const t = doc.tokens, out = [], starts = [], isTag = i => typeof t[i] !== 'string';
+    for (let i = 0; i < t.length; i++) if (isTag(i) && !t[i].end && (t[i].n === 'li' || t[i].n === 'div') && smClasses(t[i]).includes('type-product')) starts.push(i);
+    smLimitItems(starts).forEach((start, index) => {
+      const stop = index + 1 < starts.length ? starts[index + 1] : t.length, head = smClasses(t[start]);
+      let title = -1, heading = -1, box = -1, url = '';
+      for (let i = start + 1; i < stop; i++) {
+        if (!isTag(i) || t[i].end) continue;
+        const cls = smClasses(t[i]);
+        if (title < 0 && cls.some(c => /^(woocommerce-loop-product__title|product[_-]title)$/i.test(c))) title = i;
+        if (heading < 0 && (t[i].n === 'h2' || t[i].n === 'h3')) heading = i;
+        if (box < 0 && t[i].n === 'span' && cls.length === 1 && cls[0] === 'price') box = i;
+        if (!url && t[i].n === 'a') url = smAttr(t[i], 'href').slice(0, 500);
+      }
+      const at = title >= 0 ? title : heading;
+      if (at < 0 || box < 0) return;
+      const nameEnd = smClose(t, at, stop), boxEnd = smClose(t, box, stop);
+      if (nameEnd < 0 || boxEnd < 0) return;
+      let sale = false; for (let i = box; i < boxEnd; i++) if (isTag(i) && t[i].n === 'ins' && !t[i].end) sale = true;
+      const amounts = []; let inSale = false, struck = false;
+      for (let i = box + 1; i < boxEnd; i++) {
+        if (!isTag(i)) continue;
+        if (t[i].n === 'ins') inSale = !t[i].end; else if (t[i].n === 'del') struck = !t[i].end;
+        if (t[i].end || (sale ? !inSale : struck) || !smClasses(t[i]).includes('woocommerce-Price-amount')) continue;
+        let e = i + 1; while (e < boxEnd && !(isTag(e) && t[e].n === 'bdi' && t[e].end)) e++;
+        if (e < boxEnd) { amounts.push(smTextOf(t, i + 1, e, 80)); i = e; }
+      }
+      if (!amounts.length || !amounts.every(a => /(PKR|Rs|₨)/i.test(a))) return;
       const nums = amounts.map(a => smPriceRange(a)).filter(Boolean).map(a => a.price);
-      if (nums.length !== amounts.length) continue;
-      const low = Math.min(...nums), high = Math.max(...nums), link = /<a\b[^>]*href=["']([^"']+)["']/i.exec(card);
-      out.push({ name: smStrip(name[1]), price: low, priceMax: high > low ? high : '', url: link ? smDecode(link[1]) : '', available: /\boutofstock\b/i.test(head) ? false : /\binstock\b/i.test(head) ? true : undefined });
-    }
+      if (nums.length !== amounts.length) return;
+      const low = nums.reduce((a, b) => Math.min(a, b)), high = nums.reduce((a, b) => Math.max(a, b));
+      out.push({ name: smTextOf(t, at + 1, nameEnd, 500), price: low, priceMax: high > low ? high : '', url: smDecode(url), available: head.includes('outofstock') ? false : head.includes('instock') ? true : undefined });
+    });
     return out;
   },
   // Price tables. A table is read only when it has a Model/Product column and a Price column.
-  table(html) {
-    const out = [];
-    for (const tb of String(html).match(/<table\b[\s\S]*?<\/table>/gi) || []) {
-      const rows = (tb.match(/<tr\b[\s\S]*?<\/tr>/gi) || []).map(r => [...r.matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)].map(c => smStrip(c[1])));
-      if (rows.length < 2) continue;
+  table(doc) {
+    const t = doc.tokens, out = []; let rows = null, row = null, cell = -1, total = 0;
+    const endCell = i => { if (cell >= 0 && row && row.length < 30) row.push(smTextOf(t, cell, i, SM_MAX_CELL)); cell = -1; };
+    const endRow = i => { endCell(i); if (row && rows) { rows.push(row); if (++total > SM_MAX_RAW) throw new Error('too many price entries'); } row = null; };
+    const read = () => {
+      if (rows.length < 2) return;
       const h = rows[0].map(x => x.toLowerCase()), nameAt = h.findIndex(x => /model|product/.test(x)), priceAt = h.findIndex(x => /price|rate|pkr/.test(x));
-      if (nameAt < 0 || priceAt < 0 || nameAt === priceAt) continue;
+      if (nameAt < 0 || priceAt < 0 || nameAt === priceAt) return;
       const extra = h.map((x, i) => i !== nameAt && i !== priceAt && /brand|size|capacity|watt|power/.test(x) ? i : -1).filter(i => i >= 0);
-      for (const c of rows.slice(1, SM_MAX_ITEMS)) {
+      for (const c of rows.slice(1)) {
         const range = smPriceRange(c[priceAt]); if (!range || !c[nameAt]) continue;
         const name = extra.filter(i => c[i] && !c[nameAt].toLowerCase().includes(c[i].toLowerCase())).reduce((s, i) => /brand/.test(h[i]) ? c[i] + ' ' + s : s + ' ' + c[i], c[nameAt]);
         out.push(Object.assign({ name, unitHint: /per\s*watt|\/\s*w\b/.test(h[priceAt] + ' ' + c[priceAt].toLowerCase()) ? 'PKR/W' : '' }, range));
       }
+    };
+    for (let i = 0; i < t.length; i++) {
+      const x = t[i]; if (typeof x === 'string') continue;
+      if (x.n === 'table') { if (x.end && rows) { endRow(i); read(); } rows = x.end ? null : []; row = null; cell = -1; }
+      else if (!rows) continue;
+      else if (x.n === 'tr') { endRow(i); if (!x.end) row = []; }
+      else if (x.n === 'td' || x.n === 'th') { endCell(i); if (!x.end && row) cell = i + 1; }
     }
-    return out;
+    return smLimitItems(out);
   }
 };
 // Site profiles. NONE has been run against its live site (no permission yet): the first authorised run must be checked by hand. A layout that does not match yields zero items and an error.
@@ -4917,7 +5024,8 @@ const SM_PROFILES = {
 
 // ---- Category adapters: one raw item -> a validated record, or a named rejection ----
 const SM_BRANDS = ['Longi', 'Jinko', 'Canadian Solar', 'JA Solar', 'Trina', 'Astronergy', 'Aiko', 'Risen', 'Inverex', 'Growatt', 'GoodWe', 'Solis', 'Huawei', 'Sungrow', 'Deye', 'Knox', 'Fronus', 'Solax', 'Itel', 'Ziewnic', 'Crown', 'MaxPower', 'Pylontech', 'BYD', 'Dyness', 'Zilo', 'Phoenix', 'Osaka', 'Volta', 'AGS', 'Narada'];
-const smBrand = (raw) => smText(raw.brand, 40) || SM_BRANDS.find(b => new RegExp('\\b' + b + '\\b', 'i').test(raw.name)) || '';
+const SM_BRAND_RES = SM_BRANDS.map(b => [b, new RegExp('\\b' + b + '\\b', 'i')]);
+const smBrand = (raw) => smText(raw.brand, 40) || (SM_BRAND_RES.find(([, re]) => re.test(raw.name)) || [''])[0];
 const smNotSingle = /\b(system|package|combo|installation|structure|cable|breaker|charge controller|vfd|cleaning)\b/i;
 const SM_ADAPTERS = {
   panel(raw) {
@@ -4983,12 +5091,13 @@ function solarMarketParse(json, feed, nowMs) {
 // One HTML page -> entries for smCollect. The first extractor that finds items wins.
 function solarMarketPage(html, feed, page, nowMs, rejected) {
   const no = why => { rejected[why] = (rejected[why] || 0) + 1; };
-  const published = smPageDate(html), bad = smFreshDate(published, nowMs);
+  const doc = smDocument(html), published = smPageDate(doc), bad = smFreshDate(published, nowMs);
   if (bad) return { error: bad, entries: [] };
   const names = Object.prototype.hasOwnProperty.call(SM_PROFILES, feed.adapter) ? SM_PROFILES[feed.adapter].extractors : [feed.adapter];
-  let raws = []; for (const n of names) { raws = SM_EXTRACTORS[n](html); if (raws.length) break; }
+  let raws = []; for (const n of names) { raws = SM_EXTRACTORS[n](doc); if (raws.length) break; }
   if (!raws.length) return { error: 'no prices found (layout not recognised)', entries: [] };
   const entries = [];
+  if (raws.length > SM_MAX_ITEMS) rejected['over-item-limit'] = (rejected['over-item-limit'] || 0) + raws.length - SM_MAX_ITEMS;
   for (const raw of raws.slice(0, SM_MAX_ITEMS)) {
     raw.name = smText(raw.name, 120);
     if (!raw.name || !(raw.price > 0)) { no('no-name-or-price'); continue; }
@@ -5011,9 +5120,10 @@ function smRuleMatches(rule, path) {
 }
 // robots.txt: longest matching rule wins; our own group if present, otherwise "*".
 function smRobotsAllows(txt, path) {
-  const groups = []; let cur = null, inRules = true;
+  const groups = []; let cur = null, inRules = true, count = 0;
   for (const line of String(txt).split(/\r?\n/)) {
     const m = /^\s*(user-agent|allow|disallow)\s*:\s*([^#]*)/i.exec(line); if (!m) continue;
+    if (++count > SM_MAX_ROBOTS_RULES) return false;   // too complex to judge: treat as not allowed
     const key = m[1].toLowerCase(), val = m[2].trim();
     if (key === 'user-agent') { if (inRules) { cur = { agents: [], rules: [] }; groups.push(cur); inRules = false; } cur.agents.push(val.toLowerCase()); }
     else if (cur) { inRules = true; if (val) cur.rules.push([key === 'allow', val]); }
@@ -5025,28 +5135,45 @@ function smRobotsAllows(txt, path) {
   }
   return best[0];
 }
-async function solarMarketFetchSource(feed, fetchFn, nowMs) {
-  const headers = { 'User-Agent': BRENT_FETCH_UA };
-  if (feed.type !== 'html') {
-    const res = await fetchFn(feed.url, { headers, redirect: 'manual', signal: AbortSignal.timeout(10000) });
-    if (!res.ok) return { error: 'HTTP ' + res.status, rejected: {} };
-    const body = await res.text();
-    return body.length > 500000 ? { error: 'feed too large', rejected: {} } : solarMarketParse(JSON.parse(body), feed, nowMs);
+// Reads a response body up to a byte limit and stops the download as soon as it is exceeded. Returns null when too large.
+async function smReadText(res, max, run) {
+  const drop = async () => { try { if (res.body) await res.body.cancel(); } catch (e) { /* already closed */ } return null; };
+  if (Number(res.headers.get('content-length')) > max) return drop();
+  if (!res.body) return '';
+  const reader = res.body.getReader(), decoder = new TextDecoder(), parts = []; let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max || run.bytes + size > SM_MAX_RUN_BYTES) { try { await reader.cancel(); } catch (e) { /* ignore */ } return null; }
+    parts.push(decoder.decode(value, { stream: true }));
   }
+  run.bytes += size;
+  parts.push(decoder.decode());
+  return parts.join('');
+}
+async function solarMarketFetchSource(feed, fetchFn, nowMs, run = { bytes: 0 }) {
+  const headers = { 'User-Agent': BRENT_FETCH_UA };
   // Redirects are never followed: a permission covers the listed addresses only.
   const get = url => fetchFn(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(10000) });
+  if (feed.type !== 'html') {
+    const res = await get(feed.url);
+    if (!res.ok) return { error: 'HTTP ' + res.status, rejected: {} };
+    const body = await smReadText(res, SM_MAX_JSON, run);
+    return body === null ? { error: 'feed too large', rejected: {} } : solarMarketParse(JSON.parse(body), feed, nowMs);
+  }
   const rejected = {}, entries = [], errors = [], robots = new Map();
   for (const page of feed.pages) {
     try {
       const u = new URL(page.url);
-      if (!robots.has(u.origin)) { const r = await get(u.origin + '/robots.txt'); robots.set(u.origin, r.ok ? await r.text() : r.status === 404 || r.status === 410 ? '' : null); }
+      if (!robots.has(u.origin)) { const r = await get(u.origin + '/robots.txt'); robots.set(u.origin, r.ok ? await smReadText(r, SM_MAX_ROBOTS, run) : r.status === 404 || r.status === 410 ? '' : null); }
       const rules = robots.get(u.origin);
       if (rules === null) { errors.push(page.category + ': robots.txt unavailable'); continue; }
       if (!smRobotsAllows(rules, u.pathname + u.search)) { errors.push(page.category + ': blocked by robots.txt'); continue; }
       const res = await get(page.url);
       if (!res.ok) { errors.push(page.category + ': HTTP ' + res.status); continue; }
-      const html = await res.text();
-      if (html.length > SM_MAX_HTML) { errors.push(page.category + ': page too large'); continue; }
+      const html = await smReadText(res, SM_MAX_HTML, run);
+      if (html === null) { errors.push(page.category + ': page too large'); continue; }
       const got = solarMarketPage(html, feed, page, nowMs, rejected);
       if (got.error) errors.push(page.category + ': ' + got.error);
       entries.push(...got.entries);
@@ -5059,14 +5186,15 @@ async function solarMarketFetchSource(feed, fetchFn, nowMs) {
 function solarMarketSelect(candidates, sheetRows) {
   const known = new Map(sheetRows.map(r => [smObsId(r), r])), latest = new Map();
   for (const r of sheetRows) { const k = smIdentity(r) + '|' + r.source.toLowerCase(), had = latest.get(k); if (!had || had.published < r.published) latest.set(k, r); }
-  const held = [], fresh = [], changes = [];
+  const held = [], fresh = [], changes = [], peers = new Map();
+  for (const c of candidates) { const k = smIdentity(c); if (!peers.has(k)) peers.set(k, []); peers.get(k).push(c); }
   for (const c of candidates) {
     const same = known.get(smObsId(c));
     if (same) { if (!smSame(same, c)) held.push({ id: smObsId(c), reason: 'changed-without-new-date', was: same.price, now: c.price }); continue; }
     const prev = latest.get(smIdentity(c) + '|' + c.source.toLowerCase());
     if (prev && prev.published > c.published) continue;
     if (prev && (smFar(prev.price, c.price) || smFar(smHigh(prev), smHigh(c)))) held.push({ id: smObsId(c), reason: 'jump', was: prev.price, now: c.price });
-    else if (candidates.some(o => o !== c && o.source !== c.source && smIdentity(o) === smIdentity(c) && smFar(o.price, c.price))) held.push({ id: smObsId(c), reason: 'sources-disagree', now: c.price });
+    else if (peers.get(smIdentity(c)).some(o => o !== c && o.source !== c.source && smFar(o.price, c.price))) held.push({ id: smObsId(c), reason: 'sources-disagree', now: c.price });
     else { fresh.push(c); if (prev && !smSame(prev, c)) changes.push({ id: smObsId(c), was: prev.price, now: c.price }); }
   }
   return { fresh, held, changes };
@@ -5102,10 +5230,12 @@ async function refreshSolarMarket(env, opts) {
     status.retries = (status.retries || 0) + 1; isRetry = true;
   } else { status.retries = 0; status.sources = {}; status.held = []; status.changes = []; }
   status.lastAttempt = nowMs; status.error = null; status.retry = []; status.sources = status.sources || {};
-  const candidates = [];
+  // Recorded BEFORE the work: a run stopped by the CPU limit cannot report itself, and must not be repeated every hour.
+  await env.LICENSE_KV.put('solar_market_status', JSON.stringify(Object.assign({}, status, { error: 'last run did not finish (CPU or time limit)' })));
+  const candidates = [], run = { bytes: 0 };
   for (const f of feeds) {
     let p;
-    try { p = await solarMarketFetchSource(f, fetchFn, nowMs); }
+    try { p = await solarMarketFetchSource(f, fetchFn, nowMs, run); }
     catch (e) { p = { error: String(e && e.message || e).slice(0, 100), rejected: {} }; }
     const skipped = Object.entries(p.rejected).map(([k, n]) => k + ' ' + n).join(', ');
     status.sources[f.name] = ((p.error || (p.rows.length + ' rows, published ' + p.rows.map(r => r.published).sort().pop())) + (p.partial ? '; ' + p.partial : '') + (skipped ? '; rejected: ' + skipped : '')).slice(0, 300);
@@ -5146,11 +5276,11 @@ async function solarAutoStatus(env, nowMs) {
   const st = await get('solar_market_status', '{}'), rows = await get('solar_market', '[]');
   const iso = (ms) => ms ? new Date(ms).toISOString() : null;
   let next = null;
-  if (enabled && feeds.length) {   // the cron runs on the hour: once per PKT day after success, about 6 h after a failure
-    let t = Math.floor(nowMs / 3600000) * 3600000 + 3600000;
+  if (enabled && feeds.length) {   // the collector cron runs at :30: once per PKT day after success, about 6 h after a failure
+    let t = smNextSlot(nowMs);
     for (let i = 0; st.lastAttempt && i < 48 && (st.error ? t - st.lastAttempt < SM_RETRY_MS : smPktDay(t) === smPktDay(st.lastAttempt)); i++) t += 3600000;
     if (st.lastAttempt && !st.error && (st.retry || []).length && (st.retries || 0) < SM_MAX_RETRIES) {
-      const r = Math.max(Math.floor(nowMs / 3600000) * 3600000 + 3600000, Math.ceil((st.lastAttempt + SM_RETRY_MS) / 3600000) * 3600000);
+      const r = Math.max(smNextSlot(nowMs), smNextSlot(st.lastAttempt + SM_RETRY_MS - 1));
       if (smPktDay(r) === smPktDay(st.lastAttempt) && r < t) t = r;
     }
     next = iso(t);

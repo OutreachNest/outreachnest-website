@@ -6,7 +6,7 @@ Status: built on a branch. Not merged, not deployed, never run against a real we
 
 ## Flow
 Source -> extractor -> category adapter (panel, inverter, battery) -> validation -> "Solar Market" tab (append only) -> read-back -> KV -> `/api/solar-market`.
-Runs from the existing hourly cron (once per PKT day, only while enabled) and from Run Now. Manual Add/Edit/Delete use a different tab and are unchanged.
+Runs from its own cron trigger at :30 (once per PKT day, only while enabled) and from Run Now. The hourly :00 trigger keeps the Fuel, Brent and other jobs. Manual Add/Edit/Delete use a different tab and are unchanged.
 
 ## Configure a source (`SOLAR_MARKET_FEEDS`, only after written permission)
 ```
@@ -39,7 +39,8 @@ Runs from the existing hourly cron (once per PKT day, only while enabled) and fr
 | Apps Script `solar-market-read` / `solar-market-upsert` | **Absent** from the live project (102,035 characters, SHA-256 `3fc7b7417a6ad859…`) |
 | `SOLAR_MARKET_FEEDS`, `SOLAR_MARKET_PUBLIC` | Not set on the Worker |
 | `APPS_SCRIPT_URL`, `FUEL_API_SECRET` | Present (value of the secret not read) |
-| Cron trigger | Present, hourly |
+| Cron trigger | Hourly only; the :30 trigger arrives with a deploy |
+| Workers plan | **Free: 10 ms CPU per invocation** (dashboard, 27 Dec) |
 | Authorized source | None |
 
 ## Tests are simulated
@@ -48,11 +49,30 @@ Runs from the existing hourly cron (once per PKT day, only while enabled) and fr
 ## Security review (self-review by the author, not independent)
 Checked: admin session and same-origin needed for Run/Enable/Disable; no request without a recorded permission; HTTPS and listed host only for HTML; no redirects for HTML or JSON; source URLs (which may hold keys) not sent to the browser; formula-like text dropped and new cells stored as text; public and editor output escaped.
 
-Fixed in this review: JSON sources followed redirects; a `robots.txt` rule with many `*` could stall the cron.
+Fixed in review: JSON sources followed redirects; a `robots.txt` rule with many `*` could stall the cron; quadratic HTML parsing; size limit applied only after download.
 
-Open, to decide before enabling a source:
-- Some HTML patterns slow down quadratically on broken markup (32,000 unclosed `<script>` tags: about 1.1 s in Node). A broken or hostile 1.5 MB page could exhaust the CPU limit, and this cron invocation also starts the Fuel, Brent and other jobs.
-- The page size limit is applied after the download completes.
-- JSON/API sources are not checked against `robots.txt`.
-- `permission` is free text; the code cannot verify that permission was really given.
-- Run Now and the cron have no shared lock. Apps Script locking and row identity prevent duplicate rows, but one run's status can overwrite the other's.
+## Parsing and limits
+The page is read in one forward scan (`smScan`), with no backtracking patterns over the whole page. A page over a limit, or with an unclosed tag, comment, script or style, is rejected and nothing from it is used.
+
+| Limit | Value |
+|---|---|
+| HTML / JSON / robots.txt, stopped while downloading | 1.5 MB / 500 kB / 100 kB |
+| All sources in one run | 4 MB |
+| Tags per page / one tag | 30,000 / 64 kB |
+| Price entries per page / structured data | 600 / 500 kB and 20,000 nodes |
+| robots.txt rules | 1,000 |
+
+## Isolation
+The collector runs only in the `30 * * * *` invocation. A CPU-limit stop there cannot stop the `0 * * * *` jobs. The attempt is recorded before the work, so a stopped run waits about 6 h instead of repeating hourly. Deploying this adds one cron trigger (Free plan: 5 per account).
+
+## Measured (27 Dec)
+`workerd` through miniflare, wall time for one collector run with local stand-ins: 200 kB page 46 ms, 600 kB 60 ms, 1.45 MB 96 ms, 32,000 unclosed `<script>` 26 ms (978 ms before). Parse alone in Node: 600 kB about 5 ms warm, 8 ms cold; 1.45 MB about 18 ms. **Local runtimes do not enforce or report the plan's CPU limit. Edge CPU time is not measured, and large pages may exceed 10 ms on the Free plan.**
+
+## Open risks
+| Risk | State |
+|---|---|
+| CPU on the Free plan | **Open.** Contained to the collector, not removed |
+| JSON/API sources are not checked against `robots.txt` | **Open** (confirmed: only the feed URL is requested). Decide: apply robots, or treat a written API permission as covering it |
+| Permission evidence | **Open.** Any non-empty text is accepted (confirmed with `"x"`). Keep the written permission outside the Worker and review it before adding a source |
+| Run Now and cron overlap | **Open** (reproduced): a failing run that ends last replaces the successful run's status, error and history. Sheet rows were not duplicated in the test |
+| Run Now CPU | Run Now is an HTTP request with the same 10 ms limit |

@@ -30,6 +30,7 @@ node test_brent_reliability.mjs
 node test_brent_sheet_first.mjs
 node test_solar_market.mjs
 node test_solar_collector.mjs
+node test_solar_collector_limits.mjs
 node test_brent_ui.mjs
 node test_brent_history.mjs
 node test_market_colors.mjs

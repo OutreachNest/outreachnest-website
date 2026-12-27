@@ -2930,10 +2930,11 @@ function sadmReloadSolar(fresh){      // resolves true/false, never rejects: a f
 async function sadmFetchSolar(){
   try {
     var r = await fetch('/api/solar', { headers:{'Referer': window.location.href}, cache:'no-store', signal: AbortSignal.timeout(25000) });
-    if(!r.ok) return {};
+    if(!r.ok) return sadmUnusableRead();
     var d = await r.json();
     // 'unavailable' and a saved copy mean the Sheet was not read: not an empty list, and not current data.
-    if(!d || !Array.isArray(d.allItems) || d.source === 'unavailable' || d.source === 'kv-cache' || d.stale) return {};
+    // An expired session gets the public answer, which is often the saved copy: check the session before calling it a Sheet failure.
+    if(!d || !Array.isArray(d.allItems) || d.source === 'unavailable' || d.source === 'kv-cache' || d.stale) return sadmUnusableRead();
     // Without a valid session the API still answers 200, with the public list only (no record versions). Never show that as the editor's list.
     if(!d.allItems.length || d.allItems.some(function(i){ return !i.rev; })){
       var v = null;
@@ -2944,6 +2945,13 @@ async function sadmFetchSolar(){
     }
     return { data:d };
   } catch(e) { return {}; }
+}
+async function sadmUnusableRead(){
+  var v = null;
+  try { v = await sadmSessionCheck(); } catch(e) {}
+  if(v && v.status === 401) return { expired:true };
+  if(!v || !v.ok) return { uncertain:true };
+  return {};
 }
 // Edit and Delete tabs: records and their buttons appear only for a successfully loaded list.
 function sadmShowLists(){ sadmShowDelList(); sadmShowEditList(); }

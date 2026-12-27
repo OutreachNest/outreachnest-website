@@ -110,7 +110,7 @@ function getParam(n){
 }
 const slug=getParam('p');
 const post=window.POSTS.find(x=>x.slug===slug) || window.POSTS[0];
-document.title = post.title + " — OutreachNest";
+document.title = (post.title + " — OutreachNest").length <= 60 ? post.title + " — OutreachNest" : post.title;
 document.getElementById('aCat').textContent=post.cat;
 document.getElementById('aTitle').textContent=post.title;
 document.getElementById('aAuthor').textContent=post.author;

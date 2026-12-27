@@ -743,9 +743,11 @@ async function handlePostPage(request, env, ctx, slug) {
 
   // ── v28 permanent fix: posts-data.json is the single source of truth ──────
   let postData = null;
+  let postsLoaded = false;
   try {
     if (dataResp && dataResp.ok) {
       const allPosts = await dataResp.json();
+      postsLoaded = true;
       postData = allPosts.find(p => p.slug === slug) || null;
     }
   } catch (e) {
@@ -764,11 +766,13 @@ async function handlePostPage(request, env, ctx, slug) {
       /<meta\s+name="robots"[^>]*>/i,
       '<meta name="robots" content="noindex, follow">'
     );
+    // A real 404, not a "soft 404". 503 if the post list could not be read, so a
+    // valid new post is not reported as missing during a temporary fault.
     return new Response(noindexHtml, {
-      status: 200,
+      status: postsLoaded ? 404 : 503,
       headers: {
         "Content-Type": "text/html; charset=UTF-8",
-        "Cache-Control": "public, max-age=60",
+        "Cache-Control": postsLoaded ? "public, max-age=60" : "no-store",
       },
     });
   }
@@ -4032,6 +4036,10 @@ const __siteWorker = {
         return Response.redirect("https://getoutreachnest.com/blog/" + SLUG_REDIRECTS[blogSlugMatch[1]], 301);
       }
       return handlePostPage(request, env, ctx, blogSlugMatch[1]);
+    }
+
+    if (url.pathname === "/post" && !url.searchParams.get("p")) {
+      return Response.redirect("https://getoutreachnest.com/blog", 301);
     }
 
     if (url.pathname === "/post") {

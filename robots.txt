@@ -3,12 +3,8 @@ User-agent: *
 Allow: / 
 Disallow: /admin.html
 Disallow: /admin
-Disallow: /*?utm_*
-Disallow: /*?href=*
-Disallow: /*?ref=*
-Disallow: /*?via=*
 
-# Allow AI-powered SEARCH bots (appear in AI-generated search results — good for SEO)
+# AI crawlers that are allowed (AI search, assistants and SEO tools)
 User-agent: GPTBot
 Allow: /
 
@@ -78,7 +74,7 @@ Allow: /
 User-agent: DotBot
 Allow: /
 
-# Block pure AI TRAINING scrapers (no SEO benefit — these only harvest data for model training)
+# Blocked crawlers
 User-agent: CCBot
 Disallow: /
 

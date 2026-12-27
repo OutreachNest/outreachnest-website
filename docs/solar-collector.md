@@ -5,6 +5,8 @@ Status: built on a branch. Not merged, not deployed, never run against a real we
 **The framework is not operational until an authorized real source has been fetched successfully, its data has been written to the actual Google Sheet, and that data has been read back from it.** Passing tests do not change this.
 
 ## Flow
+The collection itself runs inside a Durable Object (instance `solar-market-exec-v1` of `SvLimiter`); the Worker only passes the request on.
+
 Source -> extractor -> category adapter (panel, inverter, battery) -> validation -> "Solar Market" tab (append only) -> read-back -> KV -> `/api/solar-market`.
 Runs from its own cron trigger at :30 (once per PKT day, only while enabled) and from Run Now. The hourly :00 trigger keeps the Fuel, Brent and other jobs. Manual Add/Edit/Delete use a different tab and are unchanged.
 
@@ -29,8 +31,19 @@ Runs from its own cron trigger at :30 (once per PKT day, only while enabled) and
 - Some sites may refuse requests from Cloudflare.
 
 ## To go live
-1. Written permission. 2. Install the Apps Script routes (`docs/apps-script-install.md`, part A; if a "Solar Market" tab with 11 columns exists, rename it first).
-3. Merge and deploy. 4. Set the secret; enable; Run Now. 5. Compare the Sheet rows with the source pages, then decide on public display.
+Follow `docs/solar-go-live.md` (approvals, steps, acceptance checklist, rollback). If a "Solar Market" tab with 11 columns exists, rename it first.
+
+## Sources (terms checked 27 Dec 2026; none has given permission)
+| Source | What its pages or terms say | Contact |
+|---|---|---|
+| roshanex.pk | Panel, inverter, battery prices with update dates; written authorization required | info@roshanex.pk |
+| w11stop.com | Prior written consent required; some pages contradicted each other | info@w11stop.com |
+| solarpriceinpakistan.com | No copying without written permission | contact form |
+| pakistansolarprices.com | No republishing or commercial use; dates doubtful | info@pakistansolarprices.com |
+| solarpricepakistan.com.pk | Credited reference of the index allowed; substantial commercial reproduction needs written permission; automation not addressed | info@solarpricepakistan.com.pk |
+| solarguide.pk | Attributed quoting allowed; no substantial copying or scraping; price ranges, some dates old | info@solarguide.pk |
+
+No authorized API or JSON feed was found for any of them. No profile has been run against a real page.
 
 ## Production state (read-only check, 27 Dec 2026, about 20:55 PKT)
 | Link in the chain | State |
@@ -44,7 +57,7 @@ Runs from its own cron trigger at :30 (once per PKT day, only while enabled) and
 | Authorized source | None |
 
 ## Tests are simulated
-`tests_price_ext/test_solar_run_lock.mjs` covers simultaneous starts, expiry, failures, stale owners, late results and the Sheet fence. `tests_price_ext/test_solar_collector.mjs` runs the real `_worker.js` and the repository `Code.gs` together, through `/api/solar-auto/run` and `scheduled()`. Google Sheets, KV, the network and the source pages are stand-ins (synthetic fixtures). **Actual live-source tests: none.** The Run Now button's call to the route was checked by reading `market.html`; no browser test clicks it with a source configured.
+`tests_price_ext/test_solar_run_lock.mjs` covers simultaneous starts, expiry, failures, stale owners, late results and the Sheet fence. `tests_price_ext/test_solar_collector.mjs` runs the real `_worker.js` and the repository `Code.gs` together, through `/api/solar-auto/run` and `scheduled()`. Google Sheets, KV, the network and the source pages are stand-ins (synthetic fixtures). **Actual live-source tests: none.** `tests_price_ext/test_solar_manager_browser.mjs` clicks Enable and Run Now in headless Chrome with a synthetic source and checks the row is written and read back.
 
 ## Security review (self-review by the author, not independent)
 Checked: admin session and same-origin needed for Run/Enable/Disable; no request without a recorded permission; HTTPS and listed host only for HTML; no redirects for HTML or JSON; source URLs (which may hold keys) not sent to the browser; formula-like text dropped and new cells stored as text; public and editor output escaped.
@@ -72,16 +85,18 @@ The page is read in one forward scan (`smScan`), with no backtracking patterns o
 | robots.txt rules | 1,000 |
 
 ## Isolation
-The collector runs only in the `30 * * * *` invocation. A CPU-limit stop there cannot stop the `0 * * * *` jobs. The attempt is recorded before the work, so a stopped run waits about 6 h instead of repeating hourly. Deploying this adds one cron trigger (Free plan: 5 per account).
+Scheduled collection starts only from the `30 * * * *` invocation and runs in the Durable Object. A CPU-limit stop there cannot stop the `0 * * * *` jobs. The attempt is recorded before the work, so a stopped run waits about 6 h instead of repeating hourly. Deploying this adds one cron trigger (Free plan: 5 per account).
 
 ## Measured (27 Dec)
-`workerd` through miniflare, wall time for one collector run with local stand-ins: 200 kB page 46 ms, 600 kB 60 ms, 1.45 MB 96 ms, 32,000 unclosed `<script>` 26 ms (978 ms before). Parse alone in Node: 600 kB about 5 ms warm, 8 ms cold; 1.45 MB about 18 ms. **Local runtimes do not enforce or report the plan's CPU limit. Edge CPU time is not measured, and large pages may exceed 10 ms on the Free plan.**
+`workerd` through miniflare, wall time for one collector run with local stand-ins: 200 kB page 46 ms, 600 kB 60 ms, 1.45 MB 96 ms, 32,000 unclosed `<script>` 26 ms (978 ms before). Parse alone in Node: 600 kB about 5 ms warm, 8 ms cold; 1.45 MB about 18 ms. After the move into the Durable Object (wall time): 200 kB 91 ms, 600 kB 96 ms, 1.45 MB 151 ms.
+
+**Local runtimes do not enforce or report the plan's CPU limit, and edge CPU time is not measured.** Cloudflare documents a 30 s default CPU limit for SQLite-backed Durable Objects, but the same page also says Workers plan limits apply to them. Treat the Free plan as unproven until the first real run. If it fails: use JSON feeds only, or move to Workers Paid.
 
 ## Open risks
 | Risk | State |
 |---|---|
-| CPU on the Free plan | **Open.** Contained to the collector, not removed |
+| CPU on the Free plan | **Open.** Collection moved into a Durable Object; unproven until measured after deploy |
 | JSON/API sources are not checked against `robots.txt` | **Open** (confirmed: only the feed URL is requested). Decide: apply robots, or treat a written API permission as covering it |
 | Permission evidence | **Open.** Any non-empty text is accepted (confirmed with `"x"`). Keep the written permission outside the Worker and review it before adding a source |
 | Run Now and cron overlap | **Fixed in this branch**, tested locally (simulated suite and `workerd`); not verified on Cloudflare or a live Apps Script |
-| Run Now CPU | Run Now is an HTTP request with the same 10 ms limit |
+| Run Now CPU | Run Now passes the work to the same Durable Object; same open question |

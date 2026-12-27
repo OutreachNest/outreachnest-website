@@ -1942,6 +1942,7 @@ function renderSolarEquipment(){
 // ── Solar Prices (fetched from /api/solar — weekly updated via cron) ─────────
 // No placeholder prices: the board is drawn only from verified records returned by /api/solar (allItems).
 var SOLAR={panels:[],inverters:[],batteries:[],others:[],allItems:[],source:'none',updatedAt:null};
+var solarEditorLoaded=false;   // set once the signed-in editor has loaded SOLAR: a late public response must not replace it
 // Fetch live solar prices from /api/solar (populated weekly by Cloudflare cron)
 (function(){
   var dot = document.getElementById('solar-live-dot');
@@ -1954,6 +1955,7 @@ var SOLAR={panels:[],inverters:[],batteries:[],others:[],allItems:[],source:'non
         if(typeof renderSolarTicker==='function') renderSolarTicker();
         return;
       }
+      if(solarEditorLoaded) return;
       SOLAR=d;
       // Green blinking dot = live data from real source; red = fallback only
       if(dot){
@@ -2552,6 +2554,7 @@ function sadmShowSignedIn(info){
   sadmUnlocked = !!info; sadmRole = info ? info.role : null;
   document.getElementById('sadm-step2').style.display = sadmUnlocked ? 'block' : 'none';
   document.getElementById('sadm-step1').style.display = sadmUnlocked ? 'none' : 'block';
+  if(!info) sadmDropLoads();   // signed out / session ended: answers still on the way are ignored
   if(info){
     document.getElementById('sadm-who').textContent = info.name + ' (' + (info.role==='solar_admin' ? 'admin' : 'editor') + ')';
     var canDel = (info.permissions||[]).indexOf('solar:delete') >= 0;
@@ -2559,7 +2562,7 @@ function sadmShowSignedIn(info){
     document.getElementById('sadm-auto-actions').style.display = canDel ? 'flex' : 'none';   // admin only; the server enforces it
     sadmSwitchTab('add');
     // The public /api/solar carries verified records only; a signed-in verifier gets every row, so refetch for the delete list.
-    sadmReloadSolar().then(function(){ var p=document.getElementById('sadm-pane-del'); if(p && p.style.display!=='none') sadmBuildDelList(); });
+    sadmReloadSolar(true);
   }
 }
 function sadmMsg(code, status){
@@ -2630,6 +2633,7 @@ function sadmKeyFor(path, bodyObj){
   return { k: k, id: sadmKeys[k] };
 }
 
+function sadmSessionCheck(opts){ return fetch('/api/verifier-session', Object.assign({ credentials:'same-origin' }, opts)); }
 async function openSolarAdmin(){
   document.getElementById('sadm-err').style.display='none';
   document.getElementById('sadm-pass').value='';
@@ -2643,7 +2647,7 @@ async function openSolarAdmin(){
   ov.style.display='flex';
   sadmShowSignedIn(null);
   try {            // restore an existing server session (cookie); a hint only
-    var r = await fetch('/api/verifier-session', { credentials:'same-origin' });
+    var r = await sadmSessionCheck();
     if(r.ok){ var d = await r.json(); if(d && d.ok) sadmShowSignedIn(d); }
   } catch(e) {}
   setTimeout(function(){ (sadmUnlocked ? document.getElementById('sadm-name') : document.getElementById('sadm-id')).focus(); },100);
@@ -2666,7 +2670,7 @@ function sadmSwitchTab(tab){
     document.getElementById('sadm-tab-'+t).classList.toggle('active', tab===t);
     document.getElementById('sadm-pane-'+t).style.display = tab===t ? 'block' : 'none';
   });
-  if(tab==='del') sadmBuildDelList();
+  if(tab==='del'){ sadmReloadSolar(); sadmShowDelList(); }   // never draw the list from the copy already in memory
   if(tab==='edit'){ sadmBuildEditList(); sadmReloadSolar().then(sadmBuildEditList); }
   if(tab==='auto') sadmLoadAuto();
 }
@@ -2805,13 +2809,61 @@ function sadmClassify(r){
   return { kind:'failed', msg: sadmMsg(d.error, r.status) };
 }
 var NET_UNKNOWN = 'Network masla — jawab nahi mila. Save ho bhi sakta hai; wohi button dobara dabayen (safe retry).';
-async function sadmReloadSolar(){      // a failed refresh never turns a confirmed write into an error
+// Editor record loading. One request at a time: a second caller joins the one in flight. fresh=true (after a write) starts a new
+// request, because an older one may hold data from before the write; only the newest request may change SOLAR or the screen.
+var sadmLoadSeq = 0, sadmInflight = null, sadmLatest = null, sadmListState = 'idle';   // idle | loading | ready | error
+function sadmDropLoads(){ sadmLoadSeq++; sadmInflight = null; sadmLatest = null; sadmListState = 'idle'; var b=document.getElementById('sadm-del-list'); if(b) b.textContent=''; }
+function sadmReloadSolar(fresh){      // resolves true/false, never rejects: a failed refresh never turns a confirmed write into an error
+  if(!fresh && sadmInflight) return sadmInflight;
+  var seq = ++sadmLoadSeq;
+  sadmListState = 'loading'; sadmShowDelList();
+  var p = sadmFetchSolar().then(function(res){
+    if(seq !== sadmLoadSeq) return sadmLatest || false;   // superseded: report the newer request's result instead
+    sadmInflight = null;
+    if(res.expired){
+      sadmShowSignedIn(null);
+      var e = document.getElementById('sadm-err'); e.textContent = '❌ ' + sadmMsg('unauthenticated'); e.style.display = 'block';
+      return false;
+    }
+    if(res.data){ SOLAR = res.data; solarEditorLoaded = true; if(typeof renderSolarTicker==='function') renderSolarTicker(); }
+    sadmListState = res.data ? 'ready' : 'error'; sadmShowDelList();
+    return !!res.data;
+  });
+  sadmInflight = p; sadmLatest = p;
+  return p;
+}
+async function sadmFetchSolar(){
   try {
-    var sResp = await fetch('/api/solar', { headers:{'Referer': window.location.href} });
-    var sData = await sResp.json();
-    if(sData && sData.panels) { SOLAR = sData; if(typeof renderSolarTicker==='function') renderSolarTicker(); }
-    return true;
-  } catch(e) { return false; }
+    var r = await fetch('/api/solar', { headers:{'Referer': window.location.href}, cache:'no-store', signal: AbortSignal.timeout(25000) });
+    if(!r.ok) return {};
+    var d = await r.json();
+    // 'unavailable' and a saved copy mean the Sheet was not read: not an empty list, and not current data.
+    if(!d || !Array.isArray(d.allItems) || d.source === 'unavailable' || d.source === 'kv-cache' || d.stale) return {};
+    // Without a valid session the API still answers 200, with the public list only (no record versions). Never show that as the editor's list.
+    if(!d.allItems.length || d.allItems.some(function(i){ return !i.rev; })){
+      var v = await sadmSessionCheck({ cache:'no-store', signal: AbortSignal.timeout(10000) });
+      if(v.status === 401) return { expired:true };
+      if(!v.ok) return {};
+    }
+    return { data:d };
+  } catch(e) { return {}; }
+}
+// Delete tab: records and their delete buttons appear only for a successfully loaded list.
+function sadmShowDelList(){
+  var box = document.getElementById('sadm-del-list');
+  if(!box) return;
+  if(sadmListState === 'ready'){ sadmBuildDelList(); return; }
+  box.textContent = '';
+  if(sadmListState === 'idle') return;
+  var failed = sadmListState === 'error';
+  box.appendChild(sadmEl('div', failed ? '❌ Records load nahi huay — Sheet abhi parhi nahi ja saki. Koi cheez badli nahi.' : '⏳ Sheet se taaza records load ho rahe hain…',
+    'font-size:12px;padding:12px;color:' + (failed ? '#f87171' : '#facc15')));
+  if(failed){
+    var again = sadmEl('button', '🔄 Dobara koshish karein', 'background:#1a2a18;color:#a3c4a8;border:1px solid #2a3d28;padding:6px 12px;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer');
+    again.type = 'button'; again.id = 'sadm-del-retry';
+    again.addEventListener('click', function(){ sadmReloadSolar(true); });
+    box.appendChild(again);
+  }
 }
 var sadmBusy = false;                   // one write at a time: duplicate clicks cannot start a second operation
 
@@ -2851,9 +2903,13 @@ async function sadmSave(){
     if(r.status === 401){ sadmShowSignedIn(null); }
     var c = sadmClassify(r);
     if(c.kind === 'unknown'){ st.style.color='#facc15'; st.textContent='⚠️ ' + c.msg; return; }
-    if(c.kind === 'failed'){ st.style.color='#f87171'; st.textContent='❌ ' + c.msg; return; }
+    if(c.kind === 'failed'){
+      st.style.color='#f87171'; st.textContent='❌ ' + c.msg;
+      if(/^(stale_record|record_not_found|category_move_incomplete)$/.test(String(r.data.error))) sadmReloadSolar(true);
+      return;
+    }
     delete sadmKeys[kk.k];
-    var reloaded = await sadmReloadSolar();
+    var reloaded = await sadmReloadSolar(true);
     st.style.color='#4ade80';
     if(editing){ sadmCancelEdit(true); document.getElementById('sadm-tab-add').classList.add('active'); }
     st.textContent='✅ "'+name+'" ('+cat+') save request qabool hui. Rs '+price.toLocaleString()+c.note+(r.data.auditFinalized===false?' (audit confirm nahi)':'')+(reloaded?'':' (list refresh nahi hui — page reload karein)');
@@ -2892,7 +2948,7 @@ function sadmBuildDelList(){
   if(!allItems.length){
     var empty = document.createElement('div');
     empty.style.cssText = 'color:#6b8f72;font-size:12px;padding:12px';
-    empty.textContent = '⏳ Pehle solar data load ho to — thodi der baad try karo';
+    empty.textContent = 'Sheet mein koi record nahi.';
     box.appendChild(empty);
     return;
   }
@@ -2953,7 +3009,7 @@ async function sadmDeleteItem(cat, name, cleanup){
   // The server deletes only the exact version that was shown. Without it nothing is sent.
   if(!it.rev){
     sadmBusy = true;
-    try { if(await sadmReloadSolar()) sadmBuildDelList(); } finally { sadmBusy = false; }
+    try { await sadmReloadSolar(true); } finally { sadmBusy = false; }
     st.style.color='#f87171'; st.textContent='❌ Kuch delete nahi hua: is record ka version load nahi tha. List check karke Delete dobara dabayen (zaroorat ho to page reload karke sign in karein).';
     return;
   }
@@ -2969,14 +3025,13 @@ async function sadmDeleteItem(cat, name, cleanup){
   try {
     var r;
     try { r = await sadmApi('/api/solar-delete', body, kk.id); }
-    catch(ne) { st.style.color='#facc15'; st.textContent='⚠️ Network masla — jawab nahi mila. Delete ho bhi sakta hai; wohi button dobara dabayen (safe retry).'; return; }
+    catch(ne) { st.style.color='#facc15'; st.textContent='⚠️ Network masla — jawab nahi mila. Delete ho bhi sakta hai; list dekhein, record mojood ho to Delete dobara dabayen (safe retry).'; sadmReloadSolar(true); return; }
     if(r.status === 401){ sadmShowSignedIn(null); }
     var c = sadmClassify(r);
-    if(c.kind === 'unknown'){ st.style.color='#facc15'; st.textContent='⚠️ ' + c.msg; return; }
-    if(c.kind === 'failed'){ st.style.color='#f87171'; st.textContent='❌ ' + c.msg; return; }
+    if(c.kind === 'unknown'){ st.style.color='#facc15'; st.textContent='⚠️ ' + c.msg; sadmReloadSolar(true); return; }
+    if(c.kind === 'failed'){ st.style.color='#f87171'; st.textContent='❌ ' + c.msg; if(r.status !== 401) sadmReloadSolar(true); return; }
     delete sadmKeys[kk.k];
-    var reloaded = await sadmReloadSolar();
-    if(reloaded) sadmBuildDelList();
+    var reloaded = await sadmReloadSolar(true);
     var unsure = r.data.readback==='unavailable';
     st.style.color = unsure ? '#facc15' : '#4ade80'; st.textContent=(unsure?'⚠️ "':'✅ "')+name+'" delete request qabool hui'+(r.data.readback==='confirmed'?' (Sheet se dobara parh kar confirm: row nahi hai)':r.data.readback==='unavailable'?' (⚠ Sheet read-back nahi ho saka — Sheet check karein)':'')+(r.data.status==='already_applied'?' (item pehle hi nahi tha)':'')+c.note+(reloaded?'':' (list refresh nahi hui — page reload karein)')+'.';
   } finally { sadmBusy = false; }

@@ -1806,10 +1806,11 @@ function svValidateEdit(body) {
   return { value: Object.assign(r.value, { originalCategory: body.originalCategory, expectRev: body.expectRev, reverified: body.reverified }) };
 }
 // Current Sheet rows with evidence (authenticated read). null = could not be read; callers must not guess.
-async function svReadRows(env) {
+async function svReadRows(env, why) {
   try {
     const r = await fetch(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ secret: env.FUEL_API_SECRET, action: 'solar-read-v2' }), signal: AbortSignal.timeout(SV_LOOKUP_TIMEOUT_MS) });
     const d = JSON.parse(await r.text());
+    if (why) why.reply = d;
     return d && d.ok === true && d.solarSchema === SOLAR_SCHEMA && Array.isArray(d.items) ? d.items : null;
   } catch (e) { return null; }
 }
@@ -1823,6 +1824,8 @@ const svRev = (i) => svSha256Hex(JSON.stringify(SV_REV_FIELDS.map((k) => String(
 // True when the row already holds exactly what this request wants to save (a retry of a save that did land).
 const svHolds = (i, v) => i.status === 'verified' && Number(i.price) === v.price &&
   ['unit', 'brand', 'model', 'specs', 'source', 'sourceCount', 'lastVerified', 'gstTreatment'].every((k) => String(i[k] == null ? '' : i[k]) === String(v[k]));
+// True when an Add New asks for what the row already holds. A four-field (legacy) add matches only an unverified row without evidence.
+const svUnchanged = (i, v) => v.brand ? svHolds(i, v) : !i.status && !i.brand && Number(i.price) === v.price && String(i.unit) === v.unit;
 // Rules for an edit, judged against the rows as they are now (call while holding the write lock). The item name is the record ID.
 async function svEditCheck(rows, v) {
   const hit = rows.filter((i) => svSame(i, v.originalCategory, v.name));
@@ -1913,6 +1916,10 @@ async function svHandleWrite(op, request, url, env) {
     if (body.createOnly !== true) return svErr(400, 'bad_create_only');
     guard.createOnly = true; delete body.createOnly;
   }
+  // /api/solar-update is add-only, with or without the flag: an old cached page or a direct call must never change an existing row.
+  // Changes go through /api/solar-edit, which requires the revision the editor loaded.
+  // Kept out of `guard` on purpose: guard is part of the payload hash, and a same-key retry must hash as it did before this rule.
+  const addOnly = op === 'solar-upsert';
   if (op === 'solar-delete' && body && Object.prototype.hasOwnProperty.call(body, 'expectRev')) {
     if (typeof body.expectRev !== 'string' || !SV_REV_RE.test(body.expectRev)) return svErr(400, 'bad_revision');
     guard.expectRev = body.expectRev; delete body.expectRev;
@@ -1942,10 +1949,11 @@ async function svHandleWrite(op, request, url, env) {
 
   // One solar write at a time (Durable Object lease), so the row checked below cannot be changed by another editor before it is written.
   // The same request (same verifier and Idempotency-Key) may take its own lease again: that is a safe retry.
+  const forget = async () => { try { if (existing) await env.LICENSE_KV.put(idemKey, JSON.stringify(existing), { expirationTtl: 86400 }); else await env.LICENSE_KV.delete(idemKey); } catch (e) {} };
   const lock = { name: 'solar-write', owner: `${verifier.id}:${keyHash}` };
   const got = await svLimiter(env, 'lock', Object.assign({ ttlMs: SV_LOCK_TTL_MS }, lock));
   if (!got || !got.ok) {
-    try { await env.LICENSE_KV.delete(idemKey); } catch (e) {}
+    await forget();
     return got ? svErr(409, 'write_in_progress', { retryable: true }) : svErr(503, 'limiter_unavailable');
   }
   let keepLock = false;   // set when the Sheet may still be writing: the lease then runs out by itself
@@ -1960,26 +1968,47 @@ async function svHandleWrite(op, request, url, env) {
   if (v.brand) Object.assign(rec, { brand: v.brand, model: v.model, specs: v.specs, source: v.source, sourceCount: v.sourceCount, lastVerified: v.lastVerified, status: v.status, gstTreatment: v.gstTreatment });
   if (op === 'solar-edit') Object.assign(rec, { originalCategory: v.originalCategory, reverified: v.reverified });
   try { await svAuditPut(env, auditKey, rec); }
-  catch (e) { try { await env.LICENSE_KV.delete(idemKey); } catch (e2) {} return svErr(503, 'audit_unavailable'); }
+  catch (e) { await forget(); return svErr(503, 'audit_unavailable'); }
   // Previous price (read-only GET, bounded); recorded in the final audit record. Failure never blocks the edit.
   const prev = await svLookupPrev(env, op === 'solar-edit' ? { category: v.originalCategory, name: v.name } : v);
   rec.prevPrice = prev.prevPrice; rec.prevLookup = prev.prevLookup;
 
   // Always checked, also for a retry that still holds its lease: a lease does not prove that an earlier attempt wrote anything.
   // A retry passes only on what the Sheet shows (row already exactly as requested, row unchanged, or row already gone).
-  if (guard.createOnly || guard.expectRev) {
-    const rows = await svReadRows(env);
-    let err = rows === null ? 'read_failed' : null;
+  // A delete that carries no revision cannot be checked against the Sheet. Retrying it after an unknown outcome is only safe while
+  // this request still holds its lease; after that the row may be a newer one, so it is refused and the list must be reloaded.
+  if (op === 'solar-delete' && !guard.expectRev && existing && existing.state !== 'failed' && !got.resumed) {   // 'unknown', or 'reserved' left by a killed request
+    await forget();
+    const fin = await svAuditFinalize(env, auditKey, rec, 'rejected', 'retry_expired');
+    return svErr(409, 'stale_record', { retryable: false, auditFinalized: fin, ref: idemRef });
+  }
+  if (addOnly || guard.expectRev) {
+    let same = false;   // Add New of exactly what the row already holds: nothing is written again
+    const why = {}, rows = await svReadRows(env, why);
+    let err = rows === null ? 'read_failed' : null, errStatus = 0;
+    // A failed read keeps the same code the write itself would have reported (outdated script, refused secret).
+    const d = why.reply;
+    if (err && d && typeof d === 'object') {
+      if (d.solarSchema !== SOLAR_SCHEMA && !/busy|lock|unauthori|secret|forbidden/i.test(String(d.error || ''))) { err = 'upstream_script_outdated'; errStatus = 502; }
+      else if (d.ok !== true) [err, errStatus] = svUpstreamCode(d.error);
+    }
     if (!err) {
       const hit = rows.filter((i) => svSame(i, v.category, v.name));
-      if (guard.createOnly && hit.length && !(hit.length === 1 && svHolds(hit[0], v))) err = 'record_exists';
+      if (addOnly && hit.length > 1) err = 'duplicate_record';
+      else if (addOnly && hit.length) { if (svUnchanged(hit[0], v)) same = true; else err = 'record_exists'; }
       if (guard.expectRev && hit.length === 1 && (await svRev(hit[0])) !== guard.expectRev) err = 'stale_record';
     }
     if (err) {
       if (got.resumed) keepLock = true;   // an earlier attempt may still be writing: a refused retry does not release its lease
       await setIdem('failed', err);
       const fin = await svAuditFinalize(env, auditKey, rec, 'rejected', err);
-      return svErr(err === 'read_failed' ? 502 : 409, err, { retryable: err === 'read_failed', auditFinalized: fin, ref: idemRef });
+      return svErr(errStatus || (err === 'read_failed' ? 502 : 409), err, { retryable: err === 'read_failed' || err === 'upstream_busy', auditFinalized: fin, ref: idemRef });
+    }
+    if (same) {
+      try { await svSolarDirty(env); } catch (e) {}
+      await setIdem('done', 'already_applied');
+      const fin = await svAuditFinalize(env, auditKey, rec, 'already_applied', 'found_complete');
+      return svJson(200, { ok: true, status: 'already_applied', verified: !!v.brand, auditFinalized: fin, ref: idemRef });
     }
   }
 

@@ -62,6 +62,8 @@ const priv = async () => (await req('/api/solar', { headers: { Referer: ORIGIN +
 const day = (off) => new Date(Date.now() + 5 * 3600000 - off * 86400000).toISOString().slice(0, 10);
 const legacy = { category: 'Panels', name: 'ZZ-TEST Panel', price: 100, unit: 'per panel' };
 const full = { ...legacy, brand: 'ZZ', model: 'T1', specs: '1W', source: 'Test quotation (not real)', sourceCount: 1, lastVerified: day(0), status: 'verified', gstTreatment: 'unknown' };
+// 27 Dec 2026 (intentional): /api/solar-update is add-only now, so tests that changed an existing row use /api/solar-edit with the row's revision.
+const update = async (o) => write('/api/solar-edit', { ...o, originalCategory: o.category, expectRev: (await priv()).allItems.find((i) => i.name === o.name).rev, reverified: true });
 const snap = () => JSON.stringify(GS.sheet.rows.filter((r) => LEGACY.some((l) => l[1] === r[1])).map((r) => r.slice(0, 5)));
 const before = snap();
 
@@ -94,14 +96,16 @@ const row = () => GS.sheet.rows[1];
 const frozen = () => JSON.stringify(GS.sheet.rows);
 let keep = frozen();
 r = await write('/api/solar-update', { ...legacy, price: 999 });
-t('four-field write onto a verified row is refused (409), sheet untouched', r.s === 409 && r.b.error === 'upstream_evidence_required' && frozen() === keep);
+t('four-field write onto a verified row is refused (409), sheet untouched', r.s === 409 && r.b.error === 'record_exists' && frozen() === keep);
 t('...and the old verified price stays public', (await pub()).allItems[0]?.price === 100);
 r = await write('/api/solar-update', { ...full, price: 999, source: '' });
 t('partial evidence is rejected before the script is called', r.s === 400 && frozen() === keep);
 r = await write('/api/solar-update', { ...full, price: 101 });
+t('a complete record sent to the add route cannot change the row either', r.s === 409 && r.b.error === 'record_exists' && frozen() === keep);
+r = await update({ ...full, price: 101 });
 t('complete update is accepted and re-verified', r.s === 200 && r.b.verified === true && (await pub()).allItems[0].price === 101);
 r = await write('/api/solar-update', { ...full, price: 5, model: 'T9' });
-t('same name with a different model -> identity_conflict, nothing written', r.s === 409 && r.b.error === 'upstream_identity_conflict' && row()[2] === 101);
+t('same name with a different model -> refused, nothing written', r.s === 409 && r.b.error === 'record_exists' && row()[2] === 101);
 
 // ---- manual Sheet edits
 for (const [col, label, val] of [[2, 'price', 777], [8, 'source', 'typed by hand'], [10, 'verification date', day(1)], [1, 'name', 'Renamed'], [14, 'signature', 'forged']]) {
@@ -113,7 +117,7 @@ for (const [col, label, val] of [[2, 'price', 777], [8, 'source', 'typed by hand
 await kv.delete('solar_prices');
 t('restoring the cells restores verification', (await pub()).allItems.length === 1);
 row()[2] = 777;
-r = await write('/api/solar-update', { ...full, price: 102 });
+r = await update({ ...full, price: 102 });
 t('a full re-verification repairs a modified row', r.s === 200 && (await pub()).allItems[0].price === 102);
 t('the signature never leaves the script (public or verifier)', !JSON.stringify([await pub(), await priv()]).includes(row()[14]));
 
@@ -146,7 +150,7 @@ for (const kind of ['throw-half', 'drop-cell']) {
 // ---- duplicates and delete safety
 GS.sheet.rows.push(row().slice()); keep = frozen(); await kv.delete('solar_prices');
 r = await write('/api/solar-update', { ...full, price: 600 });
-t('duplicate category/name: update refused, nothing changed', r.s === 409 && r.b.error === 'upstream_duplicate_record' && frozen() === keep);
+t('duplicate category/name: update refused, nothing changed', r.s === 409 && r.b.error === 'duplicate_record' && frozen() === keep);
 r = await write('/api/solar-delete', { category: 'Panels', name: '  zz-test   PANEL ' });
 t('duplicate category/name: delete refused, no row removed', r.s === 409 && frozen() === keep);
 GS.sheet.rows.pop();

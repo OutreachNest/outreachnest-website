@@ -197,4 +197,70 @@ t('test records hidden by default, including look-alike spelling', !(await pub()
   t('timed-out Add New that landed: retry confirms it from the Sheet, one row', a.s === 504 && b.s === 200 && rows().length === 1);
 }
 
+// /api/solar-update is add-only, with or without createOnly (old cached page, direct authenticated call).
+{
+  const L = { category: 'Panels', name: 'Longi 550W Mono PERC', price: 28500, unit: 'per panel' };
+  const ev = { brand: 'QA', model: 'M1', specs: '1W', source: 'Test only', sourceCount: 1, lastVerified: day(2), status: 'verified', gstTreatment: 'unknown' };
+  const V = { category: 'Panels', name: 'QA-ITEM Overwrite', price: 100, unit: 'per panel', ...ev };
+  const at = (name) => GS.sheet.rows.filter((x) => x[1] === name);
+  const snapshot = () => JSON.stringify(GS.sheet.rows);
+  const realFetch = globalThis.fetch; let upserts = 0, fail = null;
+  globalThis.fetch = async (u, o) => { const b = o && o.body ? JSON.parse(o.body) : {}; if (fail) fail(b); if (b.action === 'solar-upsert-v2') upserts++; return realFetch(u, o); };
+  const send = (path, body, key = crypto.randomUUID()) => req(path, { method: 'POST', headers: { ...base, Cookie: cookie, 'Idempotency-Key': key, 'X-Request-Time': String(Date.now()) }, body: JSON.stringify(body) });
+  const reset = () => { fail = null; upserts = 0; GS = script('v40'); for (const k of [...kv.m.keys()]) kv.m.delete(k); env.SV_LIMITER = LIM.forKv({}); };
+  const refused = async (label, body) => { const before = snapshot(), n = upserts; const x = await send('/api/solar-update', body); t('no overwrite: ' + label, x.s === 409 && x.b.error === 'record_exists' && snapshot() === before && upserts === n); };
+
+  reset();
+  await refused('legacy row, new price (old page shape)', { ...L, price: 1 });
+  await refused('legacy row, new unit', { ...L, unit: 'per unit' });
+  await refused('legacy row, complete record', { ...L, ...ev, price: 1 });
+  await refused('legacy row, look-alike spelling', { ...L, name: '  longi 550w  MONO perc ', price: 1 });
+  let before = snapshot(); let x = await send('/api/solar-update', L);
+  t('identical legacy add: reported already applied, nothing rewritten', x.s === 200 && x.b.status === 'already_applied' && snapshot() === before && upserts === 0);
+  x = await send('/api/solar-update', V);
+  t('a new record without the flag is still added', x.s === 200 && at(V.name).length === 1);
+  await refused('verified row, new price', { ...V, price: 5 });
+  await refused('verified row, four fields', { category: V.category, name: V.name, price: 5, unit: V.unit });
+  await refused('verified row, same price but new source', { ...V, source: 'Other' });
+  at(V.name)[0][2] = 777;
+  await refused('hand-modified row', { ...V, price: 100 });
+
+  // Unknown outcome of a four-field add that did land: the same key is confirmed from the Sheet, not written twice.
+  reset(); const N = { category: 'Panels', name: 'QA-ITEM Four', price: 7, unit: 'per panel' }; let key = crypto.randomUUID();
+  const passthrough = globalThis.fetch; let lost = true;
+  globalThis.fetch = async (u, o) => { const out = await passthrough(u, o); if (lost && /solar-upsert-v2/.test((o && o.body) || '')) { lost = false; const e = new Error('t'); e.name = 'TimeoutError'; throw e; } return out; };
+  let a = await send('/api/solar-update', N, key); let b = await send('/api/solar-update', N, key); globalThis.fetch = passthrough;
+  t('unknown outcome, landed: retry confirms it, one write, one row', a.s === 504 && b.s === 200 && b.b.status === 'already_applied' && upserts === 1 && at(N.name).length === 1);
+
+  // Delete without a revision (old cached page), outcome unknown, lease expired, row changed: the retry must not delete it.
+  reset(); await send('/api/solar-update', V); key = crypto.randomUUID(); const D = { category: V.category, name: V.name };
+  fail = (body) => { if (body.action === 'solar-delete-v2') { const e = new Error('t'); e.name = 'TimeoutError'; throw e; } };
+  a = await send('/api/solar-delete', D, key); fail = null;
+  const rev0 = (await priv()).allItems.find((i) => i.name === V.name).rev;
+  b = await send('/api/solar-edit', { ...V, price: 222, originalCategory: 'Panels', expectRev: rev0, reverified: true });
+  t('unknown outcome: another write waits while the lease lives', a.s === 504 && b.b.error === 'write_in_progress');
+  const realNow = Date.now; Date.now = () => realNow() + 121000;
+  b = await send('/api/solar-edit', { ...V, price: 222, originalCategory: 'Panels', expectRev: rev0, reverified: true });
+  t('lease expiry: writes work again', b.s === 200 && at(V.name)[0][2] === 222);
+  const late = await send('/api/solar-delete', D, key);
+  t('late retry of an unknown delete without a revision is refused, row kept', late.s === 409 && late.b.error === 'stale_record' && at(V.name).length === 1 && at(V.name)[0][2] === 222);
+  const lateAgain = await send('/api/solar-delete', D, key);
+  t('...and stays refused on every further retry', lateAgain.b.error === 'stale_record' && at(V.name).length === 1);
+  // Same rule when the first request was killed and left only a 'reserved' record.
+  const k3 = crypto.randomUUID(); const sha = (x) => crypto.createHash('sha256').update(x).digest('hex');
+  await kv.put('solar_idem:editor-01:' + sha(k3), JSON.stringify({ payloadHash: sha(JSON.stringify({ op: 'solar-delete', category: V.category, name: V.name, price: null, unit: null })), state: 'reserved', ts: Date.now() - 3600000 }));
+  const crashed = await send('/api/solar-delete', D, k3);
+  t('retry of a delete left reserved by a killed request is refused, row kept', crashed.b.error === 'stale_record' && at(V.name).length === 1);
+  const stale = await send('/api/solar-edit', { ...V, price: 333, originalCategory: 'Panels', expectRev: rev0, reverified: true });
+  t('an edit holding the old revision cannot overwrite after expiry', stale.b.error === 'stale_record' && at(V.name)[0][2] === 222);
+  Date.now = realNow;
+
+  // Add, Edit and Delete of one record at the same moment: exactly one of the changing requests acts.
+  reset(); await send('/api/solar-update', V); const rv = (await priv()).allItems.find((i) => i.name === V.name).rev;
+  const all = await Promise.all([send('/api/solar-update', { ...V, price: 1, createOnly: true }), send('/api/solar-edit', { ...V, price: 2, originalCategory: 'Panels', expectRev: rv, reverified: true }), send('/api/solar-delete', { ...D, expectRev: rv })]);
+  const acted = all.slice(1).filter((y) => y.s === 200).length;
+  t('concurrent Add/Edit/Delete: Add never wins, one of Edit/Delete acts, no extra row', all[0].s === 409 && acted === 1 && at(V.name).length === (all[2].s === 200 ? 0 : 1));
+  globalThis.fetch = realFetch;
+}
+
 summary('solar safety');

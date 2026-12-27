@@ -189,8 +189,10 @@ async function worker(W, secret = FUEL) {
   let r = await w.write('/api/solar-delete', id); t('new Worker: modified row -> 409 upstream_modified_row', r.s === 409 && r.b.error === 'upstream_modified_row');
   r = await w.write('/api/solar-delete', { ...id, cleanup: 'yes' }); t('new Worker: cleanup must be boolean true', r.s === 400 && !!row(GS));
   r = await w.write('/api/solar-delete', { ...id, cleanup: true }); t('new Worker: admin cleanup delete works and is audited', r.s === 200 && !row(GS) && (await w.audits()).some((a) => a.cleanup === true && a.outcome === 'ok')); }
-{ const w = await worker(NEW); GS = seeded(); GS.sheet.faults = { write: F(2, { partial: 3 }) };
-  const r = await w.write('/api/solar-update', { ...client, price: 555 });
+// 27 Dec 2026 (intentional): /api/solar-update is add-only now, so tests that changed an existing row use /api/solar-edit with the row's revision.
+const update = async (w, o) => w.write('/api/solar-edit', { ...o, originalCategory: o.category, expectRev: (await w.priv()).allItems.find((i) => i.name === o.name).rev, reverified: true });
+{ const w = await worker(NEW); GS = seeded(); const cur = (await w.priv()).allItems[0].rev; GS.sheet.faults = { write: F(2, { partial: 3 }) };
+  const r = await w.write('/api/solar-edit', { ...client, price: 555, originalCategory: client.category, expectRev: cur, reverified: true });
   const a = (await w.audits())[0];
   t('new Worker: restore_failed is a distinct 502; diagnostics in the audit only', r.s === 502 && r.b.error === 'upstream_restore_failed' && a.outcome === 'restore_failed' && a.upstreamDetail.originalError === 'write failed' && !/write failed/.test(JSON.stringify(r.b))); }
 
@@ -252,8 +254,8 @@ const PRIVATE = /verifiedBy|Tester|"source":"Test only"|brand|model|specs|source
   await n.kv.delete('solar_prices'); }
 { GS = seeded(); const w = await worker(NEW); const p = await w.pub();
   t('R3-3 new Worker still receives verified records', p.allItems.length === 1 && p.allItems[0].verifiedBy === 'withheld'); }
-{ const w = await worker(NEW); GS = script(undefined, { readRoute: false }); const r = await w.write('/api/solar-update', client); const p = await w.pub();
-  t('R3-3 read route forgotten: the write works but nothing is published as verified', r.s === 200 && p.allItems.length === 0); }
+{ const w = await worker(NEW); GS = script(undefined, { readRoute: false }); const before = snap(GS); const r = await w.write('/api/solar-update', client); const p = await w.pub();
+  t('R3-3 read route forgotten: the write is refused (nothing can be checked) and nothing is published', r.b.error === 'upstream_script_outdated' && snap(GS) === before && p.allItems.length === 0); }
 // ---- R3-4. behaviour assumed about real Sheets (still a FAKE)
 { const g = script(); g.sheet.formulas['2:3'] = '=28000+500';
   g.sheet.faults = { write: { n: 1, partial: 3 } }; let wrote; const real = g.sheet.getRange.bind(g.sheet);
@@ -354,7 +356,7 @@ for (const [label, run] of [['delete', (g) => del(g)], ['update', (g) => up(g, {
   const c = await w.pubCached(); t('R5 cached copy is filtered, carries no verifier name or internal time', c.allItems.length === 1 && !/Tester|sheetAt|sheetRow/.test(JSON.stringify(c)));
   const stored = JSON.parse(await w.kv.get('solar_prices')); stored.sheetAt -= 61000; await w.kv.put('solar_prices', JSON.stringify(stored)); await w.pubCached();
   t('R5 copy older than 60s is refreshed from the Sheet', CALLS.length === 1);
-  await w.write('/api/solar-update', { ...client, price: 111 }); CALLS = []; const n = await w.pubCached();
+  await update(w, { ...client, price: 111 }); CALLS = []; const n = await w.pubCached();
   t('R5 a write drops the copy, so the new price shows at once', CALLS.length === 1 && n.allItems[0].price === 111);
   const aged = JSON.parse(await w.kv.get('solar_prices')); aged.sheetAt -= 61000; await w.kv.put('solar_prices', JSON.stringify(aged)); await w.kv.delete('solar_written_at');
   POST_DOWN = true; CALLS = []; await w.pubCached(); const first = CALLS.length; await w.pubCached(); POST_DOWN = false;

@@ -177,8 +177,13 @@ try {
   skew = 0;
 
   await fresh(); unverified(); await tab('del');
-  await page.route('**/api/verifier-logout', (r) => r.abort()); await signOut(); await page.unroute('**/api/verifier-logout');
+  await page.route('**/api/verifier-logout', (r) => r.abort()); await signOut();
   t('sign-out with a failed logout request: the page still drops the signed-in data', !(await memory()).rev && !(await memory()).names.includes('QA-UNVERIFIED'));
+  t('failed logout is reported', /confirm nahi/.test(await txt('sadm-err')));
+  await page.evaluate(() => closeSolarAdmin()); await page.click('.se-title a'); await page.waitForTimeout(900);
+  t('reopening does not silently restore the session while sign-out is unconfirmed', !(await vis('sadm-step2')) && /Sign out abhi/.test(await page.textContent('body')));
+  await page.unroute('**/api/verifier-logout'); await page.click('#sadm-verify-retry').catch(() => {}); await page.waitForTimeout(900);
+  t('retry completes the sign-out: sign-in form and session cookie removed', await vis('sadm-step1') && !(await ctx.cookies()).some((c) => c.name === '__Host-on_vsess'));
 
   await fresh(); let letWrite; await page.route('**/api/solar-update', async (route) => { const response = await route.fetch(); await new Promise((ok) => { letWrite = ok; }); await route.fulfill({ response }); });
   await tab('add', 100); await fill('QA-SLOW', 5); await page.click('#sadm-save-btn'); await page.waitForTimeout(800); await signOut();
@@ -197,6 +202,60 @@ try {
   failPublic(); await page.waitForTimeout(600);
   t('a late failure of the public request does not mark the board failed', await page.evaluate(() => _seFailed === false));
 
+  // ── Session verification (27 Dec): an unanswered or failed session check must hide records and block writes, then recover ──
+  let sess = 'ok'; const stuck = [];
+  await page.route('**/api/verifier-session', async (route) => {
+    if (sess === 'network') return route.abort();
+    if (sess === 'server') return route.fulfill({ status: 503, contentType: 'application/json', body: '{"ok":false,"error":"not_configured"}' });
+    if (sess === 'garbled') return route.fulfill({ status: 200, contentType: 'text/html', body: '<html>proxy</html>' });
+    if (sess === 'timeout') { stuck.push(route); return; }
+    return route.continue();
+  });
+  const close = () => page.evaluate(() => closeSolarAdmin());
+  const reopen = async (wait = 900) => { await close(); await page.click('.se-title a'); await page.waitForTimeout(wait); };
+  const retry = async () => { if (await page.$('#sadm-verify-retry')) { await page.click('#sadm-verify-retry').catch(() => {}); await page.waitForTimeout(900); } };
+  const locked = async () => (await page.$('#sadm-verify')) !== null && await vis('sadm-verify') && !(await vis('sadm-step2')) && !(await vis('sadm-step1'));
+  const clean = async () => { const m = await memory(); return !m.rev && !m.names.includes('QA-UNVERIFIED') && (await list()) === '' && (await editRows()) === 0; };
+
+  for (const kind of ['network', 'server', 'garbled', 'timeout']) {
+    sess = 'ok'; await fresh(); await addRecord('QA-KEEP', 100); unverified(); await startEdit('QA-KEEP'); await page.fill('#sadm-price', '4321');
+    if (kind === 'timeout') await page.evaluate(() => { SADM_CHECK_MS = 700; });
+    sess = kind; await reopen(1500);
+    t(kind + ': verification message with retry; panel and sign-in form hidden', await locked() && /verify nahi/.test(await txt('sadm-verify-msg')));
+    t(kind + ': no signed-in records left in the page', await clean());
+    const writes = upstream.length; await page.evaluate(async () => { await sadmSave(); await sadmDeleteItem('Panels', 'QA-KEEP'); });
+    t(kind + ': Save and Delete send nothing', upstream.length === writes && !!row('Panels', 'QA-KEEP') && row('Panels', 'QA-KEEP').price === 100);
+    await retry(); t(kind + ': retry that still fails stays locked', await locked() && await clean());
+    sess = 'ok'; await retry(); await page.waitForTimeout(600);
+    t(kind + ': retry after recovery restores the panel and the unfinished edit', await vis('sadm-step2') && (await page.inputValue('#sadm-price')) === '4321' && (await page.inputValue('#sadm-name')) === 'QA-KEEP' && await vis('sadm-edit-banner'));
+  }
+  while (stuck.length) await stuck.pop().abort().catch(() => {});
+
+  // Revision protection still applies to a recovered edit.
+  row('Panels', 'QA-KEEP').price = 150; await page.check('#sadm-reverified'); await page.click('#sadm-save-btn'); await page.waitForTimeout(1500);
+  t('recovered edit of a record changed meanwhile is still refused by the server', row('Panels', 'QA-KEEP').price === 150 && /baad badal gaya/.test(await txt('sadm-status')));
+
+  // The check made while loading a list (empty Sheet) fails: same lock.
+  sess = 'ok'; await fresh(); sheet.clear(); sess = 'network'; await tab('del', 1200);
+  t('session check during a list load fails: locked, not an empty list', await locked() && (await list()) === '');
+  await page.click('#sadm-verify-signin').catch(() => {}); await page.waitForTimeout(300);
+  t('from the locked state the sign-in form can be reached', await vis('sadm-step1'));
+
+  // Expiry while locked: retry says so and keeps the draft for the same verifier only.
+  sess = 'ok'; await fresh(); await addRecord('QA-DRAFT', 1); await tab('add', 100); await page.fill('#sadm-name', 'MY-DRAFT'); sess = 'network'; await reopen();
+  sess = 'ok'; skew = 3 * 3600 * 1000; await retry();
+  t('expired session found on retry: sign-in form with a message', await vis('sadm-step1') && /sign in/i.test(await txt('sadm-err')) && await clean());
+  skew = 0; await login('admin-01', PW['admin-01']);
+  t('same verifier signing in again keeps the unsaved form', (await page.inputValue('#sadm-name')) === 'MY-DRAFT');
+  skew = 3 * 3600 * 1000; await tab('del', 1500); skew = 0; await login('editor-01', PW['editor-01']);
+  t('a different verifier does not receive the previous form', (await page.inputValue('#sadm-name')) === '' && await vis('sadm-step2'));
+
+  // A slow check must not undo a sign-out or a newer sign-in.
+  sess = 'ok'; await fresh(); let answer; await page.route('**/api/verifier-session', async (route) => { const response = await route.fetch(); await new Promise((ok) => { answer = ok; }); await route.fulfill({ response }); });
+  await reopen(500); t('while the check is pending the signed-in records are already hidden', await locked() && await clean());
+  await page.click('#sadm-verify-signin').catch(() => {}); if (answer) answer(); await page.waitForTimeout(900);
+  t('a late successful check does not reopen the panel after leaving it', await vis('sadm-step1') && !(await memory()).rev);
+  await page.unroute('**/api/verifier-session', undefined).catch(() => {});
   t('no page errors', pageErrs.length === 0);
 } finally { await browser.close(); server.close(); fs.rmSync(certDir, { recursive: true, force: true }); }
 summary('solar delete refresh');

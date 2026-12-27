@@ -2436,6 +2436,12 @@ async function fadmSave(){
     </div>
 
     <!-- Verifier sign-in step (Phase A: server-side named accounts; no client-side password check) -->
+    <!-- Shown when the session cannot be confirmed: no records and no Edit/Delete until it is -->
+    <div id="sadm-verify" style="display:none">
+      <div id="sadm-verify-msg" role="alert" style="font-size:12px;line-height:1.6;margin-bottom:10px;color:#facc15"></div>
+      <button type="button" onclick="sadmCheckSession()" id="sadm-verify-retry" class="fadm-btn" style="background:#3a2d10;color:#f59e0b">🔄 Dobara check karein</button>
+      <button type="button" onclick="sadmShowSignedIn(null)" id="sadm-verify-signin" style="background:none;border:1px solid #3a3010;color:#a16207;border-radius:6px;padding:6px 10px;font-size:11px;cursor:pointer;margin-top:8px">Sign in screen</button>
+    </div>
     <div id="sadm-step1">
       <div class="fadm-label" style="margin-bottom:8px">Verifier ID</div>
       <input id="sadm-id" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" placeholder="e.g. editor-01" class="fadm-input" style="margin-bottom:10px">
@@ -2557,6 +2563,8 @@ var sadmCurrentCat = 'Panels';
 var sadmKeys = {};             // payload -> Idempotency-Key (kept for safe retries of the same action, dropped on success)
 
 function sadmShowSignedIn(info, keepData){   // keepData: only resetting the panel before the session is checked
+  sadmCheckSeq++; sadmUncertain = false;
+  document.getElementById('sadm-verify').style.display = 'none';
   sadmUnlocked = !!info; sadmRole = info ? info.role : null;
   document.getElementById('sadm-step2').style.display = sadmUnlocked ? 'block' : 'none';
   document.getElementById('sadm-step1').style.display = sadmUnlocked ? 'none' : 'block';
@@ -2569,7 +2577,13 @@ function sadmShowSignedIn(info, keepData){   // keepData: only resetting the pan
     var canDel = (info.permissions||[]).indexOf('solar:delete') >= 0;
     document.getElementById('sadm-tab-del').style.display = canDel ? '' : 'none';
     document.getElementById('sadm-auto-actions').style.display = canDel ? 'flex' : 'none';   // admin only; the server enforces it
-    sadmSwitchTab('add');
+    sadmSignOutPending = false;
+    var who = String(info.id || info.name) + '|' + info.role, resume = sadmOwner === who;
+    if(!resume){
+      if(sadmOwner !== null){ sadmClearDraft(); sadmSession++; }   // another verifier: nothing of the previous one is carried over
+      sadmOwner = who;
+      sadmSwitchTab('add');
+    }                                                             // same verifier: tab, form and unfinished edit stay as they were
     // The public /api/solar carries verified records only; a signed-in verifier gets every row, so refetch for the delete list.
     sadmReloadSolar(true);
   }
@@ -2642,24 +2656,74 @@ function sadmKeyFor(path, bodyObj){
   return { k: k, id: sadmKeys[k] };
 }
 
-function sadmSessionCheck(opts){ return fetch('/api/verifier-session', Object.assign({ credentials:'same-origin' }, opts)); }
+var SADM_CHECK_MS = 10000;
+function sadmSessionCheck(){ return fetch('/api/verifier-session', { credentials:'same-origin', cache:'no-store', signal: AbortSignal.timeout(SADM_CHECK_MS) }); }
+// sadmOwner: whose unsaved form is on screen. sadmUncertain: the session could not be confirmed. sadmCheckSeq: only the newest check counts.
+var sadmOwner = null, sadmUncertain = false, sadmCheckSeq = 0, sadmSignOutPending = false;
+function sadmClearDraft(){
+  sadmCancelEdit(true);
+  ['sadm-status','sadm-del-status','sadm-auto-status','sadm-auto-info'].forEach(function(i){ var e=document.getElementById(i); if(e) e.textContent=''; });
+  var q=document.getElementById('sadm-edit-search'); if(q) q.value='';
+}
+// Session state unknown (no answer, time-out, server error): signed-in records leave the page and nothing can be edited or deleted.
+// The unsaved form stays (hidden) so the same verifier can carry on after a successful retry. The server checks every write as before.
+function sadmSessionUncertain(msg){
+  sadmCheckSeq++;
+  sadmUncertain = true; sadmUnlocked = false; sadmRole = null;
+  document.getElementById('sadm-step1').style.display = 'none';
+  document.getElementById('sadm-step2').style.display = 'none';
+  document.getElementById('sadm-verify').style.display = 'block';
+  document.getElementById('sadm-verify-msg').textContent = msg;
+  sadmDropLoads();
+  sadmPurgeRecords();
+}
+var SADM_UNVERIFIED = '⚠️ Session verify nahi ho saka (network ya server masla). Records chupa diye gaye hain aur Edit/Delete band hai. Aap ka likha hua form mehfooz hai.';
+async function sadmSendLogout(){
+  try {
+    var late = new Promise(function(_, no){ setTimeout(no, SADM_CHECK_MS); });
+    var r = await Promise.race([sadmApi('/api/verifier-logout', {}, null), late]);
+    return r.status === 200;
+  } catch(e) { return false; }
+}
+// Ask the server whether the session is still good. Only a clear 401 means signed out; anything else that is not a confirmation is uncertain.
+async function sadmCheckSession(){
+  var had = sadmUnlocked || solarEditorLoaded || sadmUncertain;
+  if(had || sadmSignOutPending) sadmSessionUncertain('⏳ Session check ho raha hai…');
+  else sadmShowSignedIn(null, true);
+  var seq = sadmCheckSeq;
+  if(sadmSignOutPending){
+    var out = await sadmSendLogout();
+    if(seq !== sadmCheckSeq) return;
+    if(!out){ sadmSessionUncertain('⚠️ Sign out abhi server se confirm nahi hua. Network check karke dobara koshish karein.'); return; }
+    sadmSignOutPending = false; sadmShowSignedIn(null); return;
+  }
+  var d = null, expired = false;
+  try {
+    var r = await sadmSessionCheck();
+    if(r.status === 401) expired = true;
+    else if(r.ok) d = await r.json();
+  } catch(e) {}
+  if(seq !== sadmCheckSeq) return;   // signed in, signed out or checked again meanwhile
+  if(d && d.ok){ sadmShowSignedIn(d); return 'ok'; }
+  if(!expired){ sadmSessionUncertain(SADM_UNVERIFIED); return; }
+  sadmShowSignedIn(null);
+  if(had){ var e = document.getElementById('sadm-err'); e.textContent = '❌ ' + sadmMsg('unauthenticated'); e.style.display = 'block'; }
+}
 async function openSolarAdmin(){
   document.getElementById('sadm-err').style.display='none';
   document.getElementById('sadm-pass').value='';
-  document.getElementById('sadm-status').innerHTML='';
-  if(sadmEditing) sadmCancelEdit(true);
-  sadmSetCat('Panels');
-  document.getElementById('sadm-name').value='';
-  document.getElementById('sadm-price').value='';
-  sadmSwitchTab('add');
+  var keep = sadmUncertain;
   var ov=document.getElementById('solar-admin-overlay');
   ov.style.display='flex';
-  sadmShowSignedIn(null, true);
-  try {            // restore an existing server session (cookie); a hint only
-    var r = await sadmSessionCheck();
-    if(r.ok){ var d = await r.json(); if(d && d.ok) sadmShowSignedIn(d); }
-    else if(r.status === 401) sadmShowSignedIn(null);
-  } catch(e) {}
+  // Restore an existing server session (cookie). The form is reset only once the session is confirmed, so a failed check loses nothing.
+  if(await sadmCheckSession() === 'ok' && !keep){
+    document.getElementById('sadm-status').innerHTML='';
+    if(sadmEditing) sadmCancelEdit(true);
+    sadmSetCat('Panels');
+    document.getElementById('sadm-name').value='';
+    document.getElementById('sadm-price').value='';
+    sadmSwitchTab('add');
+  }
   setTimeout(function(){ (sadmUnlocked ? document.getElementById('sadm-name') : document.getElementById('sadm-id')).focus(); },100);
 }
 
@@ -2770,7 +2834,7 @@ async function sadmLoadAuto(){
   } catch(e) { st.style.color='#f87171'; st.textContent='❌ Status load nahi hua'; }
 }
 async function sadmAuto(action){
-  if(sadmBusy) return;
+  if(sadmBusy || !sadmUnlocked) return;
   var st = document.getElementById('sadm-auto-status');
   sadmBusy = true; st.style.color='#facc15'; st.textContent='⏳ …';
   try {
@@ -2802,9 +2866,16 @@ async function sadmVerify(){
 }
 
 async function sadmLogout(){
-  try { await sadmApi('/api/verifier-logout', {}, null); } catch(e) {}
-  sadmShowSignedIn(null);
+  var btn = document.getElementById('sadm-login-btn');
+  sadmOwner = null; sadmClearDraft();
+  sadmShowSignedIn(null);            // the page is cleared at once, before the server answers
   document.getElementById('sadm-id').value=''; document.getElementById('sadm-pass').value='';
+  var seq = sadmCheckSeq; btn.disabled = true;
+  var out = await sadmSendLogout();
+  btn.disabled = false;
+  if(out || seq !== sadmCheckSeq) return;
+  sadmSignOutPending = true;
+  var e = document.getElementById('sadm-err'); e.textContent = '⚠️ Sign out server se confirm nahi hua. Panel dobara kholne par phir koshish hogi.'; e.style.display = 'block';
 }
 
 // Classify a write response. Success is claimed ONLY when the server confirmed it; an in-progress or unknown outcome is never shown as success.
@@ -2826,6 +2897,9 @@ function sadmDropLoads(){ sadmLoadSeq++; sadmInflight = null; sadmLatest = null;
 // Sign-out or expired session: the signed-in records leave the page and the public list is loaded again.
 function sadmEndSession(){
   sadmSession++;
+  sadmPurgeRecords();
+}
+function sadmPurgeRecords(){
   if(!solarEditorLoaded) return;
   solarEditorLoaded = false;
   SOLAR = { panels:[], inverters:[], batteries:[], others:[], allItems:[], source:'none', updatedAt:null };
@@ -2845,6 +2919,7 @@ function sadmReloadSolar(fresh){      // resolves true/false, never rejects: a f
       var e = document.getElementById('sadm-err'); e.textContent = '❌ ' + sadmMsg('unauthenticated'); e.style.display = 'block';
       return false;
     }
+    if(res.uncertain){ sadmSessionUncertain(SADM_UNVERIFIED); return false; }
     if(res.data){ SOLAR = res.data; solarEditorLoaded = true; _seLoaded = true; _seFailed = false; if(typeof renderSolarTicker==='function') renderSolarTicker(); }
     sadmListState = res.data ? 'ready' : 'error'; sadmShowLists();
     return !!res.data;
@@ -2861,9 +2936,11 @@ async function sadmFetchSolar(){
     if(!d || !Array.isArray(d.allItems) || d.source === 'unavailable' || d.source === 'kv-cache' || d.stale) return {};
     // Without a valid session the API still answers 200, with the public list only (no record versions). Never show that as the editor's list.
     if(!d.allItems.length || d.allItems.some(function(i){ return !i.rev; })){
-      var v = await sadmSessionCheck({ cache:'no-store', signal: AbortSignal.timeout(10000) });
-      if(v.status === 401) return { expired:true };
-      if(!v.ok) return {};
+      var v = null;
+      try { v = await sadmSessionCheck(); } catch(e) {}
+      if(v && v.status === 401) return { expired:true };
+      if(!v || !v.ok) return { uncertain:true };
+      if(d.allItems.length) return {};          // signed in, yet rows without a version: not a usable list
     }
     return { data:d };
   } catch(e) { return {}; }
@@ -2900,7 +2977,7 @@ function sadmShowEditList(){
 var sadmBusy = false;                   // one write at a time: duplicate clicks cannot start a second operation
 
 async function sadmSave(){
-  if(sadmBusy) return;
+  if(sadmBusy || !sadmUnlocked) return;
   var cat   = sadmCurrentCat;
   var name  = document.getElementById('sadm-name').value.trim();
   var price = Number(document.getElementById('sadm-price').value);
@@ -3036,7 +3113,7 @@ function sadmBuildDelList(){
 }
 
 async function sadmDeleteItem(cat, name, cleanup){
-  if(sadmBusy) return;
+  if(sadmBusy || !sadmUnlocked) return;
   var it = ((SOLAR && SOLAR.allItems) || []).filter(function(i){ return i.category===cat && i.name===name; })[0] || {};
   var st = document.getElementById('sadm-del-status');
   // The server deletes only the exact version that was shown. Without it nothing is sent.

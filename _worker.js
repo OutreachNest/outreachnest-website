@@ -2229,6 +2229,7 @@ export class SvLimiter {
   async fetch(request) {
     const op = new URL(request.url).pathname.replace(/^\//, '');
     let b; try { b = JSON.parse(await request.text()); } catch (e) { return new Response('bad', { status: 400 }); }
+    if (op === 'run-exec') return smExecOp(this.env, b);   // the collection itself (parsing runs in this object, not in the Worker)
     if (op.startsWith('run-')) return smRunOp(this.state, this.env, op.slice(4), b);   // Solar market run lock (separate named instance)
     if (op === 'lock' || op === 'unlock') {   // lease used to serialise solar writes; stored under 'l:', apart from the counters
       if (!b || typeof b.name !== 'string' || !b.name || b.name.length > 60 || typeof b.owner !== 'string' || !b.owner || b.owner.length > 120) return new Response('bad', { status: 400 });
@@ -4404,7 +4405,7 @@ const __siteWorker = {
     // Solar market collection has its own trigger (SM_CRON): if it exceeds its CPU limit, only that invocation is stopped.
     // It runs once a day, and only when an administrator has switched it on AND permitted feeds are set.
     if (event && event.cron === SM_CRON) {
-      ctx.waitUntil(runSolarAuto(env).catch(e => console.error('[solar-market] cron error:', e && e.message)));
+      ctx.waitUntil(smExec(env).catch(e => console.error('[solar-market] cron error:', e && e.message)));
       return;
     }
     ctx.waitUntil(fetchAndSaveFuelRates(env));
@@ -5250,6 +5251,24 @@ async function smRunCall(env, op, body) {
     return await res.json();
   } finally { clearTimeout(timer); }
 }
+// ── Where the collection runs ── Inside its own SvLimiter instance, so page parsing uses the Durable Object's CPU allowance, not the
+// Worker's (10 ms on Workers Free). Separate from the lock instance, which it calls. Edge CPU for this has to be measured after deploy.
+const SM_EXEC_NAME = 'solar-market-exec-v1';
+async function smExecOp(env, b) {
+  const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'Content-Type': 'application/json' } });
+  try { return json({ ok: true, result: await runSolarAuto(env, { force: !!(b && b.force) }) }); }
+  catch (e) { return json({ ok: false, error: String(e && e.message || e).slice(0, 150) }, 500); }
+}
+async function smExec(env, opts) {
+  const ns = env.SV_LIMITER;
+  if (!ns) return { skipped: 'lock-unavailable' };
+  let res;
+  try { res = await ns.get(ns.idFromName(SM_EXEC_NAME)).fetch('https://sv-limiter/run-exec', { method: 'POST', body: JSON.stringify({ force: !!(opts && opts.force) }) }); }
+  catch (e) { throw new Error('collector object failed: ' + String(e && e.message || e).slice(0, 80)); }
+  const out = await res.json();
+  if (!out.ok) throw new Error(out.error || 'collector failed');
+  return out.result;
+}
 async function solarMarketSheet(env, fetchFn, body) {
   const res = await fetchFn(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(Object.assign({ secret: env.FUEL_API_SECRET }, body)), signal: AbortSignal.timeout(30000) });
@@ -5390,7 +5409,9 @@ async function svHandleAuto(action, request, url, env) {
     await env.LICENSE_KV.put(idemKey, '{"state":"done"}', { expirationTtl: 86400 });
   } catch (e) { return svErr(503, 'audit_unavailable'); }
   if (action === 'run') {
-    const r = await runSolarAuto(env, { force: true });
+    let r;
+    try { r = await smExec(env, { force: true }); }
+    catch (e) { console.error('[solar-market] run now error:', e && e.message); return svErr(502, 'run_failed'); }
     if (r.skipped === 'already-running') return svErr(409, 'already_running');
     if (r.skipped === 'lock-unavailable') return svErr(503, 'run_lock_unavailable');
     if (r.skipped) return svErr(409, r.skipped === 'disabled' ? 'automation_disabled' : 'run_skipped');

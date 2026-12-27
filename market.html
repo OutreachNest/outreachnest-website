@@ -2799,7 +2799,7 @@ function sadmCancelEdit(silent){
 }
 
 // ── Automatic updates ─────────────────────────────────────────────────
-var SADM_AUTO_ERR = { no_authorized_sources:'Koi authorized source set nahi. Pehle written permission wala feed chahiye.', automation_disabled:'Automation Disabled hai. Pehle Enable karein.', already_running:'Already running — ek run chal raha hai. Thori dair baad Refresh karein.', run_lock_unavailable:'Run lock available nahi; koi run start nahi hua.' };
+var SADM_AUTO_ERR = { no_authorized_sources:'Koi authorized source set nahi. Pehle written permission wala feed chahiye.', automation_disabled:'Automation Disabled hai. Pehle Enable karein.', already_running:'Already running — ek run chal raha hai. Thori dair baad Refresh karein.', run_lock_unavailable:'Run lock available nahi; koi run start nahi hua.', run_failed:'Run mukammal nahi hua. Refresh karke status check karein.' };
 function sadmRenderAuto(d){
   var box = document.getElementById('sadm-auto-info'); box.textContent = '';
   function line(label, value, color){ var p = sadmEl('div'); p.appendChild(sadmEl('b', label + ': ')); p.appendChild(sadmEl('span', value, color ? 'color:'+color : '')); box.appendChild(p); }

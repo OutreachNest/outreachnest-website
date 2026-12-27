@@ -27,7 +27,7 @@ export function makeLimiterFactory(SvLimiter) {
         if (stats.bad) return new Response('boom', { status: 500 });
         return inst.fetch(new Request(u, init));
       } }),
-      _store: store, _stats: stats, _inst: inst, _getAlarm: () => alarm,
+      _store: store, _stats: stats, _inst: inst, _bind(e) { inst.env = e; return this; }, _getAlarm: () => alarm,
     };
     return ns;
   }

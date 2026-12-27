@@ -31,6 +31,7 @@ function world() {
   const kv = new FakeKV(); kv.m.set('solar_auto_enabled', 'on');
   const env = { LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs',
     SOLAR_MARKET_FEEDS: JSON.stringify([{ name: 'API', url: FEED, permission: 'test' }]) };
+  env.SV_LIMITER._bind(env);
   const w = { kv, env, props, gs, calls: [], actions: [], price: 40, source: null, script: null,
     reply: price => new Response(JSON.stringify({ published: day(), items: [{ category: 'panel', model: 'Lock 585W', spec: 'x', unit: 'PKR/W', price }] })),
     post: body => new Response(vm.runInContext('doPost', gs)({ postData: { contents: body } }).getContent()) };
@@ -115,6 +116,17 @@ for (const late of ['failure', 'success']) {
 { const w = world(); w.script = async (b, raw) => { const j = await w.post(raw).json(); delete j.fence; return new Response(JSON.stringify(j)); };
   const r = await w.run();
   t('a Sheet script without fencing is refused before any write', r.ok === false && /fencing/.test(w.status().error) && !w.actions.includes('solar-market-upsert') && !w.lock()); }
+
+// ── the cron trigger hands the work to the collector object: the Worker invocation itself fetches and parses nothing ──
+{ const w = world(); const seen = [];
+  const env = { ...w.env, SV_LIMITER: { idFromName: n => n, get: n => ({ fetch: async (u, i) => { seen.push([n, u.split('/').pop(), i.body]); return new Response(JSON.stringify({ ok: true, result: {} })); } }) } };
+  globalThis.fetch = w.fetchFn; const jobs = []; await W.default.scheduled({ cron: '30 * * * *' }, env, { waitUntil: p => jobs.push(p) }); await Promise.all(jobs);
+  t('cron: one call to the collector object (not forced), no outbound request from the Worker', seen.length === 1 && seen[0][0] === 'solar-market-exec-v1' && seen[0][1] === 'run-exec' && seen[0][2] === '{"force":false}' && !w.calls.length); }
+
+// ── the Sheet read stays small: newest row per product and source, however long the history ──
+{ const w = world(); for (let d = 0; d < 40; d++) { w.price = 40 + (d % 3); const r = await w.run(); if (!r.ok) throw new Error('run ' + d); now += 86400e3; }
+  const read = await w.post(JSON.stringify({ secret: 'fs', action: 'solar-market-read', fence: Number.MAX_SAFE_INTEGER })).json();
+  t('40 days of runs: history kept in the tab, one row returned to the Worker', w.rows().length === 40 && read.rows.length === 1 && Number(read.rows[0].price) === 40 + (39 % 3)); }
 
 // ── lock service unavailable: fail closed ──
 for (const mode of ['missing', 'fail', 'bad']) {

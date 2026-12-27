@@ -27,6 +27,7 @@ let puts = []; const kv = { m: new Map(), async get(k, type) { const v = this.m.
 const A = 'https://feed-a.test/p.json', B = 'https://feed-b.test/p.json';
 kv.m.set('solar_auto_enabled', 'on');   // collection is off until an administrator enables it
 const env = { SV_LIMITER: LIM.forKv(kv), SOLAR_MARKET_PUBLIC: 'yes', LICENSE_KV: kv, APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SESSION_SECRET: 's', ADMIN_PASS: 'x', ASSETS: { fetch: async () => new Response('a') } };
+env.SV_LIMITER._bind(env);
 let now = Date.parse('2026-12-20T01:00:00Z'); const RealNow = Date.now; Date.now = () => now; const log = console.log; console.error = console.warn = () => {};
 const cron = async () => { const p = []; console.log = () => {}; await W.scheduled({ cron: '30 * * * *' }, env, { waitUntil: x => p.push(x) }); await Promise.allSettled(p); console.log = log; };
 const smPuts = () => puts.filter(k => k.startsWith('solar_market')).length;

@@ -54,7 +54,7 @@ for (const [name, f, want] of [['HTML page', feed('woocommerce'), /page too larg
 const real = globalThis.fetch, log = console.log, err = console.error, warn = console.warn;
 async function cron(expr, sourceBehaviour) {
   const kv = new FakeKV(), calls = []; kv.m.set('solar_auto_enabled', 'on');
-  const env = { LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SOLAR_MARKET_FEEDS: JSON.stringify([feed('woocommerce')]) };
+  const env = { LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SOLAR_MARKET_FEEDS: JSON.stringify([feed('woocommerce')]) }; env.SV_LIMITER._bind(env);
   globalThis.fetch = async u => { calls.push(String(u)); if (String(u).startsWith('https://shop.test')) return sourceBehaviour(); return new Response('{}', { status: 503 }); };
   console.log = console.error = console.warn = () => {};
   const jobs = []; await W.default.scheduled({ cron: expr }, env, { waitUntil: p => jobs.push(p) }); const settled = await Promise.allSettled(jobs);
@@ -71,7 +71,7 @@ t('hourly trigger: the collector is not run at all', !hourly.calls.some(u => u.s
 t('hourly trigger: Brent still runs and records its own status', hourly.kv.m.has('brent_status'));
 // A run that is stopped part way (as by the CPU limit) leaves a record, and the next hourly run does not ask the source again.
 { const kv = new FakeKV(), calls = []; kv.m.set('solar_auto_enabled', 'on');
-  const env = { LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SOLAR_MARKET_FEEDS: JSON.stringify([feed('woocommerce')]) };
+  const env = { LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SOLAR_MARKET_FEEDS: JSON.stringify([feed('woocommerce')]) }; env.SV_LIMITER._bind(env);
   globalThis.fetch = async u => { calls.push(String(u)); return new Promise(() => {}); };   // never answers
   const run = () => W.default.scheduled({ cron: '30 * * * *' }, env, { waitUntil() {} });
   await run(); await new Promise(z => setTimeout(z, 30));

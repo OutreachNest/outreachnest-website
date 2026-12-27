@@ -1463,6 +1463,15 @@ function smRows_(sh) {
   });
 }
 function smId_(r) { return [r.category, r.model, r.spec, r.unit, r.city].concat(r.gst || []).concat([r.source, r.published]).join('|').toLowerCase(); }
+// Newest observation per product and source. The tab keeps all history; the Worker only needs the latest of each.
+function smLatest_(rows) {
+  var latest = {};
+  rows.forEach(function(r) {
+    var k = [r.category, r.model, r.spec, r.unit, r.city].concat(r.gst || []).concat([r.source]).join('|').toLowerCase();
+    if (!latest[k] || latest[k].published < r.published) latest[k] = r;
+  });
+  return Object.keys(latest).map(function(k) { return latest[k]; });
+}
 // Fencing for collector runs (caller holds the script lock): a token lower than one already seen belongs to a superseded run.
 function smFence_(token) {
   if (!(typeof token === 'number' && token > 0 && token % 1 === 0)) throw new Error('missing run token');
@@ -1493,7 +1502,7 @@ function handleSolarMarketUpsert_(body) {
   } catch (err) { return jsonOut_({ ok: false, error: err.message }); }
 }
 function handleSolarMarketRead_(body) {
-  try { var fence = smFence_(body.fence); return jsonOut_({ ok: true, action: 'solar-market-read', fence: fence, rows: smRows_(smSheet_()) }); }
+  try { var fence = smFence_(body.fence); return jsonOut_({ ok: true, action: 'solar-market-read', fence: fence, rows: smLatest_(smRows_(smSheet_())) }); }
   catch (err) { return jsonOut_({ ok: false, error: err.message }); }
 }
 // ==== SOLAR_MARKET END ====

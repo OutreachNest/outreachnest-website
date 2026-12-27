@@ -14,6 +14,11 @@ The editor (✏️ on the Solar board) has four tabs. Sign-in uses the existing 
 - **Revision token:** signed-in reads give each row `rev`, a hash of every editable field. Edit requires it and Delete checks it. Any change since loading, including a hand edit in the Sheet, gives `stale_record`.
 - After a timeout the lease is kept until it expires, because the script may still be writing. The same request can retry at once; other writes wait up to 2 minutes.
 
+## Add New (`/api/solar-update`)
+Add-only, with or without `createOnly`. An existing row is never changed through it: the answer is `record_exists` (or `already_applied`, with nothing written, when the row already holds exactly the same data). Two rows with one name give `duplicate_record`. The Sheet is read first, so a failed read refuses the save.
+
+**Compatibility cost:** a page opened before the deploy can still add new items, but saving over an existing item is refused. Reload and use Edit Existing.
+
 ## Edit rules (enforced by the Worker)
 - The item name is the record ID and cannot be changed.
 - Any change to price or evidence needs the "re-checked" tick. Legacy rows always need it.
@@ -50,9 +55,11 @@ No path removes the old row before the new one has been read back. "Both" is a v
 
 ## Remaining risks
 - The lock covers the website editor only. A hand edit in the Sheet made in the seconds between the Worker's check and the script's write is overwritten. Closing this needs a revision check inside the Apps Script.
-- `/api/solar-update` without `createOnly` still overwrites (kept for compatibility, for example a page opened before the deploy). The new editor always sends `createOnly` from Add New. It is serialised by the lock but not revision-checked.
+- Delete without a revision is still accepted (a page opened before the deploy, or a direct authenticated call), so it can delete a row that changed after it was listed. A same-key retry of such a delete is refused once its lease is gone.
+- A category move that stops half-way can leave both rows visible until Save is pressed again or one is deleted.
 - A request the script executes more than 2 minutes late could land after a newer edit.
-- The Durable Object lock is tested with an in-memory stand-in, not on Cloudflare.
+- The Durable Object lock is tested with an in-memory stand-in and local workerd (Miniflare 4, compatibility date 2026-08-06, not the configured 2026-11-01), not on Cloudflare.
+- Live Apps Script Version 41 was compared by its documented hash and `main`'s patch file; the PR Worker was not run against the live deployment.
 
 ## Still needed for automatic updates
 | Item | Status |
@@ -82,7 +89,7 @@ Run: `sh tests_price_ext/run_all.sh` (with `set -e` relaxed so every suite runs)
 
 | Run | Result |
 |---|---|
-| This branch | New: price manager 41/41, safety 38/38, manager browser 14/14. Existing: 3 failures |
+| This branch | New: price manager 41/41, safety 62/62, manager browser 14/14. Existing: 3 failures |
 | `main` baseline | The same 3 failures (brent-reliability 1, solar admin security 2: byte-identity against old commits) |
 | New failures | None |
 
@@ -96,5 +103,16 @@ To check that nothing is hidden, the unchanged `main` tests were also run agains
 | brent-ui fetch list | The page has one new request, `/api/solar-auto/status` | That one URL is excluded from the comparison |
 
 An earlier commit on this branch renamed the fixtures instead; that was reverted.
+
+**Changed for the add-only rule (assertions changed, not only fixtures):**
+
+| Test | Change |
+|---|---|
+| admin security, end-to-end, recovery | Steps that changed an existing row through `solar-update` now use `solar-edit` with the row revision, and add assertions that `solar-update` refuses |
+| admin security R2 | A new key with the same data now answers `already_applied` instead of `updated` |
+| admin security R5 | Audit records are at least the number of script writes (a repeat that writes nothing is still audited) |
+| admin security mock | Answers the authenticated read and stores evidence fields; the read is switched off for the old KV comparison (G1) |
+| end-to-end refusal codes | `record_exists` and `duplicate_record` from the Worker replace the script's `evidence_required`, `identity_conflict`, `duplicate_record` |
+| recovery R3-3 (read route forgotten) | Was: write works but nothing is published as verified. Now: write is refused |
 
 The `safety` suite includes a control: with the lock removed, two simultaneous edits both report success and one value is lost.

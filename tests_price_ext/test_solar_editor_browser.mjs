@@ -93,11 +93,13 @@ try {
     { category: '<b id="inj-cat">Other</b>', name: '"><script>window.__xss=3</script>', price: 1000, unit: 'per unit' },
   ];
   // 27 Dec 2026: Delete is only sent for a row that carries a revision.
-  await page.evaluate((items) => { SOLAR = { allItems: items.map((i) => ({ ...i, rev: '0'.repeat(64) })), panels: [], inverters: [], batteries: [] }; }, evil);
-  await page.click('#sadm-tab-del'); await page.waitForTimeout(500);
+  // The Delete tab always reads the Sheet again, so the hostile rows come from the (fake) Sheet, not from a value injected into the page.
+  sheet.clear(); for (const i of evil) sheet.set(rk(i), i);
+  await page.click('#sadm-tab-del'); await page.waitForTimeout(700);
   const inj = await page.evaluate(() => ({ xss: window.__xss || 0, injected: document.querySelectorAll('#sadm-del-list img, #sadm-del-list script, #sadm-del-list b, #sadm-del-list i').length, rows: document.querySelectorAll('#sadm-del-list .sadm-item-row').length, text: document.getElementById('sadm-del-list').textContent }));
   t('XSS hostile item names, units and categories are shown as literal text: no element injected, no script run', inj.xss === 0 && inj.injected === 0 && inj.rows === 3 && inj.text.includes('<img src=x onerror=') && inj.text.includes('</script>') && inj.text.includes('<b id="inj-cat">'));
   let sentBody = null; await page.route('**/api/solar-delete', async (route) => { sentBody = JSON.parse(route.request().postData()); await route.continue(); });
+  sheet.clear();   // the rows disappear after the list was drawn: the server must reject the delete
   await page.locator('#sadm-del-list button').nth(1).click(); await page.waitForTimeout(800); await page.unroute('**/api/solar-delete');
   t('XSS the delete button sends the EXACT item name (quote characters cannot break out of a handler); the server then rejects it safely', sentBody && sentBody.name === "x'),window.__xss=2,('" && (await page.evaluate(() => window.__xss || 0)) === 0 && /ka?hi|Item name|nahi|reject|Request fail|ijazat/i.test(await txt('sadm-del-status')));
 
@@ -143,8 +145,8 @@ try {
   // ── admin delete through the UI ──
   reset(); sheet.set('panels|admin del panel', { category: 'Panels', name: 'Admin Del Panel', price: 7000, unit: 'per panel' });
   // 27 Dec 2026: a row without a revision is never sent for delete (checked first), so the list is then loaded from the server.
-  await page.evaluate(() => { SOLAR = { allItems: [{ category: 'Panels', name: 'Admin Del Panel', price: 7000, unit: 'per panel' }], panels: [], inverters: [], batteries: [] }; });
-  await page.click('#sadm-tab-del'); await page.waitForTimeout(400); let sent = 0; await page.route('**/api/solar-delete', async (route) => { sent++; await route.continue(); });
+  // The tab loads the list from the server, so the revision is removed from the loaded copy after the list is drawn.
+  await page.click('#sadm-tab-del'); await page.waitForTimeout(600); await page.evaluate(() => { SOLAR.allItems.forEach((i) => { delete i.rev; }); }); let sent = 0; await page.route('**/api/solar-delete', async (route) => { sent++; await route.continue(); });
   await page.route('**/api/solar', (r) => r.abort('failed')); await page.locator('#sadm-del-list button').first().click(); await page.waitForTimeout(800); await page.unroute('**/api/solar'); await page.unroute('**/api/solar-delete');
   t('ADMIN a row listed without a revision is not sent for delete and the row survives', sent === 0 && sheet.size === 1 && /version load nahi tha/.test(await txt('sadm-del-status')));
   await page.evaluate(async () => { await sadmReloadSolar(); });

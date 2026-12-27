@@ -143,6 +143,60 @@ try {
   hold = false; await login('admin-01', PW['admin-01']); await addRecord('QA-LATE', 123); await releaseAll();
   t('a late public-page answer does not replace the signed-in data', (await page.evaluate(() => SOLAR.allItems.some((i) => i.name === 'QA-LATE' && !!i.rev))));
 
+  // ── Final review (27 Dec): Edit Existing list, sign-out, late writes, public board state ──
+  const editRows = () => page.$$eval('#sadm-edit-rows button', (b) => b.length);
+  const signOut = async () => { await page.click('button:has-text("Sign out")'); await page.waitForTimeout(900); };
+  const memory = () => page.evaluate(() => ({ names: (SOLAR.allItems || []).map((i) => i.name), rev: (SOLAR.allItems || []).some((i) => !!i.rev) }));
+  const unverified = () => sheet.set('panels|qa-unverified', { category: 'Panels', name: 'QA-UNVERIFIED', price: 10, unit: 'per panel' });
+
+  await fresh(); await addRecord('QA-EDIT', 111); await tab('edit');
+  hold = true; await tab('add', 100); await tab('edit', 500);
+  t('Edit list: no rows or Edit buttons while loading', (await editRows()) === 0 && /load ho rahe/.test(await txt('sadm-edit-status')));
+  await page.fill('#sadm-edit-search', 'qa'); t('Edit list: searching while loading does not bring back old rows', (await editRows()) === 0);
+  await releaseAll(); t('Edit list: rows appear after the load', (await editRows()) === 1);
+  mode.read = 'fail'; await tab('add', 100); await tab('edit');
+  await page.fill('#sadm-edit-search', ''); await page.fill('#sadm-edit-search', 'qa');
+  t('Edit list: failed load shows retry and no old rows, also after typing', (await editRows()) === 0 && /load nahi huay/.test(await txt('sadm-edit-status')) && !!(await page.$('#sadm-edit-retry')));
+  mode.read = 'ok'; if (await page.$('#sadm-edit-retry')) { await page.click('#sadm-edit-retry'); await page.waitForTimeout(700); }
+  t('Edit list: retry loads it', (await editRows()) === 1);
+
+  for (let n = 1; n <= 3; n++) {
+    if (n > 1) await login('admin-01', PW['admin-01']);
+    unverified(); await tab('del');
+    t('login/logout round ' + n + ': signed in sees every record', (await buttons()) === 2 && (await memory()).rev);
+    await signOut(); const m = await memory();
+    t('login/logout round ' + n + ': after sign-out only public data stays in the page, lists emptied', !m.rev && !m.names.includes('QA-UNVERIFIED') && (await list()) === '' && (await editRows()) === 0);
+  }
+
+  await fresh(); await signOut(); await login('editor-01', PW['editor-01']); unverified(); await tab('edit');
+  t('editor sign-in: Edit list loads, no Delete tab', (await editRows()) === 1 && !(await vis('sadm-tab-del')));
+  await signOut(); t('editor sign-out: signed-in data removed', !(await memory()).rev && !(await memory()).names.includes('QA-UNVERIFIED'));
+
+  await fresh(); await addRecord('QA-EXP2', 1); unverified(); await tab('del'); skew = 3 * 3600 * 1000; await tab('add', 100); await tab('del', 1500);
+  t('expired session: signed-in data removed from the page', await vis('sadm-step1') && !(await memory()).rev && !(await memory()).names.includes('QA-UNVERIFIED'));
+  skew = 0;
+
+  await fresh(); unverified(); await tab('del');
+  await page.route('**/api/verifier-logout', (r) => r.abort()); await signOut(); await page.unroute('**/api/verifier-logout');
+  t('sign-out with a failed logout request: the page still drops the signed-in data', !(await memory()).rev && !(await memory()).names.includes('QA-UNVERIFIED'));
+
+  await fresh(); let letWrite; await page.route('**/api/solar-update', async (route) => { const response = await route.fetch(); await new Promise((ok) => { letWrite = ok; }); await route.fulfill({ response }); });
+  await tab('add', 100); await fill('QA-SLOW', 5); await page.click('#sadm-save-btn'); await page.waitForTimeout(800); await signOut();
+  const getsBefore = apiGets; letWrite(); await page.waitForTimeout(1500); await page.unroute('**/api/solar-update');
+  t('a save answering after sign-out starts no load and changes no editor message', apiGets === getsBefore && !(await vis('sadm-err')) && !/QA-SLOW/.test(await txt('sadm-status')));
+
+  await fresh(); await page.route('**/api/solar-update', async (route) => { await route.fetch(); await route.abort(); });
+  await tab('add', 100); await fill('QA-LOST', 5); const g0 = apiGets; await page.click('#sadm-save-btn'); await page.waitForTimeout(1200); await page.unroute('**/api/solar-update');
+  t('save with no reply: records are loaded again, entry kept for a safe retry', apiGets > g0 && (await page.inputValue('#sadm-name')) === 'QA-LOST');
+
+  // Initial public request still pending (then failing) while the editor has already loaded.
+  reset(); await ctx.clearCookies(); hold = false; held.length = 0; let failPublic, first = true;
+  await page.route('**/api/solar', async (route) => { if (!first) return route.fallback(); first = false; await new Promise((ok) => { failPublic = ok; }); await route.abort(); });
+  await open(); await login('admin-01', PW['admin-01']);
+  t('board is drawn from the editor load even while the first public request is pending', await page.evaluate(() => _seLoaded === true && _seFailed === false));
+  failPublic(); await page.waitForTimeout(600);
+  t('a late failure of the public request does not mark the board failed', await page.evaluate(() => _seFailed === false));
+
   t('no page errors', pageErrs.length === 0);
 } finally { await browser.close(); server.close(); fs.rmSync(certDir, { recursive: true, force: true }); }
 summary('solar delete refresh');

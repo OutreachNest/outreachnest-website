@@ -1942,20 +1942,24 @@ function renderSolarEquipment(){
 // ── Solar Prices (fetched from /api/solar — weekly updated via cron) ─────────
 // No placeholder prices: the board is drawn only from verified records returned by /api/solar (allItems).
 var SOLAR={panels:[],inverters:[],batteries:[],others:[],allItems:[],source:'none',updatedAt:null};
-var solarEditorLoaded=false;   // set once the signed-in editor has loaded SOLAR: a late public response must not replace it
+var solarEditorLoaded=false;   // true while SOLAR holds the signed-in editor's records: a public answer must not replace them
+var solarPublicSeq=0;          // only the newest public request may apply its answer
 // Fetch live solar prices from /api/solar (populated weekly by Cloudflare cron)
-(function(){
-  var dot = document.getElementById('solar-live-dot');
-  fetch('/api/solar',{headers:{'Referer':location.origin+'/'}})
+function solarLoadPublic(){
+  var dot = document.getElementById('solar-live-dot'), seq = ++solarPublicSeq;
+  function outdated(){ return seq !== solarPublicSeq || solarEditorLoaded; }
+  fetch('/api/solar',{headers:{'Referer':location.origin+'/'}, cache:'no-store'})
     .then(function(r){return r.ok?r.json():null;})
     .then(function(d){
+      if(outdated()) return;
+      // Record versions are only sent to a signed-in verifier (for example when the sign-out request failed): not public data.
+      if(d && (d.allItems||[]).some(function(i){ return i.rev; })) d = { panels:[], inverters:[], batteries:[], others:[], allItems:[] };
       _seLoaded=true; _seFailed=!d;
       if(!d||!((d.panels&&d.panels.length>0)||(d.allItems&&d.allItems.length>0))){
         if(dot){dot.className='offline';dot.title='Solar data unavailable';}
         if(typeof renderSolarTicker==='function') renderSolarTicker();
         return;
       }
-      if(solarEditorLoaded) return;
       SOLAR=d;
       // Green blinking dot = live data from real source; red = fallback only
       if(dot){
@@ -1966,11 +1970,13 @@ var solarEditorLoaded=false;   // set once the signed-in editor has loaded SOLAR
       if(typeof renderSolarTicker==='function') renderSolarTicker();
     })
     .catch(function(){
+      if(outdated()) return;
       _seLoaded=true; _seFailed=true;
       if(dot){dot.className='offline';dot.title='Solar fetch failed';}
       if(typeof renderSolarTicker==='function') renderSolarTicker();
     });
-})();
+}
+solarLoadPublic();
 // Solar Equipment Price Board: see renderSolarEquipment() above
 </script>
 <script>
@@ -2504,7 +2510,7 @@ async function fadmSave(){
 
       <!-- TAB: EDIT EXISTING -->
       <div id="sadm-pane-edit" style="display:none">
-        <input id="sadm-edit-search" type="search" placeholder="Search category, name, brand, model…" oninput="sadmBuildEditList()" class="fadm-input" style="margin-bottom:10px">
+        <input id="sadm-edit-search" type="search" placeholder="Search category, name, brand, model…" oninput="sadmShowEditList()" class="fadm-input" style="margin-bottom:10px">
         <div style="max-height:340px;overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:12px">
           <thead><tr style="color:#a16207;text-align:left"><th>Record</th><th>Price</th><th>Verified on</th><th></th></tr></thead>
           <tbody id="sadm-edit-rows"></tbody></table></div>
@@ -2550,11 +2556,14 @@ var sadmRole = null;
 var sadmCurrentCat = 'Panels';
 var sadmKeys = {};             // payload -> Idempotency-Key (kept for safe retries of the same action, dropped on success)
 
-function sadmShowSignedIn(info){
+function sadmShowSignedIn(info, keepData){   // keepData: only resetting the panel before the session is checked
   sadmUnlocked = !!info; sadmRole = info ? info.role : null;
   document.getElementById('sadm-step2').style.display = sadmUnlocked ? 'block' : 'none';
   document.getElementById('sadm-step1').style.display = sadmUnlocked ? 'none' : 'block';
-  if(!info) sadmDropLoads();   // signed out / session ended: answers still on the way are ignored
+  if(!info){
+    sadmDropLoads();            // answers still on the way are ignored
+    if(!keepData) sadmEndSession();
+  }
   if(info){
     document.getElementById('sadm-who').textContent = info.name + ' (' + (info.role==='solar_admin' ? 'admin' : 'editor') + ')';
     var canDel = (info.permissions||[]).indexOf('solar:delete') >= 0;
@@ -2645,10 +2654,11 @@ async function openSolarAdmin(){
   sadmSwitchTab('add');
   var ov=document.getElementById('solar-admin-overlay');
   ov.style.display='flex';
-  sadmShowSignedIn(null);
+  sadmShowSignedIn(null, true);
   try {            // restore an existing server session (cookie); a hint only
     var r = await sadmSessionCheck();
     if(r.ok){ var d = await r.json(); if(d && d.ok) sadmShowSignedIn(d); }
+    else if(r.status === 401) sadmShowSignedIn(null);
   } catch(e) {}
   setTimeout(function(){ (sadmUnlocked ? document.getElementById('sadm-name') : document.getElementById('sadm-id')).focus(); },100);
 }
@@ -2670,8 +2680,7 @@ function sadmSwitchTab(tab){
     document.getElementById('sadm-tab-'+t).classList.toggle('active', tab===t);
     document.getElementById('sadm-pane-'+t).style.display = tab===t ? 'block' : 'none';
   });
-  if(tab==='del'){ sadmReloadSolar(); sadmShowDelList(); }   // never draw the list from the copy already in memory
-  if(tab==='edit'){ sadmBuildEditList(); sadmReloadSolar().then(sadmBuildEditList); }
+  if(tab==='del' || tab==='edit'){ sadmReloadSolar(); sadmShowLists(); }   // never draw a list from the copy already in memory
   if(tab==='auto') sadmLoadAuto();
 }
 
@@ -2812,11 +2821,22 @@ var NET_UNKNOWN = 'Network masla — jawab nahi mila. Save ho bhi sakta hai; woh
 // Editor record loading. One request at a time: a second caller joins the one in flight. fresh=true (after a write) starts a new
 // request, because an older one may hold data from before the write; only the newest request may change SOLAR or the screen.
 var sadmLoadSeq = 0, sadmInflight = null, sadmLatest = null, sadmListState = 'idle';   // idle | loading | ready | error
-function sadmDropLoads(){ sadmLoadSeq++; sadmInflight = null; sadmLatest = null; sadmListState = 'idle'; var b=document.getElementById('sadm-del-list'); if(b) b.textContent=''; }
+var sadmSession = 0;                    // goes up at sign-out / session end, so late write answers can be recognised
+function sadmDropLoads(){ sadmLoadSeq++; sadmInflight = null; sadmLatest = null; sadmListState = 'idle'; sadmShowLists(); }
+// Sign-out or expired session: the signed-in records leave the page and the public list is loaded again.
+function sadmEndSession(){
+  sadmSession++;
+  if(!solarEditorLoaded) return;
+  solarEditorLoaded = false;
+  SOLAR = { panels:[], inverters:[], batteries:[], others:[], allItems:[], source:'none', updatedAt:null };
+  if(typeof renderSolarTicker==='function') renderSolarTicker();
+  solarLoadPublic();
+}
 function sadmReloadSolar(fresh){      // resolves true/false, never rejects: a failed refresh never turns a confirmed write into an error
+  if(!sadmUnlocked) return Promise.resolve(false);
   if(!fresh && sadmInflight) return sadmInflight;
   var seq = ++sadmLoadSeq;
-  sadmListState = 'loading'; sadmShowDelList();
+  sadmListState = 'loading'; sadmShowLists();
   var p = sadmFetchSolar().then(function(res){
     if(seq !== sadmLoadSeq) return sadmLatest || false;   // superseded: report the newer request's result instead
     sadmInflight = null;
@@ -2825,8 +2845,8 @@ function sadmReloadSolar(fresh){      // resolves true/false, never rejects: a f
       var e = document.getElementById('sadm-err'); e.textContent = '❌ ' + sadmMsg('unauthenticated'); e.style.display = 'block';
       return false;
     }
-    if(res.data){ SOLAR = res.data; solarEditorLoaded = true; if(typeof renderSolarTicker==='function') renderSolarTicker(); }
-    sadmListState = res.data ? 'ready' : 'error'; sadmShowDelList();
+    if(res.data){ SOLAR = res.data; solarEditorLoaded = true; _seLoaded = true; _seFailed = false; if(typeof renderSolarTicker==='function') renderSolarTicker(); }
+    sadmListState = res.data ? 'ready' : 'error'; sadmShowLists();
     return !!res.data;
   });
   sadmInflight = p; sadmLatest = p;
@@ -2848,7 +2868,15 @@ async function sadmFetchSolar(){
     return { data:d };
   } catch(e) { return {}; }
 }
-// Delete tab: records and their delete buttons appear only for a successfully loaded list.
+// Edit and Delete tabs: records and their buttons appear only for a successfully loaded list.
+function sadmShowLists(){ sadmShowDelList(); sadmShowEditList(); }
+function sadmRetryButton(id){
+  var again = sadmEl('button', '🔄 Dobara koshish karein', 'background:#1a2a18;color:#a3c4a8;border:1px solid #2a3d28;padding:6px 12px;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer');
+  again.type = 'button'; again.id = id;
+  again.addEventListener('click', function(){ sadmReloadSolar(true); });
+  return again;
+}
+var SADM_LOADING = '⏳ Sheet se taaza records load ho rahe hain…', SADM_LOAD_FAILED = '❌ Records load nahi huay — Sheet abhi parhi nahi ja saki. Koi cheez badli nahi.';
 function sadmShowDelList(){
   var box = document.getElementById('sadm-del-list');
   if(!box) return;
@@ -2856,14 +2884,18 @@ function sadmShowDelList(){
   box.textContent = '';
   if(sadmListState === 'idle') return;
   var failed = sadmListState === 'error';
-  box.appendChild(sadmEl('div', failed ? '❌ Records load nahi huay — Sheet abhi parhi nahi ja saki. Koi cheez badli nahi.' : '⏳ Sheet se taaza records load ho rahe hain…',
-    'font-size:12px;padding:12px;color:' + (failed ? '#f87171' : '#facc15')));
-  if(failed){
-    var again = sadmEl('button', '🔄 Dobara koshish karein', 'background:#1a2a18;color:#a3c4a8;border:1px solid #2a3d28;padding:6px 12px;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer');
-    again.type = 'button'; again.id = 'sadm-del-retry';
-    again.addEventListener('click', function(){ sadmReloadSolar(true); });
-    box.appendChild(again);
-  }
+  box.appendChild(sadmEl('div', failed ? SADM_LOAD_FAILED : SADM_LOADING, 'font-size:12px;padding:12px;color:' + (failed ? '#f87171' : '#facc15')));
+  if(failed) box.appendChild(sadmRetryButton('sadm-del-retry'));
+}
+function sadmShowEditList(){
+  var body = document.getElementById('sadm-edit-rows'), st = document.getElementById('sadm-edit-status');
+  if(!body || !st) return;
+  if(sadmListState === 'ready'){ sadmBuildEditList(); return; }
+  body.textContent = ''; st.textContent = '';
+  if(sadmListState === 'idle') return;
+  var failed = sadmListState === 'error';
+  st.appendChild(sadmEl('div', failed ? SADM_LOAD_FAILED : SADM_LOADING, 'margin-bottom:6px'));
+  if(failed) st.appendChild(sadmRetryButton('sadm-edit-retry'));
 }
 var sadmBusy = false;                   // one write at a time: duplicate clicks cannot start a second operation
 
@@ -2895,14 +2927,15 @@ async function sadmSave(){
   }
   else body.createOnly = true;   // Add New never overwrites; changes go through Edit Existing
   var kk = sadmKeyFor(path, body);
-  var keepDisabled = false;
+  var keepDisabled = false, session = sadmSession;
   try {
     var r;
     try { r = await sadmApi(path, body, kk.id); }
-    catch(ne) { st.style.color='#facc15'; st.textContent='⚠️ ' + NET_UNKNOWN; return; }
+    catch(ne) { if(session !== sadmSession) return; st.style.color='#facc15'; st.textContent='⚠️ ' + NET_UNKNOWN; sadmReloadSolar(true); return; }
+    if(session !== sadmSession) return;
     if(r.status === 401){ sadmShowSignedIn(null); }
     var c = sadmClassify(r);
-    if(c.kind === 'unknown'){ st.style.color='#facc15'; st.textContent='⚠️ ' + c.msg; return; }
+    if(c.kind === 'unknown'){ st.style.color='#facc15'; st.textContent='⚠️ ' + c.msg; sadmReloadSolar(true); return; }
     if(c.kind === 'failed'){
       st.style.color='#f87171'; st.textContent='❌ ' + c.msg;
       if(/^(stale_record|record_not_found|category_move_incomplete)$/.test(String(r.data.error))) sadmReloadSolar(true);
@@ -3021,11 +3054,12 @@ async function sadmDeleteItem(cat, name, cleanup){
   var body = { category: cat, name: name };
   if(cleanup) body.cleanup = true;
   body.expectRev = it.rev;   // refused if the row changed after this list was loaded
-  var kk = sadmKeyFor('/api/solar-delete', body);
+  var kk = sadmKeyFor('/api/solar-delete', body), session = sadmSession;
   try {
     var r;
     try { r = await sadmApi('/api/solar-delete', body, kk.id); }
-    catch(ne) { st.style.color='#facc15'; st.textContent='⚠️ Network masla — jawab nahi mila. Delete ho bhi sakta hai; list dekhein, record mojood ho to Delete dobara dabayen (safe retry).'; sadmReloadSolar(true); return; }
+    catch(ne) { if(session !== sadmSession) return; st.style.color='#facc15'; st.textContent='⚠️ Network masla — jawab nahi mila. Delete ho bhi sakta hai; list dekhein, record mojood ho to Delete dobara dabayen (safe retry).'; sadmReloadSolar(true); return; }
+    if(session !== sadmSession) return;
     if(r.status === 401){ sadmShowSignedIn(null); }
     var c = sadmClassify(r);
     if(c.kind === 'unknown'){ st.style.color='#facc15'; st.textContent='⚠️ ' + c.msg; sadmReloadSolar(true); return; }

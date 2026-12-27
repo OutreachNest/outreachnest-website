@@ -139,6 +139,18 @@ try {
   t('expired session: sign-in shown, never an "empty" or public list', await vis('sadm-step1') && (await list()) === '' && /sign in/i.test(await txt('sadm-err')));
   skew = 0;
 
+  // Found live: an expired session usually gets the public answer from the saved copy, which used to look like a Sheet failure.
+  for (const which of ['del', 'edit']) {
+    await fresh(); await addRecord('QA-EXPC', 123); skew = 3 * 3600 * 1000;
+    const warm = await page.evaluate(async () => { const get = async () => (await (await fetch('/api/solar', { credentials: 'omit', cache: 'no-store' })).json()).source; await get(); return await get(); });
+    await tab(which, 1500);
+    t(which + ' tab, expired session + saved copy: sign-in shown, not a load error', warm === 'kv-cache' && await vis('sadm-step1') && /sign in/i.test(await txt('sadm-err')) && (await list()) === '');
+    skew = 0;
+  }
+  await fresh(); await addRecord('QA-LIVE', 123); mode.read = 'fail'; await tab('del', 1500);
+  t('valid session + failed Sheet read: still a load error with retry, not signed out', await vis('sadm-step2') && /load nahi huay/.test(await list()) && (await buttons()) === 0);
+  mode.read = 'ok';
+
   reset(); await ctx.clearCookies(); hold = true; await open();   // public page load request is held
   hold = false; await login('admin-01', PW['admin-01']); await addRecord('QA-LATE', 123); await releaseAll();
   t('a late public-page answer does not replace the signed-in data', (await page.evaluate(() => SOLAR.allItems.some((i) => i.name === 'QA-LATE' && !!i.rev))));

@@ -2229,6 +2229,7 @@ export class SvLimiter {
   async fetch(request) {
     const op = new URL(request.url).pathname.replace(/^\//, '');
     let b; try { b = JSON.parse(await request.text()); } catch (e) { return new Response('bad', { status: 400 }); }
+    if (op.startsWith('run-')) return smRunOp(this.state, this.env, op.slice(4), b);   // Solar market run lock (separate named instance)
     if (op === 'lock' || op === 'unlock') {   // lease used to serialise solar writes; stored under 'l:', apart from the counters
       if (!b || typeof b.name !== 'string' || !b.name || b.name.length > 60 || typeof b.owner !== 'string' || !b.owner || b.owner.length > 120) return new Response('bad', { status: 400 });
       if (op === 'lock' && !(Number.isInteger(b.ttlMs) && b.ttlMs >= 1000 && b.ttlMs <= 600000)) return new Response('bad', { status: 400 });
@@ -5210,6 +5211,45 @@ function solarMarketSnapshot(sheetRows) {
     .map(r => ({ category: r.category, model: r.model, brand: r.brand || '', spec: r.spec, unit: r.unit, price: r.price, priceMax: smHigh(r) > r.price ? smHigh(r) : '', gst: smGst(r.gst), city: r.city,
       source: r.source, url: r.url, productUrl: r.productUrl || '', published: r.published, collected: String(r.fetchedAt || '').slice(0, 10) }));
 }
+// ── Run lock (Run Now vs cron) ── lives in a Durable Object: one instance, strongly consistent storage. KV is never used for it.
+// token: rises with every acquisition (fencing). A run may change status, snapshot or the Sheet only while it holds the latest token.
+const SM_RUN_NAME = 'solar-market-run-v1', SM_RUN_TTL_MS = 5 * 60000, SM_RUN_TIMEOUT_MS = 10000;
+async function smRunOp(state, env, op, b) {
+  const json = (o) => new Response(JSON.stringify(o), { headers: { 'Content-Type': 'application/json' } });
+  if (!b || (op !== 'status' && (typeof b.runId !== 'string' || !b.runId || b.runId.length > 64))) return new Response('bad', { status: 400 });
+  if (!['begin', 'beat', 'publish', 'end', 'status'].includes(op)) return new Response('bad', { status: 404 });
+  return state.blockConcurrencyWhile(async () => {
+    const st = state.storage, now = Date.now(), cur = await st.get('smrun:lock'), live = !!(cur && cur.exp > now);
+    if (op === 'status') return json({ ok: true, running: live, status: (await st.get('smrun:status')) || {} });
+    if (op === 'begin') {
+      if (live) return json({ ok: false, running: true });
+      const token = Math.max(((await st.get('smrun:token')) || 0) + 1, now);   // clock floor: still rising if storage is ever reset
+      await st.put('smrun:token', token);
+      await st.put('smrun:lock', { runId: b.runId, token, exp: now + SM_RUN_TTL_MS });
+      return json({ ok: true, token, status: (await st.get('smrun:status')) || {} });
+    }
+    if (!(live && cur.runId === b.runId && cur.token === b.token)) return json({ ok: false, lost: true });
+    if (op === 'publish') {   // inside the DO, so no newer run can start between the ownership check and the KV write
+      try { if (b.snapshot !== await env.LICENSE_KV.get('solar_market')) await env.LICENSE_KV.put('solar_market', b.snapshot); }
+      catch (e) { return json({ ok: false, error: 'snapshot write failed' }); }   // caught: a throw here would reset the object
+    }
+    if (b.status) await st.put('smrun:status', b.status);
+    if (op === 'end') await st.delete('smrun:lock'); else await st.put('smrun:lock', { runId: cur.runId, token: cur.token, exp: Date.now() + SM_RUN_TTL_MS });
+    return json({ ok: true });
+  });
+}
+async function smRunCall(env, op, body) {
+  const ns = env.SV_LIMITER;
+  if (!ns) throw new Error('run lock unavailable');
+  const stub = ns.get(ns.idFromName(SM_RUN_NAME));
+  let timer;
+  try {
+    const res = await Promise.race([stub.fetch('https://sv-limiter/run-' + op, { method: 'POST', body: JSON.stringify(body || {}) }),
+      new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('run lock unavailable')), SM_RUN_TIMEOUT_MS); })]);
+    if (!res.ok) throw new Error('run lock unavailable');
+    return await res.json();
+  } finally { clearTimeout(timer); }
+}
 async function solarMarketSheet(env, fetchFn, body) {
   const res = await fetchFn(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(Object.assign({ secret: env.FUEL_API_SECRET }, body)), signal: AbortSignal.timeout(30000) });
@@ -5222,7 +5262,22 @@ const smRetryDue = (status, nowMs) => !status.error && (status.retry || []).leng
 async function refreshSolarMarket(env, opts) {
   const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now(), all = solarMarketFeeds(env);
   if (!all.length || !env.APPS_SCRIPT_URL || !env.FUEL_API_SECRET) return { skipped: 'not-configured' };
-  const status = JSON.parse((await env.LICENSE_KV.get('solar_market_status')) || '{}');
+  const runId = crypto.randomUUID();
+  let lock;
+  try { lock = await smRunCall(env, 'begin', { runId }); }
+  catch (e) { console.error('[solar-market] run lock unavailable; nothing done'); return { skipped: 'lock-unavailable' }; }   // fail closed
+  if (!lock.ok) return { skipped: 'already-running' };   // the active run's status is not touched
+  const held = { runId, token: lock.token };
+  let ended = false;
+  // Every write goes through here: a run that expired or was superseded stops instead of writing.
+  const owned = async (op, extra) => {
+    const r = await smRunCall(env, op, Object.assign({}, held, extra));
+    if (r.lost) throw Object.assign(new Error('run lock lost'), { lost: true });
+    if (!r.ok) throw new Error(r.error || 'run lock unavailable');
+    if (op === 'end') ended = true;
+  };
+  try {
+  const status = lock.status;   // read in the same atomic step as the acquisition
   let feeds = all, isRetry = false;
   if (!o.force && status.lastAttempt && (status.error ? nowMs - status.lastAttempt < SM_RETRY_MS : smPktDay(status.lastAttempt) === smPktDay(nowMs))) {
     if (!smRetryDue(status, nowMs)) return { skipped: 'throttled' };
@@ -5231,9 +5286,10 @@ async function refreshSolarMarket(env, opts) {
   } else { status.retries = 0; status.sources = {}; status.held = []; status.changes = []; }
   status.lastAttempt = nowMs; status.error = null; status.retry = []; status.sources = status.sources || {};
   // Recorded BEFORE the work: a run stopped by the CPU limit cannot report itself, and must not be repeated every hour.
-  await env.LICENSE_KV.put('solar_market_status', JSON.stringify(Object.assign({}, status, { error: 'last run did not finish (CPU or time limit)' })));
+  await owned('beat', { status: Object.assign({}, status, { error: 'last run did not finish (CPU or time limit)' }) });
   const candidates = [], run = { bytes: 0 };
   for (const f of feeds) {
+    await owned('beat');
     let p;
     try { p = await solarMarketFetchSource(f, fetchFn, nowMs, run); }
     catch (e) { p = { error: String(e && e.message || e).slice(0, 100), rejected: {} }; }
@@ -5245,23 +5301,35 @@ async function refreshSolarMarket(env, opts) {
   try {
     if (!candidates.length) {
       if (!isRetry) throw new Error('no source available');
-      await env.LICENSE_KV.put('solar_market_status', JSON.stringify(status));   // a failed retry stays inside the retry limit
+      await owned('end', { status });   // a failed retry stays inside the retry limit
       return { ok: false, held: 0 };
     }
-    const read = async () => (await solarMarketSheet(env, fetchFn, { action: 'solar-market-read' })).rows;
+    // The Sheet is fenced too: Code.gs remembers the highest token and refuses older ones. The first read registers this run's token.
+    const sheet = async (body) => {
+      await owned('beat');
+      const j = await solarMarketSheet(env, fetchFn, Object.assign({ fence: held.token }, body));
+      if (j.fence !== held.token) throw new Error('Sheet script does not support fencing; update Code.gs');
+      return j;
+    };
+    const read = async () => (await sheet({ action: 'solar-market-read' })).rows;
     const pick = solarMarketSelect(candidates, await read());
     status.held = pick.held.slice(0, 30); status.changes = pick.changes.slice(0, 30);
     const fetchedAt = new Date(nowMs).toISOString();
-    for (let i = 0; i < pick.fresh.length; i += 100) await solarMarketSheet(env, fetchFn, { action: 'solar-market-upsert', rows: pick.fresh.slice(i, i + 100).map(r => Object.assign({ fetchedAt }, r)) });
+    for (let i = 0; i < pick.fresh.length; i += 100) await sheet({ action: 'solar-market-upsert', rows: pick.fresh.slice(i, i + 100).map(r => Object.assign({ fetchedAt }, r)) });
     const back = await read(), confirmed = new Map(back.map(r => [smObsId(r), r]));
     if (pick.fresh.some(r => !confirmed.has(smObsId(r)) || !smSame(confirmed.get(smObsId(r)), r) || (r.productUrl && confirmed.get(smObsId(r)).productUrl !== r.productUrl))) throw new Error('read-back did not confirm every row');
-    const next = JSON.stringify(solarMarketSnapshot(back));
-    if (next !== await env.LICENSE_KV.get('solar_market')) await env.LICENSE_KV.put('solar_market', next);
+    await owned('publish', { snapshot: JSON.stringify(solarMarketSnapshot(back)) });
     status.lastSuccess = nowMs;
-  } catch (e) { status.error = String(e && e.message || e).slice(0, 150); console.error('[solar-market]', status.error); }
+  } catch (e) { if (e.lost) throw e; status.error = String(e && e.message || e).slice(0, 150); console.error('[solar-market]', status.error); }
   status.history = [{ at: new Date(nowMs).toISOString(), ok: !status.error, error: status.error, held: status.held.length, changed: status.changes.length, sources: status.sources }].concat(status.history || []).slice(0, 20);
-  await env.LICENSE_KV.put('solar_market_status', JSON.stringify(status));
+  await owned('end', { status });
   return { ok: !status.error, held: status.held.length };
+  } catch (e) {
+    if (e.lost) { console.error('[solar-market] run lock lost; result discarded'); return { ok: false, superseded: true, held: 0 }; }
+    throw e;
+  } finally {
+    if (!ended) { try { await smRunCall(env, 'end', held); } catch (e) { /* the lease expires by itself */ } }
+  }
 }
 // ── Automation control (editor "Automatic Updates" tab). OFF unless an administrator switches it on. ──
 const SM_ENABLED_KEY = 'solar_auto_enabled';
@@ -5273,7 +5341,9 @@ async function runSolarAuto(env, opts) {
 async function solarAutoStatus(env, nowMs) {
   const feeds = solarMarketFeeds(env), enabled = await solarAutoEnabled(env);
   const get = async (k, d) => { try { return JSON.parse((await env.LICENSE_KV.get(k)) || d); } catch (e) { return JSON.parse(d); } };
-  const st = await get('solar_market_status', '{}'), rows = await get('solar_market', '[]');
+  let st = {}, running = false, lockError = null;
+  try { const r = await smRunCall(env, 'status'); st = r.status; running = r.running; } catch (e) { lockError = 'run lock unavailable'; }
+  const rows = await get('solar_market', '[]');
   const iso = (ms) => ms ? new Date(ms).toISOString() : null;
   let next = null;
   if (enabled && feeds.length) {   // the collector cron runs at :30: once per PKT day after success, about 6 h after a failure
@@ -5288,7 +5358,7 @@ async function solarAutoStatus(env, nowMs) {
   const categories = {};
   for (const c of ['panel', 'inverter', 'battery']) categories[c] = rows.filter((r) => r.category === c).length;
   return { ok: true, enabled, sources: feeds.map((f) => ({ name: smText(f.name, 60), result: (st.sources || {})[f.name] || null })),   // never URLs: they may carry keys
-    lastAttempt: iso(st.lastAttempt), lastSuccess: iso(st.lastSuccess), nextRun: next, error: st.error || null, categories,
+    lastAttempt: iso(st.lastAttempt), lastSuccess: iso(st.lastSuccess), nextRun: next, error: lockError || (running ? null : st.error) || null, running, categories,
     pending: rows.slice(0, 100), changes: (st.changes || []).slice(0, 30),
     failed: (st.held || []).slice(0, 30), history: (st.history || []).slice(0, 20) };
 }
@@ -5321,6 +5391,8 @@ async function svHandleAuto(action, request, url, env) {
   } catch (e) { return svErr(503, 'audit_unavailable'); }
   if (action === 'run') {
     const r = await runSolarAuto(env, { force: true });
+    if (r.skipped === 'already-running') return svErr(409, 'already_running');
+    if (r.skipped === 'lock-unavailable') return svErr(503, 'run_lock_unavailable');
     if (r.skipped) return svErr(409, r.skipped === 'disabled' ? 'automation_disabled' : 'run_skipped');
     return svJson(200, { ok: true, run: r, status: await solarAutoStatus(env, Date.now()) });
   }

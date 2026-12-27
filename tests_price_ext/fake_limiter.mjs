@@ -4,7 +4,7 @@
 // checked against production (see the closure report).
 export function makeLimiterFactory(SvLimiter) {
   const byKey = new WeakMap();
-  function create() {
+  function create(env = {}) {
     const store = new Map(); let alarm = null, chain = Promise.resolve();
     const stats = { calls: 0, fail: false, hang: false, bad: false };
     const state = {
@@ -17,7 +17,7 @@ export function makeLimiterFactory(SvLimiter) {
       },
       blockConcurrencyWhile: (fn) => { const p = chain.then(fn); chain = p.then(() => {}, () => {}); return p; },
     };
-    const inst = new SvLimiter(state, {});
+    const inst = new SvLimiter(state, env);
     const ns = {
       idFromName: (n) => n,
       get: () => ({ fetch: async (u, init) => {
@@ -31,5 +31,5 @@ export function makeLimiterFactory(SvLimiter) {
     };
     return ns;
   }
-  return { create, forKv(kv) { if (!kv || typeof kv !== 'object') return create(); if (!byKey.has(kv)) byKey.set(kv, create()); return byKey.get(kv); } };
+  return { create, forKv(kv) { if (!kv || typeof kv !== 'object') return create(); if (!byKey.has(kv)) byKey.set(kv, create({ LICENSE_KV: kv })); return byKey.get(kv); } };
 }

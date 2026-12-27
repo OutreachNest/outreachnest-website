@@ -12,10 +12,11 @@ class Sheet { constructor() { this.rows = []; } getLastRow() { return this.rows.
   getRange(r, c, nr = 1, nc = 1) { const s = this; return { setNumberFormat() { return this; },
     setValues(v) { if (!fault.lost) v.forEach((row, i) => { s.rows[r - 1 + i] = row.slice(); }); return this; },
     getValues() { return Array.from({ length: nr }, (_, i) => Array.from({ length: nc }, (_, j) => (s.rows[r - 1 + i] || [])[c - 1 + j] ?? '')); } }; } }
+const props = {};
 const gs = { console, Date, JSON, Math, String, Number, Object, Array, RegExp, Error, parseFloat, isNaN, isFinite,
   SpreadsheetApp: { openById: () => ({ getSheetByName: n => sheets[n] || null, insertSheet: n => (sheets[n] = new Sheet()) }), flush() {} },
   ContentService: { MimeType: { JSON: 'j' }, createTextOutput: s => ({ setMimeType() { return this; }, getContent: () => s }) },
-  LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) }, PropertiesService: { getScriptProperties: () => ({ getProperty: () => 'fs' }) }, Logger: { log() {} }, Utilities: { formatDate: d => d.toISOString().slice(0, 10) } };
+  LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) }, PropertiesService: { getScriptProperties: () => ({ getProperty: k => k === 'SM_FENCE' ? props.SM_FENCE ?? null : 'fs', setProperty: (k, v) => { props[k] = v; } }) }, Logger: { log() {} }, Utilities: { formatDate: d => d.toISOString().slice(0, 10) } };
 vm.createContext(gs); vm.runInContext(fs.readFileSync(root + 'Code.gs', 'utf8'), gs);
 
 let web = {}, calls = [], inits = [];
@@ -83,7 +84,7 @@ t('robots.txt read once per source', calls.filter(c => c === U.r).length === 3);
 await quiet(() => auto('run')); t('second run adds no duplicate row', table().length === 6);
 let now = Date.now(); const RealNow = Date.now; Date.now = () => now;
 const cron = async () => { const p = []; await quiet(async () => { await W.default.scheduled({ cron: '30 * * * *' }, env, { waitUntil: x => p.push(x) }); await Promise.allSettled(p); }); };
-const status = () => JSON.parse(kv.m.get('solar_market_status'));
+const status = () => env.SV_LIMITER._store.get('smrun:status');   // run status lives in the Durable Object
 now += 86400e3; web = goodWeb(pkt(0, now)); web[U.p] = web[U.p].replace('30,240', '31,000'); calls = [];
 await cron(); t('daily cron collects without any click', calls.includes(U.p) && table().length === 12);
 t('price change detected and listed', status().changes.length === 1 && status().changes[0].was === 30240 && status().changes[0].now === 31000 && (await pub()).find(i => i.model.includes('Beta')).min === 31000);

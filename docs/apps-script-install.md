@@ -36,6 +36,8 @@ Identity of a row: category, model, spec, unit, city, GST (when stated), source,
 Limits: the read returns the whole tab, which grows by up to the number of feed items per new publication date. Review its size after some months.
 
 ## A. Solar Market routes (only when a permitted feed exists)
+
+Use the `SOLAR_MARKET` block and both routes from this branch's `Code.gs`. It includes run fencing (`smFence_`, script property `SM_FENCE`, created automatically). The Worker refuses a Sheet script without it.
 1. Record the active deployment version and save a copy of every script file.
 2. In `doPost`, find `if (body.action === 'brent-read')` (line 340 in the earlier version). Add below it, **after** the secret check and inside the lock:
    ```

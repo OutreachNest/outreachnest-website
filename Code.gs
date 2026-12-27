@@ -352,7 +352,7 @@ function doPost(e) {
     if (body.action === 'brent-upsert')        { return handleBrentUpsert_(body, true); }
     if (body.action === 'brent-read')          { return handleBrentRead_(body, true); }
     if (body.action === 'solar-market-upsert') { return handleSolarMarketUpsert_(body); }
-    if (body.action === 'solar-market-read')   { return handleSolarMarketRead_(); }
+    if (body.action === 'solar-market-read')   { return handleSolarMarketRead_(body); }
     if (body.action === 'lpg-consumer-upsert') { return handleLpgConsumerUpsert_(body, true); }
 
     // ── Fuel: delete ──────────────────────────────────────────────
@@ -1463,8 +1463,17 @@ function smRows_(sh) {
   });
 }
 function smId_(r) { return [r.category, r.model, r.spec, r.unit, r.city].concat(r.gst || []).concat([r.source, r.published]).join('|').toLowerCase(); }
+// Fencing for collector runs (caller holds the script lock): a token lower than one already seen belongs to a superseded run.
+function smFence_(token) {
+  if (!(typeof token === 'number' && token > 0 && token % 1 === 0)) throw new Error('missing run token');
+  var props = PropertiesService.getScriptProperties(), seen = Number(props.getProperty('SM_FENCE')) || 0;
+  if (token < seen) throw new Error('superseded run');
+  if (token > seen) props.setProperty('SM_FENCE', String(token));
+  return token;
+}
 function handleSolarMarketUpsert_(body) {
   try {
+    var fence = smFence_(body.fence);
     var rows = body.rows;
     if (!Array.isArray(rows) || !rows.length || rows.length > 100) throw new Error('rows must hold 1-100 items');
     var sh = smSheet_(), have = {}, add = [], results = [];
@@ -1480,11 +1489,11 @@ function handleSolarMarketUpsert_(body) {
       var range = sh.getRange(sh.getLastRow() + 1, 1, add.length, SM_KEYS.length);
       range.setNumberFormat('@'); range.setValues(add); SpreadsheetApp.flush();
     }
-    return jsonOut_({ ok: true, action: 'solar-market-upsert', results: results });
+    return jsonOut_({ ok: true, action: 'solar-market-upsert', fence: fence, results: results });
   } catch (err) { return jsonOut_({ ok: false, error: err.message }); }
 }
-function handleSolarMarketRead_() {
-  try { return jsonOut_({ ok: true, action: 'solar-market-read', rows: smRows_(smSheet_()) }); }
+function handleSolarMarketRead_(body) {
+  try { var fence = smFence_(body.fence); return jsonOut_({ ok: true, action: 'solar-market-read', fence: fence, rows: smRows_(smSheet_()) }); }
   catch (err) { return jsonOut_({ ok: false, error: err.message }); }
 }
 // ==== SOLAR_MARKET END ====

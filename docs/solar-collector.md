@@ -44,12 +44,21 @@ Runs from its own cron trigger at :30 (once per PKT day, only while enabled) and
 | Authorized source | None |
 
 ## Tests are simulated
-`tests_price_ext/test_solar_collector.mjs` runs the real `_worker.js` and the repository `Code.gs` together, through `/api/solar-auto/run` and `scheduled()`. Google Sheets, KV, the network and the source pages are stand-ins (synthetic fixtures). **Actual live-source tests: none.** The Run Now button's call to the route was checked by reading `market.html`; no browser test clicks it with a source configured.
+`tests_price_ext/test_solar_run_lock.mjs` covers simultaneous starts, expiry, failures, stale owners, late results and the Sheet fence. `tests_price_ext/test_solar_collector.mjs` runs the real `_worker.js` and the repository `Code.gs` together, through `/api/solar-auto/run` and `scheduled()`. Google Sheets, KV, the network and the source pages are stand-ins (synthetic fixtures). **Actual live-source tests: none.** The Run Now button's call to the route was checked by reading `market.html`; no browser test clicks it with a source configured.
 
 ## Security review (self-review by the author, not independent)
 Checked: admin session and same-origin needed for Run/Enable/Disable; no request without a recorded permission; HTTPS and listed host only for HTML; no redirects for HTML or JSON; source URLs (which may hold keys) not sent to the browser; formula-like text dropped and new cells stored as text; public and editor output escaped.
 
 Fixed in review: JSON sources followed redirects; a `robots.txt` rule with many `*` could stall the cron; quadratic HTML parsing; size limit applied only after download.
+
+## Run lock and fencing (Run Now vs cron)
+- **Where:** the existing Durable Object class `SvLimiter` (binding `SV_LIMITER`, SQLite-backed), separate instance `solar-market-run-v1`. No new binding or migration. KV is not used for the lock or the run status.
+- **Atomicity:** a Durable Object name maps to one single-threaded instance; each lock operation also runs inside `blockConcurrencyWhile`, so check-and-write is one step. Acquisition returns the run status in the same step, so the once-a-day check cannot race.
+- **Ownership:** each run has a random run ID and a rising token. Status, the public snapshot and release need both, on an unexpired lease (5 minutes, renewed before each source and Sheet call). A run that loses the lease writes no status or snapshot and stops.
+- **Recovery:** released on success and failure. A run killed by the CPU limit cannot release; the lease expires after 5 minutes.
+- **Sheet:** a Durable Object cannot control a write made elsewhere, so `Code.gs` keeps the highest token (`SM_FENCE` script property) under the script lock and refuses older ones. The Worker refuses a script that does not echo the token. If `SM_FENCE` is edited to a value above the current time, collector writes are refused until the property is deleted.
+- **Refused run:** "already running" (HTTP 409 `already_running`); the active run's status is not touched. **Lock unreachable:** nothing is fetched or written.
+- **Not covered:** hand edits in the Sheet. A run whose lease expires with no successor may have a Sheet write that already left still applied (the next run reads it back). KV is eventually consistent, so the public board can lag about a minute.
 
 ## Parsing and limits
 The page is read in one forward scan (`smScan`), with no backtracking patterns over the whole page. A page over a limit, or with an unclosed tag, comment, script or style, is rejected and nothing from it is used.
@@ -74,5 +83,5 @@ The collector runs only in the `30 * * * *` invocation. A CPU-limit stop there c
 | CPU on the Free plan | **Open.** Contained to the collector, not removed |
 | JSON/API sources are not checked against `robots.txt` | **Open** (confirmed: only the feed URL is requested). Decide: apply robots, or treat a written API permission as covering it |
 | Permission evidence | **Open.** Any non-empty text is accepted (confirmed with `"x"`). Keep the written permission outside the Worker and review it before adding a source |
-| Run Now and cron overlap | **Open** (reproduced): a failing run that ends last replaces the successful run's status, error and history. Sheet rows were not duplicated in the test |
+| Run Now and cron overlap | **Fixed in this branch**, tested locally (simulated suite and `workerd`); not verified on Cloudflare or a live Apps Script |
 | Run Now CPU | Run Now is an HTTP request with the same 10 ms limit |

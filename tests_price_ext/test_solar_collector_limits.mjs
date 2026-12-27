@@ -5,6 +5,8 @@ const src = fs.readFileSync(root + '_worker.js', 'utf8');
 const tmp = path.join(os.tmpdir(), 'sm_limits_worker.mjs');
 fs.writeFileSync(tmp, src + '\nexport const __sm = { solarMarketPage, solarMarketFetchSource, smReadText, smRobotsAllows, SM_MAX_HTML, SM_MAX_RUN_BYTES, SM_CRON };');
 const W = await import(tmp), S = W.__sm;
+const LIM = (await import('./fake_limiter.mjs')).makeLimiterFactory(W.SvLimiter);
+const runStatus = kv => LIM.forKv(kv)._store.get('smrun:status');
 const now = Date.now(), today = new Date(now + 5 * 3600000).toISOString().slice(0, 10);
 const feed = adapter => ({ name: 'S', type: 'html', adapter, host: 'shop.test', permission: 'test', pages: [{ category: 'panel', url: 'https://shop.test/p' }] });
 const parse = (html, adapter = 'woocommerce') => { const t0 = performance.now(); let out; try { out = S.solarMarketPage(html, feed(adapter), feed(adapter).pages[0], now, {}); } catch (e) { out = { error: e.message, entries: [] }; } out.ms = performance.now() - t0; return out; };
@@ -52,7 +54,7 @@ for (const [name, f, want] of [['HTML page', feed('woocommerce'), /page too larg
 const real = globalThis.fetch, log = console.log, err = console.error, warn = console.warn;
 async function cron(expr, sourceBehaviour) {
   const kv = new FakeKV(), calls = []; kv.m.set('solar_auto_enabled', 'on');
-  const env = { LICENSE_KV: kv, APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SOLAR_MARKET_FEEDS: JSON.stringify([feed('woocommerce')]) };
+  const env = { LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SOLAR_MARKET_FEEDS: JSON.stringify([feed('woocommerce')]) };
   globalThis.fetch = async u => { calls.push(String(u)); if (String(u).startsWith('https://shop.test')) return sourceBehaviour(); return new Response('{}', { status: 503 }); };
   console.log = console.error = console.warn = () => {};
   const jobs = []; await W.default.scheduled({ cron: expr }, env, { waitUntil: p => jobs.push(p) }); const settled = await Promise.allSettled(jobs);
@@ -62,18 +64,18 @@ async function cron(expr, sourceBehaviour) {
 const boom = () => { throw new Error('collector blew up'); };
 const solar = await cron('30 * * * *', boom);
 t('collector trigger: one job, only the solar source is contacted', solar.jobs === 1 && solar.calls.length > 0 && solar.calls.every(u => u.startsWith('https://shop.test')));
-t('collector failure is caught and recorded', solar.settled[0].status === 'fulfilled' && /blew up/.test(solar.kv.m.get('solar_market_status')));
+t('collector failure is caught and recorded', solar.settled[0].status === 'fulfilled' && /blew up/.test(JSON.stringify(runStatus(solar.kv))));
 t('collector writes no fuel or Brent key', solar.kv.puts.every(k => k.startsWith('solar_market')));
 const hourly = await cron('0 * * * *', boom);
-t('hourly trigger: the collector is not run at all', !hourly.calls.some(u => u.startsWith('https://shop.test')) && !hourly.kv.m.has('solar_market_status'));
+t('hourly trigger: the collector is not run at all', !hourly.calls.some(u => u.startsWith('https://shop.test')) && !runStatus(hourly.kv));
 t('hourly trigger: Brent still runs and records its own status', hourly.kv.m.has('brent_status'));
 // A run that is stopped part way (as by the CPU limit) leaves a record, and the next hourly run does not ask the source again.
 { const kv = new FakeKV(), calls = []; kv.m.set('solar_auto_enabled', 'on');
-  const env = { LICENSE_KV: kv, APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SOLAR_MARKET_FEEDS: JSON.stringify([feed('woocommerce')]) };
+  const env = { LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SOLAR_MARKET_FEEDS: JSON.stringify([feed('woocommerce')]) };
   globalThis.fetch = async u => { calls.push(String(u)); return new Promise(() => {}); };   // never answers
   const run = () => W.default.scheduled({ cron: '30 * * * *' }, env, { waitUntil() {} });
   await run(); await new Promise(z => setTimeout(z, 30));
-  const st = JSON.parse(kv.m.get('solar_market_status') || '{}');
+  const st = runStatus(kv) || {};
   t('unfinished run is recorded with an error', !!st.lastAttempt && /did not finish/.test(st.error));
   const before = calls.length, clock = Date.now; Date.now = () => clock() + 3600000; await run(); await new Promise(z => setTimeout(z, 30)); Date.now = clock; globalThis.fetch = real;
   t('an hour later the source is not requested again', before === 1 && calls.length === before);

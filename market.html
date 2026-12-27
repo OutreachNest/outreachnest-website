@@ -2799,13 +2799,14 @@ function sadmCancelEdit(silent){
 }
 
 // ── Automatic updates ─────────────────────────────────────────────────
-var SADM_AUTO_ERR = { no_authorized_sources:'Koi authorized source set nahi. Pehle written permission wala feed chahiye.', automation_disabled:'Automation Disabled hai. Pehle Enable karein.' };
+var SADM_AUTO_ERR = { no_authorized_sources:'Koi authorized source set nahi. Pehle written permission wala feed chahiye.', automation_disabled:'Automation Disabled hai. Pehle Enable karein.', already_running:'Already running — ek run chal raha hai. Thori dair baad Refresh karein.', run_lock_unavailable:'Run lock available nahi; koi run start nahi hua.' };
 function sadmRenderAuto(d){
   var box = document.getElementById('sadm-auto-info'); box.textContent = '';
   function line(label, value, color){ var p = sadmEl('div'); p.appendChild(sadmEl('b', label + ': ')); p.appendChild(sadmEl('span', value, color ? 'color:'+color : '')); box.appendChild(p); }
   function when(t){ return t ? new Date(t).toLocaleString('en-GB', { timeZone:'Asia/Karachi' }) + ' PKT' : '—'; }
   line('Automation status', !d.sources.length ? '⚪ Not configured (no authorized source)' : d.error ? '🔴 Last run had errors' : d.enabled ? '🟢 Running daily' : '⚪ Off');
   line('Enabled / Disabled', d.enabled ? '🟢 Enabled' : '⚪ Disabled');
+  if(d.running) line('Current run', '⏳ Already running');
   line('Last successful run', when(d.lastSuccess));
   line('Next scheduled run', when(d.nextRun));
   line('Sources configured', String(d.sources.length) + (d.sources.length ? ' (' + d.sources.map(function(x){ return x.name; }).join(', ') + ')' : ''));

@@ -37,7 +37,7 @@ function script(sheet = new Sheet([HEAD.slice(), ...LEGACY()]), { signing = 'S'.
   const props = { FUEL_API_SECRET: FUEL, SOLAR_SIGNING_SECRET: signing };
   const c = { console, Date, Math, JSON, parseFloat, parseInt, isNaN, isFinite, String, Number, Object, Array, RegExp, Error,
     SpreadsheetApp: { openById: () => ({ getSpreadsheetTimeZone: () => 'Asia/Karachi', getSheetByName: (n) => (n === 'Solar Prices' ? sheet : null) }), flush() { if (sheet.hit('flush')) throw new Error('flush failed'); } },
-    Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
+    Utilities: { DigestAlgorithm: { SHA_256: 'sha256' }, computeDigest: (a, v) => [...crypto.createHash(a).update(v, 'utf8').digest()].map((b) => (b > 127 ? b - 256 : b)), formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
     LockService: { getScriptLock: () => ({ waitLock() { if (sheet.lockBusy) throw new Error('lock'); }, tryLock: () => !sheet.lockBusy && (sheet.locks = (sheet.locks || 0) + 1) > 0, releaseLock() { sheet.releases = (sheet.releases || 0) + 1; } }) },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] || null,

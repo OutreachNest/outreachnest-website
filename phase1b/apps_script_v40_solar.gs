@@ -1,5 +1,5 @@
 /**
- * OutreachNest Apps Script v40 (revision 11) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
+ * OutreachNest Apps Script v40 (revision 12) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
  * NOT DEPLOYED. Keep the current deployment version as rollback (deploy this as a NEW version of the SAME deployment).
  *
  * Owner steps in the live project (do NOT paste the repository Code.gs over it):
@@ -258,7 +258,18 @@ function handleSolarWrite_(body) {
     if (needsCleanup && !cleanup) return solarReply_({ ok: false, error: 'modified_row: this row is ' + state + '; only a cleanup delete removes it.' });
     if (!needsCleanup && cleanup) return solarReply_({ ok: false, error: 'cleanup_not_needed: this row is ' + state + '; use the normal delete.' });
     if (state !== 'legacy' && body.action !== 'solar-delete-v2') return solarReply_({ ok: false, error: 'legacy_action: this row is ' + state + '; delete it after the new Worker is deployed.' });
-    return solarDeleteRow_(sheet, old.sheetRow, cat, name, key);
+    // expectRev: the revision the editor was shown. A caller that sends none (the production-main Worker) keeps the earlier behaviour.
+    if (body.expectRev === undefined) return solarDeleteRow_(sheet, old.sheetRow, cat, name, key, null);
+    var changed = 'stale_record: the row changed after it was listed; nothing was deleted.';
+    // The row is checked, its cells are kept, and it is checked again: the kept cells are then known to be the revision that was shown.
+    var shown = function () {
+      var hit = readSolarRowsFull_(sheet).filter(function (r) { return solarKey_(r.category, r.name) === key; });
+      return hit.length === 1 && hit[0].sheetRow === old.sheetRow && solarRev_(hit[0]) === body.expectRev;
+    };
+    if (solarRev_(old) !== body.expectRev) return solarReply_({ ok: false, error: changed });
+    var kept = sheet.getRange(old.sheetRow, 1, 1, ncol).getValues()[0];
+    if (!shown()) return solarReply_({ ok: false, error: changed });
+    return solarDeleteRow_(sheet, old.sheetRow, cat, name, key, kept);
   }
 
   var price = validSolarPrice_(body.price);
@@ -460,7 +471,16 @@ function solarRestore_(sheet, sheetRow, before, lastBefore) {
   } catch (e) { return error || String(e.message); }
 }
 
-function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
+// Revision of a row as the Worker computes it (svRev in _worker.js): the same fields, in the same order, as strings.
+function solarRev_(row) {
+  var fields = ['category', 'name', 'price', 'unit', 'brand', 'model', 'specs', 'source', 'sourceCount', 'lastVerified', 'gstTreatment', 'status'];
+  var text = JSON.stringify(fields.map(function (k) { return String(row[k] === undefined || row[k] === null ? '' : row[k]); }));
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text, Utilities.Charset.UTF_8)
+    .map(function (b) { return ('0' + ((b + 256) % 256).toString(16)).slice(-2); }).join('');
+}
+
+// kept: the row's cells for a revision-checked delete, or null.
+function solarDeleteRow_(sheet, sheetRow, cat, name, key, kept) {
   var original = '';
   var registered = null;
   // Without the current entry it could not be put back if the delete did not happen.
@@ -484,6 +504,20 @@ function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
     if (lost) return lost;
     return solarReply_({ ok: false, error: 'row_moved: the Sheet changed while deleting; nothing was removed.' });
   }
+  if (kept) {   // last look, directly before the delete: every cell as checked, and still the only row of this name
+    var same = false;
+    try {
+      var cells = sheet.getRange(sheetRow, 1, 1, kept.length).getValues()[0];
+      var names = sheet.getRange(2, 1, sheet.getLastRow() - 1, 2).getValues();
+      same = cells.every(function (x, i) { return solarSameValue_(x, kept[i]); }) &&
+        names.filter(function (r) { return solarKey_(solarCell_(r[0]), solarCell_(r[1])) === key; }).length === 1;
+    } catch (e) {}
+    if (!same) {
+      var notBack = reRegister('stale_record', '');
+      if (notBack) return notBack;
+      return solarReply_({ ok: false, error: 'stale_record: the row changed while deleting; nothing was removed.' });
+    }
+  }
   try { sheet.deleteRow(sheetRow); }
   catch (e) { original = String(e.message); }
   try { SpreadsheetApp.flush(); }
@@ -500,8 +534,16 @@ function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
       return solarReply_({ ok: false, error: 'delete_unconfirmed: check the Sheet.', originalError: original, restoreError: String(e2.message) });
     }
   }
+  if (kept && !original) {   // read back before reporting success
+    try {
+      if (readAllSolarRows_(sheet).some(function (r) { return solarKey_(r.category, r.name) === key; }))
+        return solarReply_({ ok: false, error: 'delete_unconfirmed: a row with this name is still there. Check the Sheet.' });
+    } catch (e3) { return solarReply_({ ok: false, error: 'delete_unconfirmed: check the Sheet.', originalError: String(e3.message) }); }
+  }
   solarRelease_(key);
-  return solarReply_({ ok: true, action: 'solar-deleted', category: cat, name: name, rowsDeleted: 1 });
+  var done = { ok: true, action: 'solar-deleted', category: cat, name: name, rowsDeleted: 1 };
+  if (kept) done.revChecked = true;
+  return solarReply_(done);
 }
 
 // ── Registry maintenance. Owner runs these from the editor; no web request reaches them.

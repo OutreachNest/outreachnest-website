@@ -45,6 +45,7 @@ No path removes the old row before the new one has been read back. "Both" is a v
 - This also applies to retries and to a request that still holds its write lock.
 - Two rows with one name: `duplicate_record`. Remove the extra row in the Sheet.
 - No row with that name: `already_applied`, nothing sent to the script.
+- The Worker also sends `expectRev` to the script. With patch revision 12 (`docs/apps-script-install.md`, C) the script checks it again under its own lock, looks at the cells once more before deleting, and reads back. The reply and audit record say `scriptRevChecked`. Revision 11 (live on 27 Dec 2026) ignores the field.
 - Script says deleted but the row is still there: error, not success.
 - Sheet cannot be read afterwards: the editor shows a warning and the audit record has `readback: unavailable`.
 
@@ -61,7 +62,8 @@ No path removes the old row before the new one has been read back. "Both" is a v
 
 ## Remaining risks
 - The lock covers the website editor only. A hand edit in the Sheet made in the seconds between the Worker's check and the script's write is overwritten. Closing this needs a revision check inside the Apps Script.
-- The revision is checked by the Worker, then the script deletes by name. A hand edit in the Sheet in the seconds between the two is not seen.
+- **Live script (revision 11):** a LEGACY row changed by hand between the Worker's check and the delete is deleted. A verified row is refused by its signature check.
+- **With revision 12:** `LockService` stops other scripts, not a person typing. A hand edit made after the script's last look and before `deleteRow` is not seen (milliseconds; a test records this limit).
 - The revision is a hash of the row's values: a row changed and changed back, or removed and re-added with identical values, has the same revision.
 - A category move that stops half-way can leave both rows visible until Save is pressed again or one is deleted.
 - A request the script executes more than 2 minutes late could land after a newer edit.
@@ -96,7 +98,7 @@ Run: `sh tests_price_ext/run_all.sh` (with `set -e` relaxed so every suite runs)
 
 | Run | Result |
 |---|---|
-| This branch | New: price manager 41/41, safety 83/83, manager browser 14/14. Existing: 3 failures |
+| This branch | New: price manager 41/41, safety 107/107, manager browser 14/14. Existing: 3 failures |
 | `main` baseline | The same 3 failures (brent-reliability 1, solar admin security 2: byte-identity against old commits) |
 | New failures | None |
 
@@ -130,6 +132,8 @@ An earlier commit on this branch renamed the fixtures instead; that was reverted
 | admin security payload check | Looks up the delete call by action, because a read now comes first |
 | admin security and editor browser mocks | Rows in the authenticated read carry `solarSchema`, as the real script's rows do |
 | editor browser | Lists are loaded with revisions; added a check that a row without one is never sent |
+| admin security payload check | The script delete call now also carries `expectRev` |
+| end-to-end, recovery, price manager, safety stubs | `Utilities.computeDigest` added to the fake Apps Script |
 | safety | The "delete without a revision" retry cases now carry a revision; added missing, wrong, stale, old-page, lock re-entry, replay, concurrency and duplicate-row cases |
 
 The `safety` suite includes a control: with the lock removed, two simultaneous edits both report success and one value is lost.

@@ -1,6 +1,6 @@
 # Apps Script installation (prepared, NOT installed)
 
-Two independent changes. Neither is needed to merge the PR.
+Three changes. None is needed to merge the PR. C includes B.
 
 ## What the live script supports today
 Read on 27 Dec 2026 (read-only): project "OutreachNest Fuel Rates", editor source 94,438 characters, SHA-256 `b76ad19995eadd9c…`, the same as recorded after the Version 41 install. The deployment version number was not re-read.
@@ -56,3 +56,15 @@ to
 if (body.identityChange !== true && (old.brand || old.model) && solarKey_(…
 ```
 Deploy and roll back as in A. Only the Worker's Edit action sends `identityChange`, after its own checks.
+
+## C. Revision check on delete (solar patch revision 12)
+Until this is installed, a LEGACY row changed by hand between the Worker's check and the script's delete is still deleted.
+(A verified row is already protected by its signature: the live script answers `modified_row`.)
+
+1. Record the active deployment version and save a copy of every script file.
+2. From `phase1b/apps_script_v40_solar.gs`, replace `handleSolarWrite_` and `solarDeleteRow_` in the live file, and add `solarRev_`. Change nothing else.
+3. Deploy > Manage deployments > edit the existing deployment > New version.
+4. Check with one `ZZ-TEST` record: delete it in the editor. The audit record (`solar_audit:*`) must show `scriptRevChecked: true`.
+5. Rollback: as in A.
+
+Safe in either order with the Worker: a script without C ignores `expectRev`; a script with C accepts a call without it (production-main Worker).

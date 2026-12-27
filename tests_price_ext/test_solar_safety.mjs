@@ -1,6 +1,7 @@
 // Solar price manager: concurrency, failure recovery and public exposure (SIMULATED: real Worker + repo Code.gs + phase1b patch in a vm, fake Sheet/KV; no live service). Harness as in verifier sign-in -> Worker write -> Apps Script (repo Code.gs + phase1b patch, same order as activation)
 // -> fake five-column sheet -> public and verifier /api/solar -> market.html classification.
 import fs from 'node:fs'; import vm from 'node:vm'; import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { t, summary, root, FakeKV } from './harness.mjs';
 if (!process.env.PATCHED_WORKER) { console.error('Run via run_all.sh'); process.exit(2); }
 const W = await import(process.env.PATCHED_WORKER);
@@ -26,7 +27,7 @@ function script(mode) {
   const sheet = new Sheet([HEAD.slice(), ...LEGACY.map((r) => r.slice())]);
   const c = { console, Date, Math, JSON, parseFloat, parseInt, isNaN, isFinite, String, Number, Object, Array, RegExp, Error,
     SpreadsheetApp: { openById: () => ({ getSpreadsheetTimeZone: () => 'Asia/Karachi', getSheetByName: (n) => (n === 'Solar Prices' ? sheet : null) }), flush() {} },
-    Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
+    Utilities: { DigestAlgorithm: { SHA_256: 'sha256' }, computeDigest: (a, v) => [...crypto.createHash(a).update(v, 'utf8').digest()].map((b) => (b > 127 ? b - 256 : b)), formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, tryLock: () => true, releaseLock() {} }) },
     PropertiesService: (() => { const mem = { FUEL_API_SECRET: FUEL_SECRET, SOLAR_SIGNING_SECRET: 'TEST_SIGNING_'.repeat(3) }; return { getScriptProperties: () => ({ getProperty: (k) => mem[k] ?? null, setProperty: (k, v) => { mem[k] = v; }, deleteProperty: (k) => { delete mem[k]; }, getProperties: () => ({ ...mem }) }) }; })(), Logger: { log() {} } };
@@ -341,6 +342,95 @@ t('test records hidden by default, including look-alike spelling', !(await pub()
   await reset(); rv = await cur(); before = snapshot(); fail = (b) => { if (b.action === 'solar-read-v2') throw new Error('down'); };
   r = await send('/api/solar-delete', { ...D, expectRev: rv }); fail = null;
   t('Sheet unreadable: delete refused, row kept', r.s === 502 && r.b.error === 'read_failed' && deletes === 0 && snapshot() === before);
+  globalThis.fetch = realFetch;
+}
+
+// ── The script checks the revision again under its own lock (patch revision 12) ──
+{
+  const V = { category: 'Panels', name: 'QA-ITEM Atomic', price: 100, unit: 'per panel', brand: 'QA', model: 'M1', specs: '1W', source: 'Test only', sourceCount: 1, lastVerified: day(2), status: 'verified', gstTreatment: 'unknown' };
+  const D = { category: V.category, name: V.name };
+  const at = () => GS.sheet.rows.filter((x) => x[1] === V.name);
+  const realFetch = globalThis.fetch; let onDelete = null, sent = null, replies = [];
+  globalThis.fetch = async (u, o) => { const b = o && o.body ? JSON.parse(o.body) : {};
+    if (b.action !== 'solar-delete-v2') return realFetch(u, o);
+    sent = b; if (onDelete) await onDelete(b); const out = await realFetch(u, o); replies.push(await out.clone().json()); return out; };
+  const send = (path, body, key = crypto.randomUUID()) => req(path, { method: 'POST', headers: { ...base, Cookie: cookie, 'Idempotency-Key': key, 'X-Request-Time': String(Date.now()) }, body: JSON.stringify(body) });
+  const cur = async () => (await priv()).allItems.find((i) => i.name === V.name).rev;
+  const reset = async (row = V) => { onDelete = null; replies = []; GS = script('v40'); for (const k of [...kv.m.keys()]) kv.m.delete(k); env.SV_LIMITER = LIM.forKv({}); await send('/api/solar-update', row); sent = null; };
+  const direct = (body) => JSON.parse(vm.runInContext('doPost', GS.c)({ postData: { contents: JSON.stringify({ secret: FUEL_SECRET, action: 'solar-delete-v2', ...D, ...body }) } }).getContent());
+  const snapshot = () => JSON.stringify(GS.sheet.rows);
+  const registry = () => GS.c.PropertiesService.getScriptProperties().getProperty('SOLAR_REC_panels|qa-item atomic');
+  let r, rv, before, reg;
+
+  await reset(); rv = await cur(); r = await send('/api/solar-delete', { ...D, expectRev: rv });
+  t('script computes the same revision as the Worker: delete accepted and marked as script-checked', r.s === 200 && r.b.scriptRevChecked === true && sent.expectRev === rv && at().length === 0);
+  await reset({ category: 'Panels', name: V.name, price: 28500.5, unit: 'per panel' }); r = await send('/api/solar-delete', { ...D, expectRev: await cur() });
+  t('same revision for a legacy four-field row with decimals', r.s === 200 && r.b.scriptRevChecked === true && at().length === 0);
+
+  for (const [label, col, val] of [['price', 2, 999], ['source', 8, 'Hand'], ['GST', 13, 'inclusive'], ['status', 12, ''], ['verified date', 10, '2026-01-01']]) {
+    await reset(); rv = await cur(); reg = registry(); onDelete = () => { at()[0][col] = val; };
+    r = await send('/api/solar-delete', { ...D, expectRev: rv });
+    t('manual ' + label + ' edit between the Worker check and the script: refused, row kept', r.s === 409 && at().length === 1 && at()[0][col] === val && (r.b.error === 'stale_record' || r.b.error === 'upstream_modified_row') && registry() === reg);
+  }
+  await reset(); before = snapshot(); let out = direct({ expectRev: '0'.repeat(64) });
+  t('stale revision sent straight to the script: stale_record, nothing changed', !out.ok && /^stale_record/.test(out.error) && snapshot() === before);
+  for (const bad of ['', null, 5]) { out = direct({ expectRev: bad }); t('script refuses revision ' + JSON.stringify(bad), !out.ok && /^stale_record/.test(out.error) && snapshot() === before); }
+
+  // A hand edit while the script itself is running (between its check and its delete).
+  await reset(); rv = await cur(); reg = registry();
+  let props = GS.c.PropertiesService.getScriptProperties(), svc = GS.c.PropertiesService;
+  GS.c.PropertiesService = { getScriptProperties: () => Object.assign({}, props, { deleteProperty: (k) => { if (k.startsWith('SOLAR_REC_')) at()[0][2] = 888; return props.deleteProperty(k); } }) };
+  r = await send('/api/solar-delete', { ...D, expectRev: rv }); GS.c.PropertiesService = svc;
+  t('manual edit inside the script run is caught at the last look: row kept, safety record restored', r.s === 409 && r.b.error === 'stale_record' && at()[0][2] === 888 && registry() === reg);
+  await reset(); rv = await cur(); props = GS.c.PropertiesService.getScriptProperties(); svc = GS.c.PropertiesService;
+  GS.c.PropertiesService = { getScriptProperties: () => Object.assign({}, props, { deleteProperty: (k) => { if (k.startsWith('SOLAR_REC_')) GS.sheet.rows.push(at()[0].slice()); return props.deleteProperty(k); } }) };
+  r = await send('/api/solar-delete', { ...D, expectRev: rv }); GS.c.PropertiesService = svc;
+  t('a duplicate row appearing inside the script run: nothing removed', r.s === 409 && at().length === 2);
+  await reset(); rv = await cur(); GS.sheet.rows.push(at()[0].slice()); before = snapshot(); out = direct({ expectRev: rv });
+  t('duplicate matching rows: script refuses, both kept', !out.ok && /^duplicate_record/.test(out.error) && snapshot() === before);
+  await reset(); rv = await cur(); GS.sheet.deleteRow = () => {}; out = direct({ expectRev: rv });
+  t('delete that did nothing is caught by the read-back', !out.ok && /^delete_unconfirmed/.test(out.error) && at().length === 1);
+
+  // Concurrent edit and delete at the script itself (no Worker lease in front).
+  await reset(); rv = await cur(); at()[0][2] = 1; out = direct({ expectRev: rv });
+  t('edit lands first: the delete holding the old revision is refused', !out.ok && at().length === 1);
+
+  // Unknown outcome: the first script call is delayed past the lease and the row has changed by then.
+  await reset(); rv = await cur(); let late = null;
+  onDelete = (b) => { late = b; const e = new Error('t'); e.name = 'TimeoutError'; throw e; };
+  const key = crypto.randomUUID(); r = await send('/api/solar-delete', { ...D, expectRev: rv }, key); onDelete = null;
+  at()[0][2] = 555; before = snapshot();
+  out = JSON.parse(vm.runInContext('doPost', GS.c)({ postData: { contents: JSON.stringify(late) } }).getContent());
+  t('unknown outcome, the original call runs late after a change: refused by the script', r.s === 504 && !out.ok && /^(stale_record|modified_row)/.test(out.error) && snapshot() === before);
+  r = await send('/api/solar-delete', { ...D, expectRev: rv }, key);
+  t('...and the same-key retry is refused too', r.b.error === 'stale_record' && snapshot() === before);
+  // A legacy row has no signature, so only the revision can notice a change to it.
+  const L = { category: 'Panels', name: V.name, price: 100, unit: 'per panel' };
+  await reset(L); rv = await cur(); onDelete = () => { at()[0][2] = 999; }; r = await send('/api/solar-delete', { ...D, expectRev: rv });
+  t('legacy row, manual edit between the Worker check and the script: stale_record, row kept', r.s === 409 && r.b.error === 'stale_record' && at()[0][2] === 999);
+
+  // Category move also hands the script the revision of the old row.
+  await reset(); rv = await cur(); onDelete = () => { at().find((x) => x[0] === 'Panels')[2] = 321; };
+  r = await send('/api/solar-edit', { ...V, category: 'Inverters', unit: 'per unit', originalCategory: 'Panels', expectRev: rv, reverified: true });
+  t('category move: old row changed by hand just before its removal is kept and reported', r.b.error === 'category_move_incomplete' && at().some((x) => x[0] === 'Panels' && x[2] === 321) && /^(stale_record|modified_row)/.test(replies[0].error));
+
+  // KNOWN LIMIT, recorded on purpose: LockService does not stop a person typing. After the last look nothing can notice an edit.
+  await reset(); rv = await cur(); const realDelete = GS.sheet.deleteRow.bind(GS.sheet);
+  GS.sheet.deleteRow = (n) => { at()[0][2] = 4242; return realDelete(n); };
+  r = await send('/api/solar-delete', { ...D, expectRev: rv });
+  t('KNOWN LIMIT: a hand edit between the last look and deleteRow is not seen', r.s === 200 && at().length === 0);
+
+  // The live script (main, patch revision 11) ignores the revision: it still works, and the reply says it was not script-checked.
+  const liveSrc = execFileSync('git', ['show', 'bdb9c25:phase1b/apps_script_v40_solar.gs'], { cwd: root, encoding: 'utf8' });
+  const asLive = async () => { await reset(); vm.runInContext(liveSrc, GS.c); };
+  await asLive(); rv = await cur(); r = await send('/api/solar-delete', { ...D, expectRev: rv });
+  t('live script: delete still works and is reported as not script-checked', r.s === 200 && r.b.scriptRevChecked === false && at().length === 0);
+  await asLive(); rv = await cur(); onDelete = () => { at()[0][2] = 999; };
+  r = await send('/api/solar-delete', { ...D, expectRev: rv });
+  t('live script: a hand edit of a VERIFIED row in the gap is already refused by its signature check', r.b.error === 'upstream_modified_row' && at()[0][2] === 999);
+  await asLive(); await reset(L); vm.runInContext(liveSrc, GS.c); rv = await cur(); onDelete = () => { at()[0][2] = 999; };
+  r = await send('/api/solar-delete', { ...D, expectRev: rv });
+  t('OPEN until the script is updated: with the live script a LEGACY row edited in the gap is still deleted', r.s === 200 && at().length === 0);
   globalThis.fetch = realFetch;
 }
 

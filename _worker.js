@@ -1890,6 +1890,7 @@ function svUpstreamCode(msg) {
   const m = String(msg || '');
   const own = /^(duplicate_record|evidence_required|identity_conflict|unexpected_row_data|modified_row|cleanup_not_needed|signing_secret_missing|write_failed|readback_failed|write_not_verified|restore_failed|delete_failed|delete_unconfirmed|hold_unavailable|hold_not_cleared|row_moved|record_not_registered|record_not_removed)\b/.exec(m);
   if (own) return ['upstream_' + own[1], /^(write|readback|restore|delete|signing|hold|record)/.test(own[1]) ? 502 : 409];
+  if (/^stale_record\b/.test(m)) return ['stale_record', 409];
   if (/busy|lock/i.test(m)) return ['upstream_busy', 503];
   if (/unauthori|secret|forbidden/i.test(m)) return ['upstream_unauthorized', 502];
   if (/tab .*not found|solar tab/i.test(m)) return ['upstream_sheet_unavailable', 502];
@@ -2046,6 +2047,8 @@ async function svHandleWrite(op, request, url, env) {
   const payload = { secret: env.FUEL_API_SECRET, action: (op === 'solar-edit' ? 'solar-upsert' : op) + '-v2', category: v.category, name: v.name };
   if (isSave) { payload.price = v.price; payload.unit = v.unit; }
   if (v.cleanup) payload.cleanup = true;
+  // The script checks the revision again under its own lock (patch revision 12). An older script ignores the field.
+  if (op === 'solar-delete') payload.expectRev = guard.expectRev;
   if (edit && !edit.moved && (edit.old.brand || edit.old.model) && (edit.old.brand !== v.brand || edit.old.model !== v.model)) payload.identityChange = true;   // needs the one-line Apps Script update
   if (isSave && v.brand) Object.assign(payload, { brand: v.brand, model: v.model, specs: v.specs, source: v.source, sourceCount: v.sourceCount, lastVerified: v.lastVerified, status: v.status, gstTreatment: v.gstTreatment, verifiedBy: verifier.name });   // verifiedBy is always the logged-in account, never client-supplied
   let shData;
@@ -2119,7 +2122,7 @@ async function svHandleWrite(op, request, url, env) {
     else if (olds.length !== 1 || (await svRev(olds[0])) !== (await svRev(edit.old))) problem = 'old_row_changed';
     else {
       try {
-        const del = { secret: env.FUEL_API_SECRET, action: 'solar-delete-v2', category: v.originalCategory, name: v.name, ...(edit.old.status === 'modified' || edit.old.status === 'incomplete' ? { cleanup: true } : {}) };
+        const del = { secret: env.FUEL_API_SECRET, action: 'solar-delete-v2', category: v.originalCategory, name: v.name, expectRev: await svRev(olds[0]), ...(edit.old.status === 'modified' || edit.old.status === 'incomplete' ? { cleanup: true } : {}) };
         const d = JSON.parse(await (await fetch(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(del), signal: AbortSignal.timeout(SV_UPSTREAM_TIMEOUT_MS) })).text());
         const after = await svReadRows(env);
         if (after === null) problem = 'old_row_unconfirmed';
@@ -2136,6 +2139,7 @@ async function svHandleWrite(op, request, url, env) {
   }
   let readback;
   if (op === 'solar-delete') {
+    rec.scriptRevChecked = shData.revChecked === true;   // false: only the Worker's own check guarded this delete
     readback = await svDeleteReadback(env, v);
     rec.readback = readback;
     if (readback === 'still_present') {
@@ -2146,7 +2150,7 @@ async function svHandleWrite(op, request, url, env) {
   }
   await setIdem('done', cacheInvalidated ? 'ok' : 'cache_invalidation_failed');
   const fin = await svAuditFinalize(env, auditKey, rec, cacheInvalidated ? 'ok' : 'cache_invalidation_failed', 'ok');
-  return svJson(200, { ok: true, status: typeof shData.status === 'string' ? shData.status.slice(0, 40) : 'ok', verified: !!v.brand, cacheInvalidated, ...(readback ? { readback } : {}), auditFinalized: fin, ref: idemRef });
+  return svJson(200, { ok: true, status: typeof shData.status === 'string' ? shData.status.slice(0, 40) : 'ok', verified: !!v.brand, cacheInvalidated, ...(readback ? { readback, scriptRevChecked: rec.scriptRevChecked } : {}), auditFinalized: fin, ref: idemRef });
   };
   try { return await run(); }
   finally { if (!keepLock) await svLimiter(env, 'unlock', lock); }

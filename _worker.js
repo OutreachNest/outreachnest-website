@@ -1965,8 +1965,9 @@ async function svHandleWrite(op, request, url, env) {
   const prev = await svLookupPrev(env, op === 'solar-edit' ? { category: v.originalCategory, name: v.name } : v);
   rec.prevPrice = prev.prevPrice; rec.prevLookup = prev.prevLookup;
 
-  // got.resumed: this same request still holds its lease (its earlier attempt had an unknown outcome), so no editor wrote in between.
-  if ((guard.createOnly || guard.expectRev) && !got.resumed) {
+  // Always checked, also for a retry that still holds its lease: a lease does not prove that an earlier attempt wrote anything.
+  // A retry passes only on what the Sheet shows (row already exactly as requested, row unchanged, or row already gone).
+  if (guard.createOnly || guard.expectRev) {
     const rows = await svReadRows(env);
     let err = rows === null ? 'read_failed' : null;
     if (!err) {
@@ -1975,6 +1976,7 @@ async function svHandleWrite(op, request, url, env) {
       if (guard.expectRev && hit.length === 1 && (await svRev(hit[0])) !== guard.expectRev) err = 'stale_record';
     }
     if (err) {
+      if (got.resumed) keepLock = true;   // an earlier attempt may still be writing: a refused retry does not release its lease
       await setIdem('failed', err);
       const fin = await svAuditFinalize(env, auditKey, rec, 'rejected', err);
       return svErr(err === 'read_failed' ? 502 : 409, err, { retryable: err === 'read_failed', auditFinalized: fin, ref: idemRef });

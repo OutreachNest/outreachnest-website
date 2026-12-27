@@ -158,4 +158,43 @@ t('test records hidden by default, including look-alike spelling', !(await pub()
   const g = script('v40'); let touched = 0; g.c.SpreadsheetApp.openById = () => { touched++; return { getSheetByName: () => null, insertSheet: () => { touched++; } }; };
   vm.runInContext(code, g.c);
   for (const action of ['solar-market-read', 'solar-market-upsert']) { const out = JSON.parse(vm.runInContext('doPost', g.c)({ postData: { contents: JSON.stringify({ secret: FUEL_SECRET, action, rows: [] }) } }).getContent()); t('live script rejects ' + action + ' before opening any sheet', out.ok === false && /date/i.test(out.error) && touched === 0); } }
+// Lease retry: holding the lease must never skip createOnly / expectRev (a failed unlock or a lost lock reply leaves a lease behind).
+{
+  const G = { category: 'Panels', name: 'ZZ-TEST Retry', price: 100, unit: 'per panel', brand: 'QA', model: 'M1', specs: '1W', source: 'Test only', sourceCount: 1, lastVerified: day(2), status: 'verified', gstTreatment: 'unknown' };
+  const rows = () => GS.sheet.rows.filter((x) => x[1] === G.name);
+  const reset = () => { GS = script('v40'); for (const k of [...kv.m.keys()]) kv.m.delete(k); env.SV_LIMITER = LIM.forKv({}); };
+  const send = (path, body, key) => req(path, { method: 'POST', headers: { ...base, Cookie: cookie, 'Idempotency-Key': key, 'X-Request-Time': String(Date.now()) }, body: JSON.stringify(body) });
+  const faulty = (when) => { const lim = env.SV_LIMITER; env.SV_LIMITER = { idFromName: (n) => n, get: () => ({ fetch: async (u, i) => when(u, () => lim.get().fetch(u, i)) }) }; };
+
+  // Rejected Delete, then the unlock fails: the same key retried must not delete the modified row.
+  reset(); await write('/api/solar-update', G);
+  const old = (await priv()).allItems.find((i) => i.name === G.name).rev;
+  await write('/api/solar-edit', { ...G, price: 111, originalCategory: 'Panels', expectRev: old, reverified: true });
+  faulty((u, go) => { if (/\/unlock$/.test(u)) throw new Error('unlock lost'); return go(); });
+  let key = crypto.randomUUID(); const del = { category: 'Panels', name: G.name, expectRev: old };
+  let a = await send('/api/solar-delete', del, key); let b = await send('/api/solar-delete', del, key);
+  t('rejected Delete retry stays rejected', a.b.error === 'stale_record' && b.b.error === 'stale_record');
+  t('rejected Delete retry does not delete the modified row', rows().length === 1 && rows()[0][2] === 111);
+
+  // Lock reply lost (lease stored, 503): the same key retried must not overwrite an existing row through Add New.
+  reset(); await write('/api/solar-update', G);
+  let lose = true;
+  faulty(async (u, go) => { const out = await go(); if (lose && /\/lock$/.test(u)) { lose = false; throw new Error('reply lost'); } return out; });
+  key = crypto.randomUUID(); const add = { ...G, price: 999, createOnly: true };
+  a = await send('/api/solar-update', add, key); b = await send('/api/solar-update', add, key);
+  t('lost lock reply is a 503', a.s === 503);
+  t('rejected Add New retry does not overwrite the existing row', b.b.error === 'record_exists' && rows().length === 1 && rows()[0][2] === 100);
+  const other = await write('/api/solar-delete', { category: 'Panels', name: G.name });
+  t('refused retry does not release the lease it resumed', other.b.error === 'write_in_progress' && rows().length === 1);
+  env.SV_LIMITER = LIM.forKv({});
+
+  // A write that landed but timed out is confirmed by reading the Sheet, so the same-key retry still succeeds.
+  reset(); const realFetch = globalThis.fetch; let lost = true;
+  globalThis.fetch = async (u, o) => { const out = await realFetch(u, o); if (lost && o && /solar-upsert-v2/.test(o.body || '')) { lost = false; const e = new Error('timed out'); e.name = 'TimeoutError'; throw e; } return out; };
+  key = crypto.randomUUID(); const fresh = { ...G, createOnly: true };
+  a = await send('/api/solar-update', fresh, key); b = await send('/api/solar-update', fresh, key);
+  globalThis.fetch = realFetch;
+  t('timed-out Add New that landed: retry confirms it from the Sheet, one row', a.s === 504 && b.s === 200 && rows().length === 1);
+}
+
 summary('solar safety');

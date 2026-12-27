@@ -2353,6 +2353,13 @@ const __siteWorker = {
     if (url.pathname === "/contact.html") { return Response.redirect("https://getoutreachnest.com/contact", 301); }
     if (url.pathname === "/download.html") { return Response.redirect("https://getoutreachnest.com/download", 301); }
 
+    // SEO: Cloudflare also answers on alternate ports (:8443 and others). Send page
+    // requests to the clean address. /api/ and non-GET requests are left unchanged.
+    if (url.hostname === "getoutreachnest.com" && url.port && !url.pathname.startsWith("/api/") &&
+        (request.method === "GET" || request.method === "HEAD")) {
+      return Response.redirect("https://getoutreachnest.com" + url.pathname + url.search, 301);
+    }
+
     // v150: Direct serve for market.html and solar-calculator.html (no clean URL redirect needed)
     if (url.pathname === "/market.html" || url.pathname === "/solar-calculator.html" || url.pathname === "/marketplace.html") {
       const assetUrl = new URL(request.url);
@@ -4008,7 +4015,8 @@ const __siteWorker = {
       // v41: Direct redirect to canonical /blog/slug (skip double-hop via /post)
       const slug = url.searchParams.get("p");
       if (slug) {
-        return Response.redirect("https://getoutreachnest.com/blog/" + slug, 301);
+        const clean = Object.hasOwn(SLUG_REDIRECTS, slug) ? SLUG_REDIRECTS[slug] : slug;
+        return Response.redirect("https://getoutreachnest.com/blog/" + clean, 301);
       }
       return Response.redirect("https://getoutreachnest.com/blog", 301);
     }
@@ -4020,6 +4028,9 @@ const __siteWorker = {
     }
     const blogSlugMatch = url.pathname.match(/^\/blog\/([a-z0-9][a-z0-9-]{2,100})$/);
     if (blogSlugMatch) {
+      if (Object.hasOwn(SLUG_REDIRECTS, blogSlugMatch[1])) {
+        return Response.redirect("https://getoutreachnest.com/blog/" + SLUG_REDIRECTS[blogSlugMatch[1]], 301);
+      }
       return handlePostPage(request, env, ctx, blogSlugMatch[1]);
     }
 

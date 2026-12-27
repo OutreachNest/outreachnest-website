@@ -201,7 +201,7 @@ const update = async (env, cookie, o) => {
   calls = []; const nz = await write(env, UP, { ...good, name: '  Café   Panel   550W  ' }, { cookie: admin });
   const sent = posts()[0] && posts()[0].body;
   t('V normalisation: NFC, trim, collapsed spaces are what reaches Apps Script', nz.s === 200 && sent.name === 'Café Panel 550W');
-  t('V upstream payload shape is unchanged: {secret, action, category, name, price, unit}', JSON.stringify(Object.keys(sent)) === JSON.stringify(['secret', 'action', 'category', 'name', 'price', 'unit']) && sent.action === 'solar-upsert-v2');
+  t('V upstream payload shape: {secret, action, category, name, price, unit} plus createOnly for Add New', JSON.stringify(Object.keys(sent)) === JSON.stringify(['secret', 'action', 'category', 'name', 'price', 'unit', 'createOnly']) && sent.action === 'solar-upsert-v2' && sent.createOnly === true);
   const cafe = await delBody(env, admin, { category: 'Panels', name: 'Café Panel 550W' }); calls = []; await write(env, DEL, cafe, { cookie: admin }); t('V delete payload shape: {secret, action, category, name}', JSON.stringify(Object.keys(posts().find((c) => c.body.action === 'solar-delete-v2').body)) === JSON.stringify(['secret', 'action', 'category', 'name', 'expectRev']));   /* 27 Dec 2026: the script gets the revision to check again */ }
 
 // ── R: idempotency, replay, concurrency ────────────────────────────────

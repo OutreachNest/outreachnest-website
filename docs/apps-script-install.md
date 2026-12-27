@@ -57,14 +57,17 @@ if (body.identityChange !== true && (old.brand || old.model) && solarKey_(…
 ```
 Deploy and roll back as in A. Only the Worker's Edit action sends `identityChange`, after its own checks.
 
-## C. Revision check on delete (solar patch revision 12)
-Until this is installed, a LEGACY row changed by hand between the Worker's check and the script's delete is still deleted.
-(A verified row is already protected by its signature: the live script answers `modified_row`.)
+## C. Revision checks and one-write category move (solar patch revision 13)
+Covers B. Until it is installed: a LEGACY row changed by hand between the Worker's check and a delete is deleted; an edit or Add New
+can overwrite a hand edit made in that moment; and a category move is two writes, so a failure can leave two rows.
 
 1. Record the active deployment version and save a copy of every script file.
-2. From `phase1b/apps_script_v40_solar.gs`, replace `handleSolarWrite_` and `solarDeleteRow_` in the live file, and add `solarRev_`. Change nothing else.
+2. Replace the whole solar block of the live file (from `var SOLAR_SCHEMA_ = 2;` to the end of the previous solar patch) with the same
+   block of `phase1b/apps_script_v40_solar.gs`. Change nothing outside it; the two `doPost` lines stay as they are.
 3. Deploy > Manage deployments > edit the existing deployment > New version.
-4. Check with one `ZZ-TEST` record: delete it in the editor. The audit record (`solar_audit:*`) must show `scriptRevChecked: true`.
+4. Check with `ZZ-TEST` records in the editor: add, edit, move to another category, delete. The `solar_audit:*` records of edit and delete
+   must show `scriptRevChecked: true`, and after the move the Sheet must hold one row.
 5. Rollback: as in A.
 
-Safe in either order with the Worker: a script without C ignores `expectRev`; a script with C accepts a call without it (production-main Worker).
+Safe in either order with the Worker: a script without C ignores `createOnly`, `expectRev` and `moveFrom`; a script with C accepts calls
+without them (production-main Worker).

@@ -86,11 +86,16 @@ const won = both.filter((x) => x.s === 200), lost = both.filter((x) => x.s === 4
 t('two simultaneous edits: exactly one succeeds, the other is told', won.length === 1 && lost.length === 1 && ['write_in_progress', 'stale_record'].includes(lost[0].b.error));
 const winner = rows()[0][2]; r = await edit(token, { price: winner === 111 ? 222 : 111 });
 t('the loser retrying with its old copy is refused; winner value stays', r.b.error === 'stale_record' && rows().length === 1 && rows()[0][2] === winner);
-// control: without the lock the same two requests BOTH succeed, so the test above really reproduces the race
-await reset(); token = await rev(); const lim = env.SV_LIMITER;
+// The live script (main, patch revision 11): stand-in for the deployed version. It ignores createOnly, expectRev and moveFrom.
+const liveSrc = execFileSync('git', ['show', 'bdb9c25:phase1b/apps_script_v40_solar.gs'], { cwd: root, encoding: 'utf8' });
+// control: without the lock and with the live script the same two requests BOTH succeed, so the test above really reproduces the race
+await reset(); vm.runInContext(liveSrc, GS.c); token = await rev(); const lim = env.SV_LIMITER;
 env.SV_LIMITER = { idFromName: (n) => n, get: () => ({ fetch: async (u, i) => /\/(un)?lock$/.test(u) ? reply({ ok: true }) : lim.get().fetch(u, i) }) };
 delay = 15; both = await Promise.all([edit(token, { price: 111 }), edit(token, { price: 222 })]); delay = 0;
-t('control (lock removed): both report success, one value is silently lost', both.every((x) => x.s === 200));
+t('control (lock removed, live script): both report success, one value is silently lost', both.every((x) => x.s === 200));
+await reset(); token = await rev(); env.SV_LIMITER = { idFromName: (n) => n, get: () => ({ fetch: async (u, i) => /\/(un)?lock$/.test(u) ? reply({ ok: true }) : lim.get().fetch(u, i) }) };
+delay = 15; both = await Promise.all([edit(token, { price: 111 }), edit(token, { price: 222 })]); delay = 0;
+t('lock removed, patched script: its own revision check still lets only one edit through', both.filter((x) => x.s === 200).length === 1);
 await reset(); token = await rev(); r = await edit(token, { source: 'Changed by A' }); r = await edit(token, { specs: 'Changed by B' });
 t('same price and date but another field changed: old copy still refused', r.b.error === 'stale_record' && rows()[0][8] === 'Changed by A');
 await reset(); token = await rev(); GS.sheet.rows.find((x) => x[1] === F.name)[2] = 999; r = await edit(token, { price: 111 });
@@ -106,7 +111,8 @@ r = await edit(token, { price: 111 }); hook = null; const other = await edit(awa
 t('after an unknown outcome other writes wait (lease kept)', r.s === 504 && other.b.error === 'write_in_progress');
 
 // ── category move: every failure keeps at least one copy and is reported ──
-const move = async (fault) => { await reset(); const tk = await rev(); hook = fault; const res = await edit(tk, { category: 'Inverters', unit: 'per unit' }); hook = null; return { res, tk }; };
+// These cover the two-step fallback that runs while the live script cannot move a row itself.
+const move = async (fault) => { await reset(); vm.runInContext(liveSrc, GS.c); const tk = await rev(); hook = fault; const res = await edit(tk, { category: 'Inverters', unit: 'per unit' }); hook = null; return { res, tk }; };
 const cats = () => rows().map((x) => x[0]).sort().join();
 const timeout = () => { const e = new Error('t'); e.name = 'TimeoutError'; throw e; };
 let m;
@@ -410,7 +416,8 @@ t('test records hidden by default, including look-alike spelling', !(await pub()
   t('legacy row, manual edit between the Worker check and the script: stale_record, row kept', r.s === 409 && r.b.error === 'stale_record' && at()[0][2] === 999);
 
   // Category move also hands the script the revision of the old row.
-  await reset(); rv = await cur(); onDelete = () => { at().find((x) => x[0] === 'Panels')[2] = 321; };
+  const liveMove = execFileSync('git', ['show', 'bdb9c25:phase1b/apps_script_v40_solar.gs'], { cwd: root, encoding: 'utf8' });
+  await reset(); vm.runInContext(liveMove, GS.c); rv = await cur(); onDelete = () => { at().find((x) => x[0] === 'Panels')[2] = 321; };
   r = await send('/api/solar-edit', { ...V, category: 'Inverters', unit: 'per unit', originalCategory: 'Panels', expectRev: rv, reverified: true });
   t('category move: old row changed by hand just before its removal is kept and reported', r.b.error === 'category_move_incomplete' && at().some((x) => x[0] === 'Panels' && x[2] === 321) && /^(stale_record|modified_row)/.test(replies[0].error));
 
@@ -421,7 +428,6 @@ t('test records hidden by default, including look-alike spelling', !(await pub()
   t('KNOWN LIMIT: a hand edit between the last look and deleteRow is not seen', r.s === 200 && at().length === 0);
 
   // The live script (main, patch revision 11) ignores the revision: it still works, and the reply says it was not script-checked.
-  const liveSrc = execFileSync('git', ['show', 'bdb9c25:phase1b/apps_script_v40_solar.gs'], { cwd: root, encoding: 'utf8' });
   const asLive = async () => { await reset(); vm.runInContext(liveSrc, GS.c); };
   await asLive(); rv = await cur(); r = await send('/api/solar-delete', { ...D, expectRev: rv });
   t('live script: delete still works and is reported as not script-checked', r.s === 200 && r.b.scriptRevChecked === false && at().length === 0);
@@ -432,6 +438,46 @@ t('test records hidden by default, including look-alike spelling', !(await pub()
   r = await send('/api/solar-delete', { ...D, expectRev: rv });
   t('OPEN until the script is updated: with the live script a LEGACY row edited in the gap is still deleted', r.s === 200 && at().length === 0);
   globalThis.fetch = realFetch;
+}
+
+// ── patch revision 13: the script guards Edit and Add New, and moves a record in one write ──
+{
+  const prop = (k) => GS.c.PropertiesService.getScriptProperties().getProperty(k);
+  const sent = []; const spy = (fault) => { sent.length = 0; hook = async (b, go) => { if (b && b.action !== 'solar-read-v2') sent.push(b); if (fault && b && b.action === 'solar-upsert-v2') return fault(b, go); }; };
+  const moveIt = (tk, o) => edit(tk, { category: 'Inverters', unit: 'per unit', ...o });
+  const snap = () => JSON.stringify(GS.sheet.rows);
+  let r, tk, before;
+
+  await reset(); tk = await rev(); spy(); r = await moveIt(tk); hook = null;
+  t('rev13 move: one script write, no delete call, one row in the new category', r.s === 200 && sent.length === 1 && sent[0].moveFrom === 'Panels' && rows().length === 1 && rows()[0][0] === 'Inverters');
+  t('rev13 move: old safety record removed, new one set, no hold left', prop('SOLAR_REC_panels|qa-item safe') === null && prop('SOLAR_REC_inverters|qa-item safe') === rows()[0][14] && prop('SOLAR_HOLD_inverters|qa-item safe') === null);
+  t('rev13 move: moved row reads as verified', (await priv()).allItems.find((i) => i.name === F.name).status === 'verified');
+  await reset(); tk = await rev(); spy(); r = await moveIt(tk, { brand: 'Other' }); hook = null;
+  t('rev13 move with a brand change is one write and succeeds', r.s === 200 && rows().length === 1 && rows()[0][5] === 'Other' && sent[0].identityChange === true);
+
+  await reset(); tk = await rev(); spy(async (b, go) => { rows()[0][2] = 999; return go(); }); r = await moveIt(tk); hook = null;
+  t('rev13 move: hand edit just before the script runs: stale_record, nothing moved', r.b.error === 'stale_record' && rows().length === 1 && rows()[0][0] === 'Panels' && rows()[0][2] === 999);
+  await reset(); tk = await rev(); spy(async (b, go) => { GS.sheet.rows.push(['Inverters', F.name, 5, 'per unit', '1 Jan 2026']); return go(); }); r = await moveIt(tk); hook = null;
+  t('rev13 move: a target row added meanwhile is not overwritten', r.b.error === 'record_exists' && rows().length === 2 && rows().some((x) => x[0] === 'Inverters' && x[2] === 5) && rows().some((x) => x[0] === 'Panels' && x[2] === 100));
+
+  await reset(); tk = await rev(); spy(async (b, go) => { await go(); const e = new Error('t'); e.name = 'TimeoutError'; throw e; }); r = await moveIt(tk); hook = null;
+  t('rev13 move, reply lost: exactly one row exists', r.s === 504 && rows().length === 1 && rows()[0][0] === 'Inverters');
+
+  await reset(); tk = await rev(); const reg = prop('SOLAR_REC_panels|qa-item safe'); before = snap(); const flush = GS.c.SpreadsheetApp.flush; let n = 0;
+  GS.c.SpreadsheetApp.flush = () => { if (n++ === 0) throw new Error('flush'); return flush(); }; r = await moveIt(tk); GS.c.SpreadsheetApp.flush = flush;
+  t('rev13 move, write fails: old row and its safety record are put back', r.s !== 200 && snap() === before && prop('SOLAR_REC_panels|qa-item safe') === reg && (await priv()).allItems.find((i) => i.name === F.name).status === 'verified');
+
+  await reset(); tk = await rev(); spy(async (b, go) => { rows()[0][2] = 999; return go(); }); r = await edit(tk, { price: 111 }); hook = null;
+  t('rev13 edit: hand edit between the Worker check and the script: stale_record, edit not written', r.b.error === 'stale_record' && rows()[0][2] === 999);
+  await reset(); tk = await rev(); const get = GS.sheet.getRange.bind(GS.sheet); let armed = false;
+  GS.sheet.getRange = (...a) => { const range = get(...a); if (a[2] === 1 && a[3] === 15) { const set = range.setNumberFormat.bind(range), sv = range.getFormulas.bind(range); range.getFormulas = () => { if (!armed) { armed = true; rows()[0][2] = 888; } return sv(); }; } return range; };
+  r = await edit(tk, { price: 111 }); GS.sheet.getRange = get;
+  t('rev13 edit: hand edit after the script took its snapshot is not overwritten', armed && r.s !== 200 && rows()[0][2] === 888);
+  await reset(); tk = await rev(); spy(); r = await edit(tk, { price: 111 }); hook = null;
+  t('rev13 edit: normal edit succeeds and carries the revision read under the lock', r.s === 200 && sent[0].expectRev === tk && rows()[0][2] === 111);
+  const Z = { ...F, name: 'QA-ITEM New', createOnly: true };
+  await reset(); spy(async (b, go) => { GS.sheet.rows.push(['Panels', Z.name, 7, 'per panel', '1 Jan 2026']); return go(); }); r = await write('/api/solar-update', Z); hook = null;
+  t('rev13 Add New: a row added by hand meanwhile is not overwritten', r.b.error === 'record_exists' && rows(Z.name).length === 1 && rows(Z.name)[0][2] === 7 && sent[0].createOnly === true);
 }
 
 summary('solar safety');

@@ -1891,6 +1891,7 @@ function svUpstreamCode(msg) {
   const own = /^(duplicate_record|evidence_required|identity_conflict|unexpected_row_data|modified_row|cleanup_not_needed|signing_secret_missing|write_failed|readback_failed|write_not_verified|restore_failed|delete_failed|delete_unconfirmed|hold_unavailable|hold_not_cleared|row_moved|record_not_registered|record_not_removed)\b/.exec(m);
   if (own) return ['upstream_' + own[1], /^(write|readback|restore|delete|signing|hold|record)/.test(own[1]) ? 502 : 409];
   if (/^stale_record\b/.test(m)) return ['stale_record', 409];
+  if (/^record_exists\b/.test(m)) return ['record_exists', 409];
   if (/busy|lock/i.test(m)) return ['upstream_busy', 503];
   if (/unauthori|secret|forbidden/i.test(m)) return ['upstream_unauthorized', 502];
   if (/tab .*not found|solar tab/i.test(m)) return ['upstream_sheet_unavailable', 502];
@@ -2049,7 +2050,13 @@ async function svHandleWrite(op, request, url, env) {
   if (v.cleanup) payload.cleanup = true;
   // The script checks the revision again under its own lock (patch revision 12). An older script ignores the field.
   if (op === 'solar-delete') payload.expectRev = guard.expectRev;
-  if (edit && !edit.moved && (edit.old.brand || edit.old.model) && (edit.old.brand !== v.brand || edit.old.model !== v.model)) payload.identityChange = true;   // needs the one-line Apps Script update
+  // Add New and Edit are guarded the same way. Edit sends the revision of the row as it was just read, so a same-key retry still passes.
+  if (addOnly) payload.createOnly = true;
+  if (edit && !edit.resumed) {
+    payload.expectRev = await svRev(edit.old);
+    if (edit.moved) payload.moveFrom = v.originalCategory;   // patch revision 13 moves the row in one write; an older script adds a new row
+  }
+  if (edit && !edit.resumed && (edit.old.brand || edit.old.model) && (edit.old.brand !== v.brand || edit.old.model !== v.model)) payload.identityChange = true;   // needs the one-line Apps Script update
   if (isSave && v.brand) Object.assign(payload, { brand: v.brand, model: v.model, specs: v.specs, source: v.source, sourceCount: v.sourceCount, lastVerified: v.lastVerified, status: v.status, gstTreatment: v.gstTreatment, verifiedBy: verifier.name });   // verifiedBy is always the logged-in account, never client-supplied
   let shData;
   try {
@@ -2112,7 +2119,18 @@ async function svHandleWrite(op, request, url, env) {
   try { await svSolarDirty(env); } catch (e) { cacheInvalidated = false; }
   // Category move: save in the new category, CONFIRM it by reading the Sheet, make sure the old row is still the one that was checked,
   // and only then remove the old row. Every other outcome keeps the old row and says so.
-  if (edit && edit.moved) {
+  if (op === 'solar-edit') rec.scriptRevChecked = shData.revChecked === true;
+  if (edit && edit.moved && shData.moved === true) {   // moved in place by the script: confirm one row, in the new category, and none in the old
+    const rows = await svReadRows(env);
+    const added = rows ? rows.filter((i) => svSame(i, v.category, v.name)) : [];
+    const problem = !rows || added.length !== 1 || !svHolds(added[0], v) ? 'new_row_unconfirmed' : rows.some((i) => svSame(i, v.originalCategory, v.name)) ? 'old_row_unconfirmed' : null;
+    try { await svSolarDirty(env); } catch (e) { cacheInvalidated = false; }
+    if (problem) {
+      await setIdem('unknown', 'category_move_incomplete');
+      const fin = await svAuditFinalize(env, auditKey, rec, 'category_move_incomplete', problem);
+      return svErr(502, 'category_move_incomplete', { retryable: true, reason: problem, auditFinalized: fin, ref: idemRef });
+    }
+  } else if (edit && edit.moved) {
     let problem = null;
     const rows = await svReadRows(env);
     const added = rows ? rows.filter((i) => svSame(i, v.category, v.name)) : [];
@@ -4772,6 +4790,8 @@ function mergeLpgConsumerHistory(history, rec) {
 const SM_LIMITS = { panel: ['PKR/W', 15, 150], inverter: ['PKR/unit', 20000, 3000000], battery: ['PKR/unit', 10000, 3000000] };
 const SM_STALE_DAYS = 14, SM_MAX_JUMP = 0.25, SM_MAX_ITEMS = 300, SM_RETRY_MS = 6 * 3600 * 1000 - 600000;
 const smPktDay = ms => new Date(ms + 5 * 3600000).toISOString().slice(0, 10);
+// A feed URL may carry an access key in its path or query. Only an address that is safe to store and show leaves the Worker's settings.
+const smPublicUrl = (feed) => { try { const u = new URL(/^https:\/\//.test(feed.link || '') ? feed.link : new URL(feed.url).origin); return (u.origin + u.pathname).slice(0, 300); } catch (e) { return ''; } };
 const smText = (v, max) => { const s = String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, max); return /^[=+\-@]/.test(s) ? '' : s; };
 const smIdentity = r => [r.category, r.model, r.spec, r.unit, r.city].join('|').toLowerCase();
 const smObsId = r => [smIdentity(r), r.source.toLowerCase(), r.published].join('|');
@@ -4794,7 +4814,7 @@ function solarMarketParse(json, feed, nowMs) {
     const price = it ? Number(it.price) : NaN, model = it ? smText(it.model, 80) : '';
     if (!lim || !model || it.unit !== lim[0] || !(price >= lim[1] && price <= lim[2])) continue;
     const r = { category: it.category, model, spec: smText(it.spec, 80), unit: lim[0], price: Math.round(price * 100) / 100, city: smText(it.city, 40),
-      available: it.available === false ? 'no' : it.available === true ? 'yes' : '', source: smText(feed.name, 60), url: String(feed.url).slice(0, 300), published };
+      available: it.available === false ? 'no' : it.available === true ? 'yes' : '', source: smText(feed.name, 60), url: smPublicUrl(feed), published };
     const key = smIdentity(r), had = seen.get(key);
     if (had && had.price !== r.price) conflicted.add(key);
     seen.set(key, r);

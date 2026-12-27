@@ -4784,69 +4784,295 @@ function mergeLpgConsumerHistory(history, rec) {
   h.push(rec); h.sort((a, b) => (a.effective < b.effective ? 1 : -1));
   return { status: 'inserted', history: h.slice(0, 240) };
 }
-// ── Solar market price range (automatic). Collects ONLY from feeds that have given permission; with none configured it does nothing.
-// SOLAR_MARKET_FEEDS = [{"name":"…","url":"https://…","permission":"who allowed it, when"}]  Feed JSON: {"published":"YYYY-MM-DD","items":[{category,model,spec,unit,price,city?,available?}]}
-// Flow: feeds -> validation -> Google Sheet append -> read-back -> KV snapshot (written only when it changed) -> /api/solar-market.
-const SM_LIMITS = { panel: ['PKR/W', 15, 150], inverter: ['PKR/unit', 20000, 3000000], battery: ['PKR/unit', 10000, 3000000] };
+// ── Solar market price collection (automatic). Collects ONLY from sources that recorded a written permission; with none configured it does nothing.
+// SOLAR_MARKET_FEEDS = JSON array, max 6 entries. Each needs "name" and "permission" ("who allowed it, when").
+//   JSON/API: {"name":"…","permission":"…","url":"https://…"}  -> {"published":"YYYY-MM-DD","items":[{category,model,spec,unit,price,priceMax?,brand?,gst?,productUrl?,city?,available?}]}
+//   HTML:     {"name":"…","permission":"…","type":"html","adapter":"roshanex","pages":[{"category":"panel|inverter|battery","url":"https://…"}],"gst":"inclusive|exclusive"?}
+//             "adapter" is a site profile (SM_PROFILES) or an extractor name (SM_EXTRACTORS, then "host" is required).
+// Flow: sources -> extractor -> category adapter -> validation -> Google Sheet append -> read-back -> KV snapshot (written only when it changed) -> /api/solar-market.
+const SM_UNITS = { panel: { 'PKR/W': [15, 150], 'PKR/panel': [3000, 100000] }, inverter: { 'PKR/unit': [20000, 3000000] }, battery: { 'PKR/unit': [10000, 3000000] } };
 const SM_STALE_DAYS = 14, SM_MAX_JUMP = 0.25, SM_MAX_ITEMS = 300, SM_RETRY_MS = 6 * 3600 * 1000 - 600000;
+const SM_MAX_PAGES = 6, SM_MAX_HTML = 1500000, SM_MAX_RETRIES = 2;
 const smPktDay = ms => new Date(ms + 5 * 3600000).toISOString().slice(0, 10);
 // A feed URL may carry an access key in its path or query. Only an address that is safe to store and show leaves the Worker's settings.
-const smPublicUrl = (feed) => { try { const u = new URL(/^https:\/\//.test(feed.link || '') ? feed.link : new URL(feed.url).origin); return (u.origin + u.pathname).slice(0, 300); } catch (e) { return ''; } };
+const smPublicUrl = (feed) => { try { const u = new URL(/^https:\/\//.test(feed.link || '') ? feed.link : new URL(feed.url || feed.pages[0].url).origin); return (u.origin + u.pathname).slice(0, 300); } catch (e) { return ''; } };
 const smText = (v, max) => { const s = String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, max); return /^[=+\-@]/.test(s) ? '' : s; };
-const smIdentity = r => [r.category, r.model, r.spec, r.unit, r.city].join('|').toLowerCase();
+const smGst = v => v === 'inclusive' || v === 'exclusive' ? v : '';
+const smIdentity = r => [r.category, r.model, r.spec, r.unit, r.city].concat(smGst(r.gst) || []).join('|').toLowerCase();
 const smObsId = r => [smIdentity(r), r.source.toLowerCase(), r.published].join('|');
 const smFar = (a, b) => Math.abs(a - b) / Math.min(a, b) > SM_MAX_JUMP;
+const smHigh = r => Number(r.priceMax) > Number(r.price) ? Number(r.priceMax) : Number(r.price);
+const smSame = (a, b) => Math.abs(a.price - b.price) < 0.005 && Math.abs(smHigh(a) - smHigh(b)) < 0.005;
 const smAge = (day, nowMs) => Math.round((Date.parse(smPktDay(nowMs)) - Date.parse(day)) / 86400000);
+const smHost = u => { try { const x = new URL(u); return x.protocol === 'https:' && !x.username && !x.port ? x.hostname.replace(/^www\./, '') : ''; } catch (e) { return ''; } };
 
+// ---- HTML reading helpers (the Worker has no DOM) ----
+const SM_ENTITIES = { amp: '&', nbsp: ' ', quot: '"', apos: "'", lt: '<', gt: '>', ndash: '–', mdash: '—' };
+const smDecode = s => String(s).replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (m, e) => {
+  if (e[0] !== '#') return SM_ENTITIES[e.toLowerCase()] ?? m;
+  const n = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+  return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m; });
+const smStrip = html => smDecode(String(html).replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<!--[\s\S]*?-->/g, ' ').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+const SM_MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+function smDate(s) {
+  const v = String(s || '').trim();
+  let m = /^(\d{4}-\d{2}-\d{2})(T[\d:.+\-Z]*)?$/.exec(v);
+  if (m) return pxIsoDate(m[1]);
+  let d, mon, y;
+  if ((m = /^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)\.?,?\s+(\d{4})$/i.exec(v))) [, d, mon, y] = m;
+  else if ((m = /^([a-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$/i.exec(v))) [, mon, d, y] = m;
+  else return null;
+  const i = SM_MONTHS.findIndex(n => mon.length >= 3 && n.startsWith(mon.toLowerCase()));
+  return i < 0 ? null : pxIsoDate(y + '-' + String(i + 1).padStart(2, '0') + '-' + String(d).padStart(2, '0'));
+}
+function smJsonLd(html) {
+  const out = [], re = /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi; let m;
+  const walk = (o, depth) => { if (!o || typeof o !== 'object' || depth > 8 || out.length > 2000) return; if (Array.isArray(o)) return o.forEach(x => walk(x, depth + 1)); out.push(o); Object.values(o).forEach(x => walk(x, depth + 1)); };
+  while ((m = re.exec(html))) { try { walk(JSON.parse(m[1]), 0); } catch (e) { /* a broken block is ignored */ } }
+  return out;
+}
+const smType = (o, t) => [].concat(o['@type'] || []).includes(t);
+// The page's OWN date only. The day we fetched it is never used as a price date.
+function smPageDate(html) {
+  for (const o of smJsonLd(html)) if (o.dateModified && smDate(o.dateModified)) return smDate(o.dateModified);
+  const meta = /<meta\b[^>]*property=["'](?:article:modified_time|og:updated_time)["'][^>]*content=["']([^"']+)["']/i.exec(html);
+  if (meta && smDate(meta[1])) return smDate(meta[1]);
+  const m = /\bupdated(?:\s+on)?\s*:?\s*(\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\.?,?\s+\d{4}|[A-Za-z]+\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}|\d{4}-\d{2}-\d{2})/i.exec(smStrip(html));
+  return m ? smDate(m[1]) : null;
+}
+function smGstFrom(text) {
+  const t = String(text || ''), inc = /\b(incl(?:\.|uding|usive of)?\s*(?:18%\s*)?(?:gst|sales tax)|(?:gst|sales tax)\s+included)\b/i.test(t),
+    exc = /\b(excl(?:\.|uding|usive of)?\s*(?:18%\s*)?(?:gst|sales tax)|plus\s+(?:gst|sales tax)|\+\s*gst)\b/i.test(t);
+  return inc && !exc ? 'inclusive' : exc && !inc ? 'exclusive' : '';
+}
+// "Rs 43,000 to 44,000", "250,000 – 450,000", "Rs.30k" -> {price, priceMax}. Anything else (call for price, "3,500,000+") is rejected.
+function smPriceRange(text) {
+  const s = String(text || '').replace(/(?:PKR|Rs\.?|₨)/gi, ' ').replace(/\/-/g, ' ').replace(/per\s*(?:watt|w|panel|unit|piece)\b|\/\s*(?:watt|w)\b/gi, ' ').trim();
+  const m = /^(\d[\d,]*(?:\.\d+)?)\s*(k)?(?:\s*(?:-|–|—|to)\s*(\d[\d,]*(?:\.\d+)?)\s*(k)?)?$/i.exec(s);
+  if (!m) return null;
+  const n = (v, k) => Number(v.replace(/,/g, '')) * (k ? 1000 : 1);
+  const low = n(m[1], m[2]), high = m[3] ? n(m[3], m[4]) : low;
+  return low > 0 && high >= low ? { price: low, priceMax: high > low ? high : '' } : null;
+}
+
+// ---- Extractors: page HTML -> raw items {name, price, priceMax, brand?, url?, available?, gst?, unitHint?} ----
+const SM_EXTRACTORS = {
+  // schema.org Product data that many shops publish inside the page.
+  jsonld(html) {
+    const out = [];
+    for (const p of smJsonLd(html).filter(o => smType(o, 'Product') && o.name)) {
+      const offer = [].concat(p.offers || [])[0]; if (!offer) continue;
+      const spec = [].concat(offer.priceSpecification || [])[0] || {};
+      if ((offer.priceCurrency || spec.priceCurrency) !== 'PKR') continue;
+      const low = Number(offer.lowPrice ?? offer.price ?? spec.price), high = Number(offer.highPrice);
+      out.push({ name: smDecode(p.name), price: low, priceMax: high > low ? high : '', brand: smDecode((p.brand && (p.brand.name || p.brand)) || ''), url: p.url || offer.url || '',
+        available: /OutOfStock|Discontinued/i.test(offer.availability || '') ? false : /InStock/i.test(offer.availability || '') ? true : undefined,
+        gst: spec.valueAddedTaxIncluded === true ? 'inclusive' : spec.valueAddedTaxIncluded === false ? 'exclusive' : '' });
+    }
+    return out;
+  },
+  // Standard WooCommerce category page (product cards).
+  woocommerce(html) {
+    const out = [], parts = String(html).split(/(?=<(?:li|div)\b[^>]*class=["'][^"']*\btype-product\b)/i).slice(1);
+    for (const card of parts.slice(0, SM_MAX_ITEMS)) {
+      const head = card.slice(0, card.indexOf('>') + 1);
+      const name = /class=["'][^"']*(?:woocommerce-loop-product__title|product[_-]title)[^"']*["'][^>]*>([\s\S]*?)<\/(?:h\d|a|div|p)>/i.exec(card) || /<h[23]\b[^>]*>([\s\S]*?)<\/h[23]>/i.exec(card);
+      const box = /<span\b[^>]*class=["']price["'][^>]*>([\s\S]*?)(?=<\/a>|<a\b|<\/li>|<div\b|$)/i.exec(card);
+      if (!name || !box) continue;
+      const sale = /<ins\b[\s\S]*?<\/ins>/i.exec(box[1]), area = sale ? sale[0] : box[1].replace(/<del\b[\s\S]*?<\/del>/gi, '');
+      const amounts = [...area.matchAll(/class=["'][^"']*woocommerce-Price-amount[^"']*["'][^>]*>([\s\S]*?)<\/bdi>/gi)].map(a => smStrip(a[1]));
+      if (!amounts.length || !amounts.every(a => /(PKR|Rs|₨)/i.test(a))) continue;
+      const nums = amounts.map(a => smPriceRange(a)).filter(Boolean).map(a => a.price);
+      if (nums.length !== amounts.length) continue;
+      const low = Math.min(...nums), high = Math.max(...nums), link = /<a\b[^>]*href=["']([^"']+)["']/i.exec(card);
+      out.push({ name: smStrip(name[1]), price: low, priceMax: high > low ? high : '', url: link ? smDecode(link[1]) : '', available: /\boutofstock\b/i.test(head) ? false : /\binstock\b/i.test(head) ? true : undefined });
+    }
+    return out;
+  },
+  // Price tables. A table is read only when it has a Model/Product column and a Price column.
+  table(html) {
+    const out = [];
+    for (const tb of String(html).match(/<table\b[\s\S]*?<\/table>/gi) || []) {
+      const rows = (tb.match(/<tr\b[\s\S]*?<\/tr>/gi) || []).map(r => [...r.matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)].map(c => smStrip(c[1])));
+      if (rows.length < 2) continue;
+      const h = rows[0].map(x => x.toLowerCase()), nameAt = h.findIndex(x => /model|product/.test(x)), priceAt = h.findIndex(x => /price|rate|pkr/.test(x));
+      if (nameAt < 0 || priceAt < 0 || nameAt === priceAt) continue;
+      const extra = h.map((x, i) => i !== nameAt && i !== priceAt && /brand|size|capacity|watt|power/.test(x) ? i : -1).filter(i => i >= 0);
+      for (const c of rows.slice(1, SM_MAX_ITEMS)) {
+        const range = smPriceRange(c[priceAt]); if (!range || !c[nameAt]) continue;
+        const name = extra.filter(i => c[i] && !c[nameAt].toLowerCase().includes(c[i].toLowerCase())).reduce((s, i) => /brand/.test(h[i]) ? c[i] + ' ' + s : s + ' ' + c[i], c[nameAt]);
+        out.push(Object.assign({ name, unitHint: /per\s*watt|\/\s*w\b/.test(h[priceAt] + ' ' + c[priceAt].toLowerCase()) ? 'PKR/W' : '' }, range));
+      }
+    }
+    return out;
+  }
+};
+// Site profiles. NONE has been run against its live site (no permission yet): the first authorised run must be checked by hand. A layout that does not match yields zero items and an error.
+const SM_PROFILES = {
+  roshanex: { host: 'roshanex.pk', extractors: ['woocommerce', 'jsonld', 'table'] },
+  w11stop: { host: 'w11stop.com', extractors: ['jsonld', 'table'] },
+  solarpriceinpakistan: { host: 'solarpriceinpakistan.com', extractors: ['table'] },
+  pakistansolarprices: { host: 'pakistansolarprices.com', extractors: ['table'] },
+};
+
+// ---- Category adapters: one raw item -> a validated record, or a named rejection ----
+const SM_BRANDS = ['Longi', 'Jinko', 'Canadian Solar', 'JA Solar', 'Trina', 'Astronergy', 'Aiko', 'Risen', 'Inverex', 'Growatt', 'GoodWe', 'Solis', 'Huawei', 'Sungrow', 'Deye', 'Knox', 'Fronus', 'Solax', 'Itel', 'Ziewnic', 'Crown', 'MaxPower', 'Pylontech', 'BYD', 'Dyness', 'Zilo', 'Phoenix', 'Osaka', 'Volta', 'AGS', 'Narada'];
+const smBrand = (raw) => smText(raw.brand, 40) || SM_BRANDS.find(b => new RegExp('\\b' + b + '\\b', 'i').test(raw.name)) || '';
+const smNotSingle = /\b(system|package|combo|installation|structure|cable|breaker|charge controller|vfd|cleaning)\b/i;
+const SM_ADAPTERS = {
+  panel(raw) {
+    const w = /\b([1-9]\d{2})\s*(?:w|watt|watts|wp)\b/i.exec(raw.name);
+    if (/\b(inverter|battery)\b/i.test(raw.name) || smNotSingle.test(raw.name)) return { reject: 'not-a-panel' };
+    const perWatt = raw.unitHint === 'PKR/W' || raw.price <= 150;
+    if (!w && !perWatt) return { reject: 'no-wattage' };
+    if (!perWatt && !(raw.price / Number(w[1]) >= 15 && smHigh(raw) / Number(w[1]) <= 150)) return { reject: 'implausible-for-wattage' };
+    return { spec: w ? w[1] + 'W' : '', unit: perWatt ? 'PKR/W' : 'PKR/panel' };
+  },
+  inverter(raw) {
+    if (/\bbattery\b/i.test(raw.name) || smNotSingle.test(raw.name)) return { reject: 'not-a-single-inverter' };
+    const k = /\b(\d{1,3}(?:\.\d{1,2})?)\s*(kw|kva)\b/i.exec(raw.name);
+    if (!k) return { reject: 'no-rating' };
+    return { spec: k[1] + (k[2].toLowerCase() === 'kw' ? 'kW' : 'kVA'), unit: 'PKR/unit' };
+  },
+  battery(raw) {
+    if (/\binverter\b/i.test(raw.name) || smNotSingle.test(raw.name)) return { reject: 'not-a-single-battery' };
+    const v = /\b(\d{1,3}(?:\.\d{1,2})?)\s*v\b/i.exec(raw.name), ah = /\b(\d{2,4})\s*ah\b/i.exec(raw.name), kwh = /\b(\d{1,3}(?:\.\d{1,2})?)\s*kwh\b/i.exec(raw.name);
+    if (!ah && !kwh) return { reject: 'no-capacity' };
+    return { spec: [v && v[1] + 'V', ah && ah[1] + 'Ah', kwh && kwh[1] + 'kWh'].filter(Boolean).join(' '), unit: 'PKR/unit' };
+  }
+};
 function solarMarketFeeds(env) {
   let list; try { list = JSON.parse(env.SOLAR_MARKET_FEEDS || '[]'); } catch (e) { return []; }
-  return (Array.isArray(list) ? list : []).filter(f => f && smText(f.name, 60) && /^https:\/\//.test(f.url || '') && smText(f.permission, 200)).slice(0, 6);
+  return (Array.isArray(list) ? list : []).filter(f => {
+    if (!f || !smText(f.name, 60) || !smText(f.permission, 200)) return false;
+    if (f.type !== 'html') return /^https:\/\//.test(f.url || '');
+    const prof = Object.prototype.hasOwnProperty.call(SM_PROFILES, f.adapter) ? SM_PROFILES[f.adapter] : null;
+    const host = prof ? prof.host : String(f.host || '').replace(/^www\./, '');
+    if (!prof && !Object.prototype.hasOwnProperty.call(SM_EXTRACTORS, f.adapter)) return false;
+    return !!host && Array.isArray(f.pages) && f.pages.length > 0 && f.pages.length <= SM_MAX_PAGES && f.pages.every(p => p && Object.prototype.hasOwnProperty.call(SM_ADAPTERS, p.category) && smHost(p.url) === host);
+  }).slice(0, 6);
 }
-function solarMarketParse(json, feed, nowMs) {
-  const published = pxIsoDate(json && json.published) ? json.published : null;
-  if (!published) return { error: 'missing publication date' };
-  const age = smAge(published, nowMs);
-  if (age < 0) return { error: 'future publication date' };
-  if (age > SM_STALE_DAYS) return { error: 'stale source (' + published + ')' };
-  const seen = new Map(), conflicted = new Set();
-  for (const it of (Array.isArray(json.items) ? json.items : []).slice(0, SM_MAX_ITEMS)) {
-    const lim = it && Object.prototype.hasOwnProperty.call(SM_LIMITS, it.category) ? SM_LIMITS[it.category] : null;
-    const price = it ? Number(it.price) : NaN, model = it ? smText(it.model, 80) : '';
-    if (!lim || !model || it.unit !== lim[0] || !(price >= lim[1] && price <= lim[2])) continue;
-    const r = { category: it.category, model, spec: smText(it.spec, 80), unit: lim[0], price: Math.round(price * 100) / 100, city: smText(it.city, 40),
-      available: it.available === false ? 'no' : it.available === true ? 'yes' : '', source: smText(feed.name, 60), url: smPublicUrl(feed), published };
+// Shared last gate for both source types: unit and price limits, safe text, in-run duplicates and contradictions.
+function smCollect(entries, feed, nowMs, rejected) {
+  const seen = new Map(), conflicted = new Set(), no = why => { rejected[why] = (rejected[why] || 0) + 1; };
+  for (const { it, published } of entries.slice(0, SM_MAX_ITEMS)) {
+    const units = it && Object.prototype.hasOwnProperty.call(SM_UNITS, it.category) ? SM_UNITS[it.category] : null;
+    const lim = units && Object.prototype.hasOwnProperty.call(units, it.unit) ? units[it.unit] : null;
+    const price = it ? Number(it.price) : NaN, high = it && it.priceMax ? Number(it.priceMax) : price, model = it ? smText(it.model, 80) : '';
+    if (!units || !model) { no('missing-category-or-model'); continue; }
+    if (!lim) { no('wrong-unit'); continue; }
+    if (!(price >= lim[0] && price <= lim[1] && high >= price && high <= lim[1])) { no('price-out-of-range'); continue; }
+    const link = smHost(it.productUrl) && smHost(it.productUrl) === (feed.type === 'html' ? smHost(feed.pages[0].url) : smHost(feed.url)) ? new URL(it.productUrl) : null;
+    const round = n => Math.round(n * 100) / 100;
+    const r = { category: it.category, model, brand: smText(it.brand, 40), spec: smText(it.spec, 80), unit: it.unit, price: round(price), priceMax: high > price ? round(high) : '', gst: smGst(it.gst), city: smText(it.city, 40),
+      available: it.available === false ? 'no' : it.available === true ? 'yes' : '', source: smText(feed.name, 60), url: smPublicUrl(feed), productUrl: link ? (link.origin + link.pathname).slice(0, 300) : '', published };
     const key = smIdentity(r), had = seen.get(key);
-    if (had && had.price !== r.price) conflicted.add(key);
+    if (had) { if (smSame(had, r)) { no('duplicate'); continue; } conflicted.add(key); }
     seen.set(key, r);
   }
-  conflicted.forEach(k => seen.delete(k));
-  return seen.size ? { rows: [...seen.values()] } : { error: 'no valid prices' };
+  conflicted.forEach(k => { seen.delete(k); no('contradicting-prices'); });
+  return [...seen.values()];
+}
+const smFreshDate = (published, nowMs) => !published ? 'missing publication date' : smAge(published, nowMs) < 0 ? 'future publication date' : smAge(published, nowMs) > SM_STALE_DAYS ? 'stale source (' + published + ')' : '';
+function solarMarketParse(json, feed, nowMs) {
+  const published = pxIsoDate(json && json.published) ? json.published : null, bad = smFreshDate(published, nowMs), rejected = {};
+  if (bad) return { error: bad, rejected };
+  const rows = smCollect((Array.isArray(json.items) ? json.items : []).map(it => ({ it, published })), feed, nowMs, rejected);
+  return rows.length ? { rows, rejected } : { error: 'no valid prices', rejected };
+}
+// One HTML page -> entries for smCollect. The first extractor that finds items wins.
+function solarMarketPage(html, feed, page, nowMs, rejected) {
+  const no = why => { rejected[why] = (rejected[why] || 0) + 1; };
+  const published = smPageDate(html), bad = smFreshDate(published, nowMs);
+  if (bad) return { error: bad, entries: [] };
+  const names = Object.prototype.hasOwnProperty.call(SM_PROFILES, feed.adapter) ? SM_PROFILES[feed.adapter].extractors : [feed.adapter];
+  let raws = []; for (const n of names) { raws = SM_EXTRACTORS[n](html); if (raws.length) break; }
+  if (!raws.length) return { error: 'no prices found (layout not recognised)', entries: [] };
+  const entries = [];
+  for (const raw of raws.slice(0, SM_MAX_ITEMS)) {
+    raw.name = smText(raw.name, 120);
+    if (!raw.name || !(raw.price > 0)) { no('no-name-or-price'); continue; }
+    const c = SM_ADAPTERS[page.category](raw);
+    if (c.reject) { no(c.reject); continue; }
+    let productUrl = ''; try { productUrl = new URL(raw.url || page.url, page.url).href; } catch (e) { /* keep empty */ }
+    entries.push({ published, it: { category: page.category, model: raw.name, brand: smBrand(raw), spec: c.spec, unit: c.unit, price: raw.price, priceMax: raw.priceMax,
+      gst: raw.gst || smGstFrom(raw.name) || smGst(feed.gst), available: raw.available, productUrl } });
+  }
+  return { entries };
+}
+// robots.txt: longest matching rule wins; our own group if present, otherwise "*".
+function smRobotsAllows(txt, path) {
+  const groups = []; let cur = null, inRules = true;
+  for (const line of String(txt).split(/\r?\n/)) {
+    const m = /^\s*(user-agent|allow|disallow)\s*:\s*([^#]*)/i.exec(line); if (!m) continue;
+    const key = m[1].toLowerCase(), val = m[2].trim();
+    if (key === 'user-agent') { if (inRules) { cur = { agents: [], rules: [] }; groups.push(cur); inRules = false; } cur.agents.push(val.toLowerCase()); }
+    else if (cur) { inRules = true; if (val) cur.rules.push([key === 'allow', val]); }
+  }
+  const own = groups.filter(g => g.agents.some(a => a !== '*' && a && 'outreachnest-market'.startsWith(a))), use = own.length ? own : groups.filter(g => g.agents.includes('*'));
+  let best = [true, -1];
+  for (const [allow, rule] of use.flatMap(g => g.rules)) {
+    const re = new RegExp('^' + rule.replace(/\$$/, '\u0000').replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace('\u0000', '$'));
+    if (re.test(path) && (rule.length > best[1] || (rule.length === best[1] && allow))) best = [allow, rule.length];
+  }
+  return best[0];
+}
+async function solarMarketFetchSource(feed, fetchFn, nowMs) {
+  const headers = { 'User-Agent': BRENT_FETCH_UA };
+  if (feed.type !== 'html') {
+    const res = await fetchFn(feed.url, { headers, signal: AbortSignal.timeout(10000) });
+    if (!res.ok) return { error: 'HTTP ' + res.status, rejected: {} };
+    const body = await res.text();
+    return body.length > 500000 ? { error: 'feed too large', rejected: {} } : solarMarketParse(JSON.parse(body), feed, nowMs);
+  }
+  // Redirects are never followed: a permission covers the listed addresses only.
+  const get = url => fetchFn(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(10000) });
+  const rejected = {}, entries = [], errors = [], robots = new Map();
+  for (const page of feed.pages) {
+    try {
+      const u = new URL(page.url);
+      if (!robots.has(u.origin)) { const r = await get(u.origin + '/robots.txt'); robots.set(u.origin, r.ok ? await r.text() : r.status === 404 || r.status === 410 ? '' : null); }
+      const rules = robots.get(u.origin);
+      if (rules === null) { errors.push(page.category + ': robots.txt unavailable'); continue; }
+      if (!smRobotsAllows(rules, u.pathname + u.search)) { errors.push(page.category + ': blocked by robots.txt'); continue; }
+      const res = await get(page.url);
+      if (!res.ok) { errors.push(page.category + ': HTTP ' + res.status); continue; }
+      const html = await res.text();
+      if (html.length > SM_MAX_HTML) { errors.push(page.category + ': page too large'); continue; }
+      const got = solarMarketPage(html, feed, page, nowMs, rejected);
+      if (got.error) errors.push(page.category + ': ' + got.error);
+      entries.push(...got.entries);
+    } catch (e) { errors.push(page.category + ': ' + String(e && e.message || e).slice(0, 80)); }
+  }
+  const rows = smCollect(entries, feed, nowMs, rejected), error = errors.join('; ');
+  return rows.length ? { rows, rejected, partial: error } : { error: error || 'no valid prices', rejected };
 }
 // New observations only (an unchanged publication date is never a new observation); implausible jumps and disagreeing sources are held back.
 function solarMarketSelect(candidates, sheetRows) {
-  const known = new Set(sheetRows.map(smObsId)), latest = new Map();
+  const known = new Map(sheetRows.map(r => [smObsId(r), r])), latest = new Map();
   for (const r of sheetRows) { const k = smIdentity(r) + '|' + r.source.toLowerCase(), had = latest.get(k); if (!had || had.published < r.published) latest.set(k, r); }
-  const held = [], fresh = [];
-  const price = new Map(sheetRows.map(r => [smObsId(r), r.price]));
+  const held = [], fresh = [], changes = [];
   for (const c of candidates) {
-    if (known.has(smObsId(c))) { if (Math.abs(price.get(smObsId(c)) - c.price) >= 0.005) held.push({ id: smObsId(c), reason: 'changed-without-new-date', was: price.get(smObsId(c)), now: c.price }); continue; }
+    const same = known.get(smObsId(c));
+    if (same) { if (!smSame(same, c)) held.push({ id: smObsId(c), reason: 'changed-without-new-date', was: same.price, now: c.price }); continue; }
     const prev = latest.get(smIdentity(c) + '|' + c.source.toLowerCase());
     if (prev && prev.published > c.published) continue;
-    if (prev && smFar(prev.price, c.price)) held.push({ id: smObsId(c), reason: 'jump', was: prev.price, now: c.price });
-    else if (candidates.some(o => o !== c && smIdentity(o) === smIdentity(c) && smFar(o.price, c.price))) held.push({ id: smObsId(c), reason: 'sources-disagree', now: c.price });
-    else fresh.push(c);
+    if (prev && (smFar(prev.price, c.price) || smFar(smHigh(prev), smHigh(c)))) held.push({ id: smObsId(c), reason: 'jump', was: prev.price, now: c.price });
+    else if (candidates.some(o => o !== c && o.source !== c.source && smIdentity(o) === smIdentity(c) && smFar(o.price, c.price))) held.push({ id: smObsId(c), reason: 'sources-disagree', now: c.price });
+    else { fresh.push(c); if (prev && !smSame(prev, c)) changes.push({ id: smObsId(c), was: prev.price, now: c.price }); }
   }
-  return { fresh, held };
+  return { fresh, held, changes };
 }
 function solarMarketSnapshot(sheetRows) {
   const latest = new Map();
   for (const r of sheetRows) {
-    const lim = SM_LIMITS[r.category]; if (!lim || !pxIsoDate(r.published) || !(r.price >= lim[1] && r.price <= lim[2])) continue;
+    const lim = (SM_UNITS[r.category] || {})[r.unit]; if (!lim || !pxIsoDate(r.published) || !(r.price >= lim[0] && r.price <= lim[1])) continue;
     const k = smIdentity(r) + '|' + r.source.toLowerCase(), had = latest.get(k);
     if (!had || had.published < r.published) latest.set(k, r);
   }
   return [...latest.values()].sort((a, b) => smObsId(a) < smObsId(b) ? -1 : 1)
-    .map(r => ({ category: r.category, model: r.model, spec: r.spec, unit: r.unit, price: r.price, city: r.city, source: r.source, url: r.url, published: r.published }));
+    .map(r => ({ category: r.category, model: r.model, brand: r.brand || '', spec: r.spec, unit: r.unit, price: r.price, priceMax: smHigh(r) > r.price ? smHigh(r) : '', gst: smGst(r.gst), city: r.city,
+      source: r.source, url: r.url, productUrl: r.productUrl || '', published: r.published, collected: String(r.fetchedAt || '').slice(0, 10) }));
 }
 async function solarMarketSheet(env, fetchFn, body) {
   const res = await fetchFn(env.APPS_SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -4855,37 +5081,47 @@ async function solarMarketSheet(env, fetchFn, body) {
   if (!j || !j.ok || j.action !== body.action) throw new Error(String((j && j.error) || 'unexpected Sheet reply').slice(0, 120));
   return j;
 }
+// Sources that failed earlier today are due again (at most SM_MAX_RETRIES times, about 6 h apart).
+const smRetryDue = (status, nowMs) => !status.error && (status.retry || []).length > 0 && (status.retries || 0) < SM_MAX_RETRIES && smPktDay(status.lastAttempt) === smPktDay(nowMs) && nowMs - status.lastAttempt >= SM_RETRY_MS;
 async function refreshSolarMarket(env, opts) {
-  const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now(), feeds = solarMarketFeeds(env);
-  if (!feeds.length || !env.APPS_SCRIPT_URL || !env.FUEL_API_SECRET) return { skipped: 'not-configured' };
+  const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now(), all = solarMarketFeeds(env);
+  if (!all.length || !env.APPS_SCRIPT_URL || !env.FUEL_API_SECRET) return { skipped: 'not-configured' };
   const status = JSON.parse((await env.LICENSE_KV.get('solar_market_status')) || '{}');
-  if (!o.force && status.lastAttempt && (status.error ? nowMs - status.lastAttempt < SM_RETRY_MS : smPktDay(status.lastAttempt) === smPktDay(nowMs))) return { skipped: 'throttled' };
-  status.lastAttempt = nowMs; status.error = null; status.held = []; status.sources = {};
+  let feeds = all, isRetry = false;
+  if (!o.force && status.lastAttempt && (status.error ? nowMs - status.lastAttempt < SM_RETRY_MS : smPktDay(status.lastAttempt) === smPktDay(nowMs))) {
+    if (!smRetryDue(status, nowMs)) return { skipped: 'throttled' };
+    feeds = all.filter(f => status.retry.includes(smText(f.name, 60)));
+    status.retries = (status.retries || 0) + 1; isRetry = true;
+  } else { status.retries = 0; status.sources = {}; status.held = []; status.changes = []; }
+  status.lastAttempt = nowMs; status.error = null; status.retry = []; status.sources = status.sources || {};
   const candidates = [];
   for (const f of feeds) {
     let p;
-    try {
-      const res = await fetchFn(f.url, { headers: { 'User-Agent': BRENT_FETCH_UA }, signal: AbortSignal.timeout(10000) });
-      const body = res.ok ? await res.text() : null;
-      p = body === null ? { error: 'HTTP ' + res.status } : body.length > 500000 ? { error: 'feed too large' } : solarMarketParse(JSON.parse(body), f, nowMs);
-    } catch (e) { p = { error: String(e && e.message || e).slice(0, 100) }; }
-    status.sources[f.name] = p.error || (p.rows.length + ' rows, published ' + p.rows[0].published);
+    try { p = await solarMarketFetchSource(f, fetchFn, nowMs); }
+    catch (e) { p = { error: String(e && e.message || e).slice(0, 100), rejected: {} }; }
+    const skipped = Object.entries(p.rejected).map(([k, n]) => k + ' ' + n).join(', ');
+    status.sources[f.name] = ((p.error || (p.rows.length + ' rows, published ' + p.rows.map(r => r.published).sort().pop())) + (p.partial ? '; ' + p.partial : '') + (skipped ? '; rejected: ' + skipped : '')).slice(0, 300);
+    if (p.error || p.partial) status.retry.push(smText(f.name, 60));
     if (p.rows) candidates.push(...p.rows);
   }
   try {
-    if (!candidates.length) throw new Error('no source available');
+    if (!candidates.length) {
+      if (!isRetry) throw new Error('no source available');
+      await env.LICENSE_KV.put('solar_market_status', JSON.stringify(status));   // a failed retry stays inside the retry limit
+      return { ok: false, held: 0 };
+    }
     const read = async () => (await solarMarketSheet(env, fetchFn, { action: 'solar-market-read' })).rows;
     const pick = solarMarketSelect(candidates, await read());
-    status.held = pick.held.slice(0, 30);
+    status.held = pick.held.slice(0, 30); status.changes = pick.changes.slice(0, 30);
     const fetchedAt = new Date(nowMs).toISOString();
     for (let i = 0; i < pick.fresh.length; i += 100) await solarMarketSheet(env, fetchFn, { action: 'solar-market-upsert', rows: pick.fresh.slice(i, i + 100).map(r => Object.assign({ fetchedAt }, r)) });
-    const back = await read(), confirmed = new Map(back.map(r => [smObsId(r), r.price]));
-    if (pick.fresh.some(r => Math.abs(confirmed.get(smObsId(r)) - r.price) >= 0.005 || !confirmed.has(smObsId(r)))) throw new Error('read-back did not confirm every row');
+    const back = await read(), confirmed = new Map(back.map(r => [smObsId(r), r]));
+    if (pick.fresh.some(r => !confirmed.has(smObsId(r)) || !smSame(confirmed.get(smObsId(r)), r) || (r.productUrl && confirmed.get(smObsId(r)).productUrl !== r.productUrl))) throw new Error('read-back did not confirm every row');
     const next = JSON.stringify(solarMarketSnapshot(back));
     if (next !== await env.LICENSE_KV.get('solar_market')) await env.LICENSE_KV.put('solar_market', next);
     status.lastSuccess = nowMs;
   } catch (e) { status.error = String(e && e.message || e).slice(0, 150); console.error('[solar-market]', status.error); }
-  status.history = [{ at: new Date(nowMs).toISOString(), ok: !status.error, error: status.error, held: status.held.length, sources: status.sources }].concat(status.history || []).slice(0, 20);
+  status.history = [{ at: new Date(nowMs).toISOString(), ok: !status.error, error: status.error, held: status.held.length, changed: status.changes.length, sources: status.sources }].concat(status.history || []).slice(0, 20);
   await env.LICENSE_KV.put('solar_market_status', JSON.stringify(status));
   return { ok: !status.error, held: status.held.length };
 }
@@ -4905,13 +5141,17 @@ async function solarAutoStatus(env, nowMs) {
   if (enabled && feeds.length) {   // the cron runs on the hour: once per PKT day after success, about 6 h after a failure
     let t = Math.floor(nowMs / 3600000) * 3600000 + 3600000;
     for (let i = 0; st.lastAttempt && i < 48 && (st.error ? t - st.lastAttempt < SM_RETRY_MS : smPktDay(t) === smPktDay(st.lastAttempt)); i++) t += 3600000;
+    if (st.lastAttempt && !st.error && (st.retry || []).length && (st.retries || 0) < SM_MAX_RETRIES) {
+      const r = Math.max(Math.floor(nowMs / 3600000) * 3600000 + 3600000, Math.ceil((st.lastAttempt + SM_RETRY_MS) / 3600000) * 3600000);
+      if (smPktDay(r) === smPktDay(st.lastAttempt) && r < t) t = r;
+    }
     next = iso(t);
   }
   const categories = {};
   for (const c of ['panel', 'inverter', 'battery']) categories[c] = rows.filter((r) => r.category === c).length;
   return { ok: true, enabled, sources: feeds.map((f) => ({ name: smText(f.name, 60), result: (st.sources || {})[f.name] || null })),   // never URLs: they may carry keys
     lastAttempt: iso(st.lastAttempt), lastSuccess: iso(st.lastSuccess), nextRun: next, error: st.error || null, categories,
-    pending: rows.slice(0, 100).map((r) => ({ category: r.category, model: r.model, spec: r.spec, unit: r.unit, price: r.price, city: r.city, source: r.source, url: r.url, published: r.published })),
+    pending: rows.slice(0, 100), changes: (st.changes || []).slice(0, 30),
     failed: (st.held || []).slice(0, 30), history: (st.history || []).slice(0, 20) };
 }
 // GET status: any signed-in verifier. POST run / enable / disable: administrators only (the delete permission is admin-only).
@@ -4955,9 +5195,9 @@ function solarMarketPayload(rows, nowMs) {
   for (const r of rows) { const k = smIdentity(r); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
   const items = [...groups.values()].map(all => {
     const fresh = all.filter(r => smAge(r.published, nowMs) <= SM_STALE_DAYS), use = fresh.length ? fresh : all;
-    return { category: use[0].category, model: use[0].model, spec: use[0].spec, unit: use[0].unit, city: use[0].city,
-      min: Math.min(...use.map(r => r.price)), max: Math.max(...use.map(r => r.price)), updated: use.map(r => r.published).sort().pop(), stale: !fresh.length,
-      sources: use.map(r => ({ name: r.source, url: r.url, published: r.published })) };
+    return { category: use[0].category, model: use[0].model, brand: use.map(r => r.brand).find(Boolean) || '', spec: use[0].spec, unit: use[0].unit, city: use[0].city, gst: smGst(use[0].gst),
+      min: Math.min(...use.map(r => r.price)), max: Math.max(...use.map(smHigh)), updated: use.map(r => r.published).sort().pop(), stale: !fresh.length,
+      sources: use.map(r => ({ name: r.source, url: r.productUrl || r.url, published: r.published, collected: r.collected || '' })) };
   });
   return { ok: true, items };
 }

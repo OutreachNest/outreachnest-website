@@ -2812,7 +2812,10 @@ function sadmRenderAuto(d){
   [['panel','Panels'],['inverter','Inverters'],['battery','Batteries']].forEach(function(c){
     var n = d.categories[c[0]] || 0; line(c[1] + ' collection status', n ? '🟢 ' + n + ' collected' : '⚪ Nothing collected'); });
   line('Pending records', String(d.pending.length));
-  d.pending.forEach(function(r){ box.appendChild(sadmEl('div', '🟡 Pending — ' + r.category + ' · ' + r.model + ' ' + r.spec + ' · Rs ' + r.price + ' ' + r.unit + ' · ' + r.source + ' (' + r.published + ') ' + (r.url||''), 'color:#facc15;font-size:11px')); });
+  d.pending.forEach(function(r){ box.appendChild(sadmEl('div', '🟡 Pending — ' + r.category + ' · ' + r.model + ' ' + r.spec + ' · Rs ' + r.price + (r.priceMax ? '–' + r.priceMax : '') + ' ' + r.unit + ' · GST ' + (r.gst || 'not stated') + ' · ' + r.source + ' (' + r.published + (r.collected ? ', collected ' + r.collected : '') + ') ' + (r.productUrl || r.url || ''), 'color:#facc15;font-size:11px')); });
+  line('Price changes (last run)', String((d.changes || []).length));
+  (d.changes || []).forEach(function(c){ box.appendChild(sadmEl('div', '🔁 ' + c.id.split('|').slice(1,3).join(' ') + ': Rs ' + c.was + ' → Rs ' + c.now, 'color:#93c5fd;font-size:11px')); });
+  d.sources.forEach(function(x){ if(x.result) line(x.name, String(x.result)); });
   line('Failed records', String(d.failed.length));
   d.failed.forEach(function(h){ box.appendChild(sadmEl('div', '🔴 ' + String(typeof h === 'string' ? h : JSON.stringify(h)).slice(0,200), 'color:#f87171;font-size:11px')); });
   if(d.error) line('Last error', String(d.error), '#f87171');
@@ -3448,10 +3451,10 @@ window.addEventListener('load', function(){
       var list=items.filter(function(i){return i.category===c[0];});if(!list.length)return;
       h+='<div style="margin-top:14px;font-weight:700">'+c[1]+'</div>';
       list.forEach(function(i){
-        var range=money(i.min)+(i.max>i.min?' – '+money(i.max):'')+(i.unit==='PKR/W'?' per watt':' per unit');
+        var range=money(i.min)+(i.max>i.min?' – '+money(i.max):'')+(i.unit==='PKR/W'?' per watt':i.unit==='PKR/panel'?' per panel':' per unit');
         var src=i.sources.filter(function(s){return /^https:\/\//.test(s.url);}).map(function(s){return '<a href="'+esc(s.url)+'" target="_blank" rel="noopener noreferrer nofollow" style="color:var(--green)">'+esc(s.name)+'</a>';}).join(', ');
         h+='<div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.08)"><span>'+esc(i.model)+(i.spec?' · '+esc(i.spec):'')+(i.city?' · '+esc(i.city):'')+'</span><b>'+range+'</b>'+
-          '<span style="flex-basis:100%;font-size:12px;color:var(--muted)">Source: '+src+' · Last updated '+day(i.updated)+(i.stale?' · older price':'')+'</span></div>';
+          '<span style="flex-basis:100%;font-size:12px;color:var(--muted)">Source: '+src+' · GST '+(i.gst==='inclusive'?'included':i.gst==='exclusive'?'not included':'not stated')+' · Last updated '+day(i.updated)+(i.stale?' · older price':'')+'</span></div>';
       });
     });
     return h?'<div style="margin-top:8px"><div style="font-size:16px;font-weight:700">Solar Market Price Range</div>'+h+'<div style="font-size:12px;color:var(--muted);margin-top:8px">Prices vary by city, quantity and warranty. Please confirm with your dealer before buying.</div></div>':'';

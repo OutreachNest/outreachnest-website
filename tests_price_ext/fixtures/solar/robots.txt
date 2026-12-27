@@ -1,0 +1,4 @@
+User-agent: *
+Disallow: /wp-admin/
+Disallow: /*?add-to-cart=
+Allow: /wp-admin/admin-ajax.php

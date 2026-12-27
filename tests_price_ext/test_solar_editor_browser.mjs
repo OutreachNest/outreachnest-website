@@ -24,7 +24,7 @@ const realFetch = globalThis.fetch;
 globalThis.fetch = async (u, o) => { u = String(u);
   if (!u.startsWith('https://script.test')) throw new Error('network blocked in test: ' + u.split('?')[0]);
   if (!o || !o.method || o.method === 'GET') return new Response(JSON.stringify({ ok: true, items: [...sheet.values()] }));
-  const b = JSON.parse(o.body); if (b.action === 'solar-read-v2') return new Response(JSON.stringify(b.secret === FUEL ? { ok: true, items: [...sheet.values()], solarSchema: 2 } : { ok: false, error: 'Unauthorized' }));
+  const b = JSON.parse(o.body); if (b.action === 'solar-read-v2') return new Response(JSON.stringify(b.secret === FUEL ? { ok: true, items: [...sheet.values()].map((i) => ({ ...i, solarSchema: 2 })), solarSchema: 2 } : { ok: false, error: 'Unauthorized' }));
   upstream.push(b.action); if (b.secret !== FUEL) return new Response(JSON.stringify({ ok: false, error: 'Unauthorized' }));
   let res; if (b.action === 'solar-upsert-v2') { const had = sheet.has(rk(b)); const { secret, action, ...fields } = b; sheet.set(rk(b), fields);   // like the real script: every record field is stored (a retry is confirmed by reading them back)
     res = { ok: true, status: had ? 'updated' : 'inserted', evidence: b.brand !== undefined };
@@ -92,7 +92,8 @@ try {
     { category: 'Panels', name: "x'),window.__xss=2,('", price: 1000, unit: '<i id="inj-unit">u</i>' },
     { category: '<b id="inj-cat">Other</b>', name: '"><script>window.__xss=3</script>', price: 1000, unit: 'per unit' },
   ];
-  await page.evaluate((items) => { SOLAR = { allItems: items, panels: [], inverters: [], batteries: [] }; }, evil);
+  // 27 Dec 2026: Delete is only sent for a row that carries a revision.
+  await page.evaluate((items) => { SOLAR = { allItems: items.map((i) => ({ ...i, rev: '0'.repeat(64) })), panels: [], inverters: [], batteries: [] }; }, evil);
   await page.click('#sadm-tab-del'); await page.waitForTimeout(500);
   const inj = await page.evaluate(() => ({ xss: window.__xss || 0, injected: document.querySelectorAll('#sadm-del-list img, #sadm-del-list script, #sadm-del-list b, #sadm-del-list i').length, rows: document.querySelectorAll('#sadm-del-list .sadm-item-row').length, text: document.getElementById('sadm-del-list').textContent }));
   t('XSS hostile item names, units and categories are shown as literal text: no element injected, no script run', inj.xss === 0 && inj.injected === 0 && inj.rows === 3 && inj.text.includes('<img src=x onerror=') && inj.text.includes('</script>') && inj.text.includes('<b id="inj-cat">'));
@@ -131,7 +132,7 @@ try {
 
   // ── duplicate clicks ──
   reset(); sheet.set('panels|dup delete panel', { category: 'Panels', name: 'Dup Delete Panel', price: 5000, unit: 'per panel' });
-  await page.evaluate(() => { SOLAR = { allItems: [{ category: 'Panels', name: 'Dup Delete Panel', price: 5000, unit: 'per panel' }], panels: [], inverters: [], batteries: [] }; });
+  await page.evaluate(async () => { await sadmReloadSolar(); });
   await page.click('#sadm-tab-del'); await page.waitForTimeout(400); let dels = 0; await page.route('**/api/solar-delete', async (route) => { dels++; await new Promise((r) => setTimeout(r, 600)); await route.continue(); });
   await page.evaluate(() => { const b = document.querySelector('#sadm-del-list button'); b.click(); b.click(); b.click(); }); await page.waitForTimeout(1800); await page.unroute('**/api/solar-delete');
   t('DUPLICATE three rapid clicks on Delete produce exactly one request and one confirmation dialog', dels === 1 && sheet.size === 0 && audits().length === 1);
@@ -141,7 +142,12 @@ try {
 
   // ── admin delete through the UI ──
   reset(); sheet.set('panels|admin del panel', { category: 'Panels', name: 'Admin Del Panel', price: 7000, unit: 'per panel' });
+  // 27 Dec 2026: a row without a revision is never sent for delete (checked first), so the list is then loaded from the server.
   await page.evaluate(() => { SOLAR = { allItems: [{ category: 'Panels', name: 'Admin Del Panel', price: 7000, unit: 'per panel' }], panels: [], inverters: [], batteries: [] }; });
+  await page.click('#sadm-tab-del'); await page.waitForTimeout(400); let sent = 0; await page.route('**/api/solar-delete', async (route) => { sent++; await route.continue(); });
+  await page.route('**/api/solar', (r) => r.abort('failed')); await page.locator('#sadm-del-list button').first().click(); await page.waitForTimeout(800); await page.unroute('**/api/solar'); await page.unroute('**/api/solar-delete');
+  t('ADMIN a row listed without a revision is not sent for delete and the row survives', sent === 0 && sheet.size === 1 && /version load nahi tha/.test(await txt('sadm-del-status')));
+  await page.evaluate(async () => { await sadmReloadSolar(); });
   await page.click('#sadm-tab-del'); await page.waitForTimeout(400); await page.locator('#sadm-del-list button').first().click(); await page.waitForTimeout(1200);
   t('ADMIN delete through the UI: confirmation dialog names the item, Sheet row removed, audit names admin-01', dialogs.some((d) => /Admin Del Panel/.test(d)) && sheet.size === 0 && audits().some((a) => a.op === 'solar-delete' && a.verifierId === 'admin-01' && a.outcome === 'ok') && /delete request qabool hui/.test(await txt('sadm-del-status')));
   // missing evidence must not leave the Save button stuck disabled

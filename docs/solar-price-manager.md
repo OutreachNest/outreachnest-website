@@ -39,6 +39,12 @@ Order: save in the new category → read the Sheet and confirm the new row → c
 No path removes the old row before the new one has been read back. "Both" is a visible duplicate: **both rows can show on the public board** until it is resolved. Saving again finishes the move without creating a third row; if the old row was changed by hand, check the Sheet and delete the wrong one.
 
 ## Delete
+**Reload the page before using Delete after this change is deployed.** A page opened earlier sends no revision; every such delete is refused and shows: "Kuch delete nahi hua. Page purana hai: page reload karein, phir Delete dobara dabayen."
+
+- Every delete must carry `expectRev`, the revision of the row as it was listed. Missing: HTTP 428 (`code: revision_required`). Malformed: `bad_revision`. Row changed: `stale_record`.
+- This also applies to retries and to a request that still holds its write lock.
+- Two rows with one name: `duplicate_record`. Remove the extra row in the Sheet.
+- No row with that name: `already_applied`, nothing sent to the script.
 - Script says deleted but the row is still there: error, not success.
 - Sheet cannot be read afterwards: the editor shows a warning and the audit record has `readback: unavailable`.
 
@@ -55,7 +61,8 @@ No path removes the old row before the new one has been read back. "Both" is a v
 
 ## Remaining risks
 - The lock covers the website editor only. A hand edit in the Sheet made in the seconds between the Worker's check and the script's write is overwritten. Closing this needs a revision check inside the Apps Script.
-- Delete without a revision is still accepted (a page opened before the deploy, or a direct authenticated call), so it can delete a row that changed after it was listed. A same-key retry of such a delete is refused once its lease is gone.
+- The revision is checked by the Worker, then the script deletes by name. A hand edit in the Sheet in the seconds between the two is not seen.
+- The revision is a hash of the row's values: a row changed and changed back, or removed and re-added with identical values, has the same revision.
 - A category move that stops half-way can leave both rows visible until Save is pressed again or one is deleted.
 - A request the script executes more than 2 minutes late could land after a newer edit.
 - The Durable Object lock is tested with an in-memory stand-in and local workerd (Miniflare 4, compatibility date 2026-08-06, not the configured 2026-11-01), not on Cloudflare.
@@ -71,7 +78,7 @@ No path removes the old row before the new one has been read back. "Both" is a v
 | Brand/Model edit condition | Not installed: same document |
 
 ## Production steps
-1. Review and merge the PR; the Worker deploys from `main`. Ask open editor tabs to reload.
+1. Review and merge the PR; the Worker deploys from `main`. Ask every open editor tab to reload before using Delete or saving over an item.
 2. With a verifier sign-in: add, edit and delete one `ZZ-TEST` record in the editor (it will not show publicly). Try one edit from two browsers.
 3. Optional: the Apps Script changes.
 

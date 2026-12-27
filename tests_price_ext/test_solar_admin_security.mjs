@@ -40,7 +40,7 @@ globalThis.fetch = async (u, o) => {
   }
   const b = JSON.parse(o.body); calls.push({ method: 'POST', body: b });
   if (b.secret !== FUEL_SECRET) return new Response(JSON.stringify({ ok: false, error: 'Unauthorized' }));
-  if (b.action === 'solar-read-v2' && mode.read === 'v2') { calls.pop(); return new Response(JSON.stringify({ ok: true, items: [...sheet.values()], solarSchema: 2 })); }   // the add-only route reads before writing
+  if (b.action === 'solar-read-v2' && mode.read === 'v2') { calls.pop(); return new Response(JSON.stringify({ ok: true, items: [...sheet.values()].map((i) => ({ ...i, solarSchema: 2 })), solarSchema: 2 })); }   // the add-only route reads before writing
   if (mode.post === 'html') return new Response('<html>You do not have permission</html>');
   if (mode.post === 'busy') return new Response(JSON.stringify({ ok: false, error: 'Server busy — lock timeout. Retry shortly.' }));
   if (mode.post === 'tab') return new Response(JSON.stringify({ ok: false, error: 'Solar tab "Solar Prices" not found.', solarSchema: 2 }));
@@ -81,6 +81,12 @@ async function write(env, path, body, o = {}) {
 }
 const fresh = async (kv = new FakeKV(), extra) => { sheet.clear(); calls = []; mode.post = 'ok'; mode.read = 'v2'; mode.lookup = 'ok'; mode.latency = 0; const env = mkEnv(kv, extra); const a = await login(env, 'admin-01', PW['admin-01']); const e = await login(env, 'editor-01', PW['editor-01'], { 'CF-Connecting-IP': '203.0.113.10' }); return { kv, env, admin: a.cookie, editor: e.cookie }; };
 const UP = '/api/solar-update', DEL = '/api/solar-delete';
+// 27 Dec 2026 (intentional): every delete now names the revision of the row it was shown, so these delete calls send it.
+const delBody = async (env, cookie, o) => {
+  const s = await j(await W(NEW, '/api/solar', { headers: { Referer: ORIGIN + '/market', Cookie: cookie } }, env));
+  const cur = s.b && s.b.allItems && s.b.allItems.find((i) => i.name === o.name);
+  return { ...o, expectRev: cur ? cur.rev : '0'.repeat(64) };
+};
 // 27 Dec 2026 (intentional): /api/solar-update is add-only now, so tests that changed an existing row use /api/solar-edit with the row's revision.
 const update = async (env, cookie, o) => {
   const s = await j(await W(NEW, '/api/solar', { headers: { Referer: ORIGIN + '/market', Cookie: cookie } }, env));
@@ -120,7 +126,7 @@ const update = async (env, cookie, o) => {
   r = await write(env, UP, { ...good, price: 29000 }, { cookie: editor }); t('A8 add route refuses to change an existing row', r.s === 409 && r.b.error === 'record_exists' && sheet.get('panels|test panel 550w').price === 28500);
   r = await update(env, editor, { ...good, price: 29000 });
   t('A8 editor update allowed', r.s === 200 && sheet.get('panels|test panel 550w').price === 29000);
-  r = await write(env, DEL, { category: 'Panels', name: 'Test Panel 550W' }, { cookie: admin }); t('A8 admin delete allowed', r.s === 200 && sheet.size === 0);
+  r = await write(env, DEL, await delBody(env, admin, { category: 'Panels', name: 'Test Panel 550W' }), { cookie: admin }); t('A8 admin delete allowed', r.s === 200 && sheet.size === 0);
   // method handling
   r = await write(env, UP, good, { cookie: admin, method: 'GET', raw: undefined }); t('GET on /api/solar-update -> 405 with Allow: POST', r.s === 405 && r.h.get('Allow') === 'POST');
   r = await j(await W(NEW, UP, { method: 'OPTIONS', headers: hdr() }, env)); t('OPTIONS -> 405 and no CORS headers', r.s === 405 && !r.h.get('Access-Control-Allow-Origin'));
@@ -140,7 +146,7 @@ const update = async (env, cookie, o) => {
   r = await write(mk(accounts.filter((a) => a.id !== 'admin-01')), UP, good, { cookie: admin }); t('A9 removed verifier -> 401', r.s === 401);
   r = await write(mk(accounts.map((a) => a.id === 'admin-01' ? { ...a, accountVersion: 2 } : a)), UP, good, { cookie: admin }); t('A9 bumped accountVersion kills only that account sessions -> 401', r.s === 401);
   r = await write(mk(accounts.map((a) => a.id === 'admin-01' ? { ...a, accountVersion: 2 } : a)), UP, good, { cookie: editor }); t('A9 other verifier session unaffected', r.s === 200);
-  r = await write(mk(accounts.map((a) => a.id === 'editor-01' ? { ...a, role: 'solar_admin' } : a)), DEL, { category: 'Panels', name: 'Test Panel 550W' }, { cookie: editor }); t('A9 role comes from the secret, not the cookie (editor promoted -> allowed; demoted would be 403)', r.s === 200);
+  r = await write(mk(accounts.map((a) => a.id === 'editor-01' ? { ...a, role: 'solar_admin' } : a)), DEL, await delBody(mkEnv(new FakeKV()), admin, { category: 'Panels', name: 'Test Panel 550W' }), { cookie: editor }); t('A9 role comes from the secret, not the cookie (editor promoted -> allowed; demoted would be 403)', r.s === 200);
   r = await write(mk(accounts.map((a) => a.id === 'admin-01' ? { ...a, role: 'solar_editor' } : a)), DEL, { category: 'Panels', name: 'Test Panel 550W' }, { cookie: admin }); t('A9 admin demoted in the secret -> delete 403 on the next request', r.s === 403);
   const bad = [{ ...accounts[0], iterations: 5 }, { ...accounts[0], iterations: 999999 }, { ...accounts[0], hash: 'zz' }, { ...accounts[0], salt: 'ab' }, { ...accounts[0], role: 'root' }, { ...accounts[0], id: 'AB' }];
   for (const [i, b] of bad.entries()) { r = await write(mk([b]), UP, good, { cookie: admin }); t(`A9 malformed account record #${i + 1} is ignored -> 503 not_configured, never accepted`, r.s === 503); }
@@ -186,8 +192,8 @@ const update = async (env, cookie, o) => {
   await bad('V6 price Infinity (1e999)', null, 400, 'bad_price', { raw: '{"category":"Panels","name":"Test Panel","price":1e999,"unit":"per panel"}' });
   for (const k of ['category', 'name', 'price', 'unit']) { const b = { ...good }; delete b[k]; await bad(`V7 missing ${k}`, b, 400, 'missing_field'); }
   await bad('V8 unexpected field (update)', { ...good, secret: 'x' }, 400, 'unexpected_field');
-  const dd = await write(env, DEL, { category: 'Panels', name: 'Test Panel 550W', price: 1 }, { cookie: admin }); t('V8 delete with extra field -> 400', dd.s === 400 && dd.b.error === 'unexpected_field');
-  const dm = await write(env, DEL, { category: 'Panels' }, { cookie: admin }); t('V7 delete missing name -> 400', dm.s === 400 && dm.b.error === 'missing_field');
+  const dd = await write(env, DEL, { category: 'Panels', name: 'Test Panel 550W', price: 1, expectRev: '0'.repeat(64) }, { cookie: admin }); t('V8 delete with extra field -> 400', dd.s === 400 && dd.b.error === 'unexpected_field');
+  const dm = await write(env, DEL, { category: 'Panels', expectRev: '0'.repeat(64) }, { cookie: admin }); t('V7 delete missing name -> 400', dm.s === 400 && dm.b.error === 'missing_field');
   t('V9 every validation failure left Apps Script untouched (calls so far only from the one accepted request)', posts().length === 1);
   // valid edge values accepted
   for (const [lbl, b] of [['price 1', { ...good, name: 'Edge One', price: 1 }], ['price 10,000,000', { ...good, name: 'Edge Max', price: 10000000 }], ['2 decimals', { ...good, name: 'Edge Dec', price: 12345.67 }], ['name with allowed punctuation', { ...good, name: "Longi 550W Mono-PERC (N-type) A/B & C+ 5% #1, v2.0_x'" }], ['Urdu/Unicode letters', { ...good, name: 'سولر پینل 550' }]]) { const x = await write(env, UP, b, { cookie: admin }); t(`V accepted: ${lbl}`, x.s === 200); }
@@ -196,7 +202,7 @@ const update = async (env, cookie, o) => {
   const sent = posts()[0] && posts()[0].body;
   t('V normalisation: NFC, trim, collapsed spaces are what reaches Apps Script', nz.s === 200 && sent.name === 'Café Panel 550W');
   t('V upstream payload shape is unchanged: {secret, action, category, name, price, unit}', JSON.stringify(Object.keys(sent)) === JSON.stringify(['secret', 'action', 'category', 'name', 'price', 'unit']) && sent.action === 'solar-upsert-v2');
-  calls = []; await write(env, DEL, { category: 'Panels', name: 'Café Panel 550W' }, { cookie: admin }); t('V delete payload shape: {secret, action, category, name}', JSON.stringify(Object.keys(posts()[0].body)) === JSON.stringify(['secret', 'action', 'category', 'name'])); }
+  const cafe = await delBody(env, admin, { category: 'Panels', name: 'Café Panel 550W' }); calls = []; await write(env, DEL, cafe, { cookie: admin }); t('V delete payload shape: {secret, action, category, name}', JSON.stringify(Object.keys(posts().find((c) => c.body.action === 'solar-delete-v2').body)) === JSON.stringify(['secret', 'action', 'category', 'name'])); }
 
 // ── R: idempotency, replay, concurrency ────────────────────────────────
 { const { env, admin, kv } = await fresh();
@@ -253,7 +259,7 @@ const update = async (env, cookie, o) => {
 // ── U: upstream error mapping ──────────────────────────────────────────
 { const f = await fresh(); const cases = [['html', 502, 'upstream_bad_response'], ['busy', 503, 'upstream_busy'], ['tab', 502, 'upstream_sheet_unavailable']];
   for (const [m, st, code] of cases) { mode.post = m; const r = await write(f.env, UP, { ...good, name: 'Err ' + m }, { cookie: f.admin }); t(`U upstream ${m} -> ${st} ${code}; no upstream text or secret echoed`, r.s === st && r.b.error === code && !r.txt.includes('permission') && !r.txt.includes(FUEL_SECRET)); }
-  mode.post = 'ok'; let r = await write(f.env, DEL, { category: 'Panels', name: 'Never There' }, { cookie: f.admin }); t('U delete of a missing item -> 200 already_applied (decided from the audit record)', r.s === 200 && r.b.status === 'already_applied');
+  mode.post = 'ok'; let r = await write(f.env, DEL, { category: 'Panels', name: 'Never There', expectRev: '0'.repeat(64) }, { cookie: f.admin }); t('U delete of a missing item -> 200 already_applied (decided from the audit record)', r.s === 200 && r.b.status === 'already_applied');
   const bad = await fresh(new FakeKV(), { FUEL_API_SECRET: 'wrong' }); r = await write(bad.env, UP, good, { cookie: bad.admin }); t('U upstream secret rejected -> 502 upstream_unauthorized, never echoes the secret', r.s === 502 && r.b.error === 'upstream_unauthorized');
   const nc = await fresh(new FakeKV(), { APPS_SCRIPT_URL: '' }); r = await write(nc.env, UP, good, { cookie: nc.admin }); t('U missing APPS_SCRIPT_URL -> 500 server_config_missing, no audit record, no call', r.s === 500 && ![...nc.kv.m.keys()].some((k) => k.startsWith('solar_audit:')) && calls.length === 0); }
 
@@ -268,7 +274,7 @@ const update = async (env, cookie, o) => {
   const r = await write(f.env, UP, good, { cookie: f.admin });
   t('L2 final audit update fails -> change applied, response auditFinalized:false', r.s === 200 && r.b.auditFinalized === false && sheet.size === 1);
   const au = [...kv.m.entries()].filter(([k]) => k.startsWith('solar_audit:')).map(([, v]) => JSON.parse(v)); t('L2 the intent record exists and stays pending (change is not unlogged)', au.length === 1 && au[0].outcome === 'pending'); }
-{ const f = await fresh(); calls = []; mode.lookup = 'ok'; await write(f.env, UP, good, { cookie: f.admin }); await update(f.env, f.admin, { ...good, price: 29999 }); mode.lookup = 'fail'; await write(f.env, UP, { ...good, name: 'No Lookup Panel' }, { cookie: f.admin }); mode.lookup = 'ok'; await write(f.env, DEL, { category: 'Panels', name: 'Test Panel 550W' }, { cookie: f.admin });
+{ const f = await fresh(); calls = []; mode.lookup = 'ok'; await write(f.env, UP, good, { cookie: f.admin }); await update(f.env, f.admin, { ...good, price: 29999 }); mode.lookup = 'fail'; await write(f.env, UP, { ...good, name: 'No Lookup Panel' }, { cookie: f.admin }); mode.lookup = 'ok'; await write(f.env, DEL, await delBody(f.env, f.admin, { category: 'Panels', name: 'Test Panel 550W' }), { cookie: f.admin });
   const all = [...f.kv.m.entries()].filter(([k]) => k.startsWith('solar_audit:')).map(([, v]) => JSON.parse(v));   // keys tie within a millisecond, so records are located by content, not order
   const au = [all.find((a) => a.op === 'solar-upsert' && a.newPrice === 28500 && a.name === 'Test Panel 550W'), all.find((a) => a.newPrice === 29999), all.find((a) => a.name === 'No Lookup Panel'), all.find((a) => a.op === 'solar-delete')].map((a) => a || {});
   t('L audit: one record per write attempt with verifier id and name from the token', all.length === 4 && au.every((a) => a.verifierId === 'admin-01' && a.verifierName === 'Test Admin'));
@@ -358,7 +364,7 @@ const update = async (env, cookie, o) => {
   t('F2 replay after success -> 409 duplicate_request carrying state "done" and outcome "ok" (so a client can tell "already applied" from "in progress")', r.s === 409 && r.b.error === 'duplicate_request' && r.b.state === 'done' && r.b.outcome === 'ok');
   const k2 = crypto.randomUUID(); await kv.put(`solar_idem:admin-01:${await (async () => Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(k2))).toString('hex'))()}`, JSON.stringify({ payloadHash: 'x', state: 'reserved', ts: Date.now() }));
   r = await write(env, UP, body, { cookie: admin, headers: { 'Idempotency-Key': k2 } }); t('F2 a different payload on a reserved key -> 409 key_conflict (never reported as applied)', r.s === 409 && r.b.error === 'key_conflict');
-  const dk = crypto.randomUUID(); const dbody = { category: 'Panels', name: 'Replay Panel 440W' };
+  const dk = crypto.randomUUID(); const dbody = await delBody(env, admin, { category: 'Panels', name: 'Replay Panel 440W' });
   r = await write(env, DEL, dbody, { cookie: admin, headers: { 'Idempotency-Key': dk } }); const r2 = await write(env, DEL, dbody, { cookie: admin, headers: { 'Idempotency-Key': dk } });
   t('F2 delete replay -> 409 duplicate_request with state "done" (outcome ok)', r.s === 200 && r2.s === 409 && r2.b.state === 'done' && r2.b.outcome === 'ok');
 }

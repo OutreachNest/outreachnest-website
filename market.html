@@ -2949,15 +2949,22 @@ function sadmBuildDelList(){
 async function sadmDeleteItem(cat, name, cleanup){
   if(sadmBusy) return;
   var it = ((SOLAR && SOLAR.allItems) || []).filter(function(i){ return i.category===cat && i.name===name; })[0] || {};
+  var st = document.getElementById('sadm-del-status');
+  // The server deletes only the exact version that was shown. Without it nothing is sent.
+  if(!it.rev){
+    sadmBusy = true;
+    try { if(await sadmReloadSolar()) sadmBuildDelList(); } finally { sadmBusy = false; }
+    st.style.color='#f87171'; st.textContent='❌ Kuch delete nahi hua: is record ka version load nahi tha. List check karke Delete dobara dabayen (zaroorat ho to page reload karke sign in karein).';
+    return;
+  }
   var what = '\nModel: ' + (it.model || '—') + '\nPrice: ' + (it.price != null ? 'Rs ' + Number(it.price).toLocaleString() : '—');
   if(cleanup){ if(!confirm('CLEANUP delete (badli hui ya adhoori row): "'+name+'" ('+cat+')?'+what+'\n\nPehle Google Sheet mein is row ko check karein. Delete permanent hai.')) return; }
   else if(!confirm('Delete karo: "'+name+'" ('+cat+')?'+what+'\n\nYeh Google Sheet se permanently delete ho ga aur audit log mein aap ke naam se record hoga.')) return;
-  var st = document.getElementById('sadm-del-status');
   sadmBusy = true;
   st.style.color='#facc15'; st.textContent='⏳ Google Sheet se delete ho raha hai...';
   var body = { category: cat, name: name };
   if(cleanup) body.cleanup = true;
-  if(it.rev) body.expectRev = it.rev;   // refuse if the row changed after this list was loaded
+  body.expectRev = it.rev;   // refused if the row changed after this list was loaded
   var kk = sadmKeyFor('/api/solar-delete', body);
   try {
     var r;

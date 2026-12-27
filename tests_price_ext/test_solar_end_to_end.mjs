@@ -63,6 +63,8 @@ const day = (off) => new Date(Date.now() + 5 * 3600000 - off * 86400000).toISOSt
 const legacy = { category: 'Panels', name: 'ZZ-TEST Panel', price: 100, unit: 'per panel' };
 const full = { ...legacy, brand: 'ZZ', model: 'T1', specs: '1W', source: 'Test quotation (not real)', sourceCount: 1, lastVerified: day(0), status: 'verified', gstTreatment: 'unknown' };
 // 27 Dec 2026 (intentional): /api/solar-update is add-only now, so tests that changed an existing row use /api/solar-edit with the row's revision.
+// Revision of the last matching ZZ-TEST row as a signed-in verifier sees it.
+const delRev = async () => { await kv.delete('solar_prices'); const hit = (await priv()).allItems.filter((i) => /^zz-test/i.test(i.name.trim())).pop(); return hit ? hit.rev : '0'.repeat(64); };
 const update = async (o) => write('/api/solar-edit', { ...o, originalCategory: o.category, expectRev: (await priv()).allItems.find((i) => i.name === o.name).rev, reverified: true });
 const snap = () => JSON.stringify(GS.sheet.rows.filter((r) => LEGACY.some((l) => l[1] === r[1])).map((r) => r.slice(0, 5)));
 const before = snap();
@@ -151,20 +153,21 @@ for (const kind of ['throw-half', 'drop-cell']) {
 GS.sheet.rows.push(row().slice()); keep = frozen(); await kv.delete('solar_prices');
 r = await write('/api/solar-update', { ...full, price: 600 });
 t('duplicate category/name: update refused, nothing changed', r.s === 409 && r.b.error === 'duplicate_record' && frozen() === keep);
-r = await write('/api/solar-delete', { category: 'Panels', name: '  zz-test   PANEL ' });
+// 27 Dec 2026 (intentional): every delete now names the revision of the row it was shown, so these delete calls send it.
+r = await write('/api/solar-delete', { category: 'Panels', name: '  zz-test   PANEL ', expectRev: await delRev() });
 t('duplicate category/name: delete refused, no row removed', r.s === 409 && frozen() === keep);
 GS.sheet.rows.pop();
-r = await write('/api/solar-delete', { category: 'Panels', name: 'ZZ-TEST Panel' });
+r = await write('/api/solar-delete', { category: 'Panels', name: 'ZZ-TEST Panel', expectRev: await delRev() });
 t('delete removes exactly the test row', r.s === 200 && GS.sheet.rows.length === rowsBefore && snap() === before);
 r = await write('/api/solar-update', { ...legacy, name: 'ZZ-TEST Legacy' });
 t('four-field write on a row without evidence still works and stays unpublished', r.s === 200 && r.b.verified === false && (await pub()).allItems.length === 0);
-r = await write('/api/solar-delete', { category: 'Panels', name: 'ZZ-TEST Legacy' });
+r = await write('/api/solar-delete', { category: 'Panels', name: 'ZZ-TEST Legacy', expectRev: await delRev() });
 t('legacy rows A-E unchanged after the whole run', r.s === 200 && snap() === before);
 
 // ---- new Worker + script without the patch (or without the routing line): nothing may be written
 for (const mode of ['old', 'no-route']) {
   GS = script(mode); await kv.delete('solar_prices'); keep = frozen();
-  for (const [label, path, body] of [['evidence write', '/api/solar-update', full], ['four-field write', '/api/solar-update', { ...legacy, name: LEGACY[0][1], price: 1 }], ['delete', '/api/solar-delete', { category: 'Panels', name: LEGACY[0][1] }]]) {
+  for (const [label, path, body] of [['evidence write', '/api/solar-update', full], ['four-field write', '/api/solar-update', { ...legacy, name: LEGACY[0][1], price: 1 }], ['delete', '/api/solar-delete', { category: 'Panels', name: LEGACY[0][1], expectRev: '0'.repeat(64) }]]) {
     r = await write(path, body);
     t(mode + ' script, ' + label + ' -> upstream_script_outdated, sheet unchanged', r.s === 502 && r.b.error === 'upstream_script_outdated' && frozen() === keep);
   }

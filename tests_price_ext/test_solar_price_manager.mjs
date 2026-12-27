@@ -93,7 +93,7 @@ r = await req('/api/solar-edit', { method: 'POST', headers: base, body: JSON.str
 const prevPriceRow = JSON.stringify(rowsFor());
 r = await req('/api/solar-delete', { method: 'POST', headers: base, body: JSON.stringify({ category: 'Inverters', name: F.name }) }); t('8 delete without sign-in -> 401, row kept', r.s === 401 && JSON.stringify(rowsFor()) === prevPriceRow);
 const others = JSON.stringify(GS.sheet.rows.filter((x) => x[1] !== F.name));
-r = await write('/api/solar-delete', { category: 'Inverters', name: F.name });
+r = await write('/api/solar-delete', { category: 'Inverters', name: F.name, expectRev: await revOf(F.name) });
 t('4+5 delete confirmed by Sheet read-back', r.s === 200 && r.b.readback === 'confirmed' && rowsFor().length === 0);
 t('other rows untouched', JSON.stringify(GS.sheet.rows.filter((x) => x[1] !== F.name)) === others);
 r = await write('/api/solar-update', { ...F, name: 'ZZ-TEST hidden' }); const pl = await pub();

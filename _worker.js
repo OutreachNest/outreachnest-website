@@ -1896,6 +1896,7 @@ function svUpstreamCode(msg) {
   return ['upstream_rejected', 502];
 }
 
+const SV_REVISION_REQUIRED = 'Kuch delete nahi hua. Page purana hai: page reload karein, phir Delete dobara dabayen.';
 // ── Write handler (solar-upsert / solar-delete) ─────────────────────────
 async function svHandleWrite(op, request, url, env) {
   if (request.method !== 'POST') return svJson(405, { ok: false, error: 'method_not_allowed' }, { Allow: 'POST' });
@@ -1920,7 +1921,10 @@ async function svHandleWrite(op, request, url, env) {
   // Changes go through /api/solar-edit, which requires the revision the editor loaded.
   // Kept out of `guard` on purpose: guard is part of the payload hash, and a same-key retry must hash as it did before this rule.
   const addOnly = op === 'solar-upsert';
-  if (op === 'solar-delete' && body && Object.prototype.hasOwnProperty.call(body, 'expectRev')) {
+  // Every delete must name the revision of the row it was shown. There is no delete without one: not for a first attempt, a retry
+  // or a lease re-entry. The message is a sentence because a page cached from before this rule prints an unknown error text as it is.
+  if (op === 'solar-delete') {
+    if (!body || typeof body !== 'object' || !Object.prototype.hasOwnProperty.call(body, 'expectRev')) return svErr(428, SV_REVISION_REQUIRED, { code: 'revision_required' });
     if (typeof body.expectRev !== 'string' || !SV_REV_RE.test(body.expectRev)) return svErr(400, 'bad_revision');
     guard.expectRev = body.expectRev; delete body.expectRev;
   }
@@ -1975,15 +1979,9 @@ async function svHandleWrite(op, request, url, env) {
 
   // Always checked, also for a retry that still holds its lease: a lease does not prove that an earlier attempt wrote anything.
   // A retry passes only on what the Sheet shows (row already exactly as requested, row unchanged, or row already gone).
-  // A delete that carries no revision cannot be checked against the Sheet. Retrying it after an unknown outcome is only safe while
-  // this request still holds its lease; after that the row may be a newer one, so it is refused and the list must be reloaded.
-  if (op === 'solar-delete' && !guard.expectRev && existing && existing.state !== 'failed' && !got.resumed) {   // 'unknown', or 'reserved' left by a killed request
-    await forget();
-    const fin = await svAuditFinalize(env, auditKey, rec, 'rejected', 'retry_expired');
-    return svErr(409, 'stale_record', { retryable: false, auditFinalized: fin, ref: idemRef });
-  }
   if (addOnly || guard.expectRev) {
     let same = false;   // Add New of exactly what the row already holds: nothing is written again
+    let gone = false;   // Delete of a row that is not there: nothing is sent to the script
     const why = {}, rows = await svReadRows(env, why);
     let err = rows === null ? 'read_failed' : null, errStatus = 0;
     // A failed read keeps the same code the write itself would have reported (outdated script, refused secret).
@@ -1996,13 +1994,24 @@ async function svHandleWrite(op, request, url, env) {
       const hit = rows.filter((i) => svSame(i, v.category, v.name));
       if (addOnly && hit.length > 1) err = 'duplicate_record';
       else if (addOnly && hit.length) { if (svUnchanged(hit[0], v)) same = true; else err = 'record_exists'; }
-      if (guard.expectRev && hit.length === 1 && (await svRev(hit[0])) !== guard.expectRev) err = 'stale_record';
+      // Delete: exactly one row, unchanged since it was shown. The script deletes by name, so two rows of one name are never guessed between.
+      if (op === 'solar-delete') {
+        if (!hit.length) gone = true;
+        else if (hit.length > 1) err = 'duplicate_record';
+        else if ((await svRev(hit[0])) !== guard.expectRev) err = 'stale_record';
+      }
     }
     if (err) {
       if (got.resumed) keepLock = true;   // an earlier attempt may still be writing: a refused retry does not release its lease
       await setIdem('failed', err);
       const fin = await svAuditFinalize(env, auditKey, rec, 'rejected', err);
       return svErr(errStatus || (err === 'read_failed' ? 502 : 409), err, { retryable: err === 'read_failed' || err === 'upstream_busy', auditFinalized: fin, ref: idemRef });
+    }
+    if (gone) {
+      try { await svSolarDirty(env); } catch (e) {}
+      await setIdem('done', 'already_applied');
+      const fin = await svAuditFinalize(env, auditKey, rec, 'already_applied', 'not_found');
+      return svJson(200, { ok: true, status: 'already_applied', auditFinalized: fin, ref: idemRef });
     }
     if (same) {
       try { await svSolarDirty(env); } catch (e) {}

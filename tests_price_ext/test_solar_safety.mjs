@@ -74,7 +74,7 @@ const rows = (name = F.name) => GS.sheet.rows.filter((x) => x[1] === name);
 const rev = async (name = F.name) => (await priv()).allItems.find((i) => i.name === name).rev;
 const audits = () => [...kv.m.keys()].filter((k) => k.startsWith('solar_audit:')).map((k) => JSON.parse(kv.m.get(k)));
 const edit = (expectRev, o) => write('/api/solar-edit', { ...F, originalCategory: 'Panels', expectRev, reverified: true, ...o });
-const del = (o) => write('/api/solar-delete', { category: 'Panels', name: F.name, ...o });
+const del = async (o) => write('/api/solar-delete', { category: 'Panels', name: F.name, ...o, expectRev: (o && o.expectRev) || await rev() });
 let r;
 
 // ── concurrency ──
@@ -184,7 +184,7 @@ t('test records hidden by default, including look-alike spelling', !(await pub()
   a = await send('/api/solar-update', add, key); b = await send('/api/solar-update', add, key);
   t('lost lock reply is a 503', a.s === 503);
   t('rejected Add New retry does not overwrite the existing row', b.b.error === 'record_exists' && rows().length === 1 && rows()[0][2] === 100);
-  const other = await write('/api/solar-delete', { category: 'Panels', name: G.name });
+  const other = await write('/api/solar-delete', { category: 'Panels', name: G.name, expectRev: (await priv()).allItems.find((i) => i.name === G.name).rev });
   t('refused retry does not release the lease it resumed', other.b.error === 'write_in_progress' && rows().length === 1);
   env.SV_LIMITER = LIM.forKv({});
 
@@ -232,24 +232,25 @@ t('test records hidden by default, including look-alike spelling', !(await pub()
   let a = await send('/api/solar-update', N, key); let b = await send('/api/solar-update', N, key); globalThis.fetch = passthrough;
   t('unknown outcome, landed: retry confirms it, one write, one row', a.s === 504 && b.s === 200 && b.b.status === 'already_applied' && upserts === 1 && at(N.name).length === 1);
 
-  // Delete without a revision (old cached page), outcome unknown, lease expired, row changed: the retry must not delete it.
-  reset(); await send('/api/solar-update', V); key = crypto.randomUUID(); const D = { category: V.category, name: V.name };
-  fail = (body) => { if (body.action === 'solar-delete-v2') { const e = new Error('t'); e.name = 'TimeoutError'; throw e; } };
-  a = await send('/api/solar-delete', D, key); fail = null;
+  // Delete, outcome unknown, lease expired, row changed: the retry of the original request must not delete it.
+  reset(); await send('/api/solar-update', V); key = crypto.randomUUID();
   const rev0 = (await priv()).allItems.find((i) => i.name === V.name).rev;
+  const D = { category: V.category, name: V.name }, DR = { ...D, expectRev: rev0 };
+  fail = (body) => { if (body.action === 'solar-delete-v2') { const e = new Error('t'); e.name = 'TimeoutError'; throw e; } };
+  a = await send('/api/solar-delete', DR, key); fail = null;
   b = await send('/api/solar-edit', { ...V, price: 222, originalCategory: 'Panels', expectRev: rev0, reverified: true });
   t('unknown outcome: another write waits while the lease lives', a.s === 504 && b.b.error === 'write_in_progress');
   const realNow = Date.now; Date.now = () => realNow() + 121000;
   b = await send('/api/solar-edit', { ...V, price: 222, originalCategory: 'Panels', expectRev: rev0, reverified: true });
   t('lease expiry: writes work again', b.s === 200 && at(V.name)[0][2] === 222);
-  const late = await send('/api/solar-delete', D, key);
-  t('late retry of an unknown delete without a revision is refused, row kept', late.s === 409 && late.b.error === 'stale_record' && at(V.name).length === 1 && at(V.name)[0][2] === 222);
-  const lateAgain = await send('/api/solar-delete', D, key);
+  const late = await send('/api/solar-delete', DR, key);
+  t('retry after record modification is refused, row kept', late.s === 409 && late.b.error === 'stale_record' && at(V.name).length === 1 && at(V.name)[0][2] === 222);
+  const lateAgain = await send('/api/solar-delete', DR, key);
   t('...and stays refused on every further retry', lateAgain.b.error === 'stale_record' && at(V.name).length === 1);
   // Same rule when the first request was killed and left only a 'reserved' record.
   const k3 = crypto.randomUUID(); const sha = (x) => crypto.createHash('sha256').update(x).digest('hex');
-  await kv.put('solar_idem:editor-01:' + sha(k3), JSON.stringify({ payloadHash: sha(JSON.stringify({ op: 'solar-delete', category: V.category, name: V.name, price: null, unit: null })), state: 'reserved', ts: Date.now() - 3600000 }));
-  const crashed = await send('/api/solar-delete', D, k3);
+  await kv.put('solar_idem:editor-01:' + sha(k3), JSON.stringify({ payloadHash: sha(JSON.stringify({ op: 'solar-delete', category: V.category, name: V.name, price: null, unit: null, expectRev: rev0 })), state: 'reserved', ts: Date.now() - 3600000 }));
+  const crashed = await send('/api/solar-delete', DR, k3);
   t('retry of a delete left reserved by a killed request is refused, row kept', crashed.b.error === 'stale_record' && at(V.name).length === 1);
   const stale = await send('/api/solar-edit', { ...V, price: 333, originalCategory: 'Panels', expectRev: rev0, reverified: true });
   t('an edit holding the old revision cannot overwrite after expiry', stale.b.error === 'stale_record' && at(V.name)[0][2] === 222);
@@ -260,6 +261,86 @@ t('test records hidden by default, including look-alike spelling', !(await pub()
   const all = await Promise.all([send('/api/solar-update', { ...V, price: 1, createOnly: true }), send('/api/solar-edit', { ...V, price: 2, originalCategory: 'Panels', expectRev: rv, reverified: true }), send('/api/solar-delete', { ...D, expectRev: rv })]);
   const acted = all.slice(1).filter((y) => y.s === 200).length;
   t('concurrent Add/Edit/Delete: Add never wins, one of Edit/Delete acts, no extra row', all[0].s === 409 && acted === 1 && at(V.name).length === (all[2].s === 200 ? 0 : 1));
+  globalThis.fetch = realFetch;
+}
+
+// ── Delete needs the revision it was shown (27 Dec 2026 final gate) ──
+{
+  const V = { category: 'Panels', name: 'QA-ITEM Delete', price: 100, unit: 'per panel', brand: 'QA', model: 'M1', specs: '1W', source: 'Test only', sourceCount: 1, lastVerified: day(2), status: 'verified', gstTreatment: 'unknown' };
+  const D = { category: V.category, name: V.name };
+  const at = () => GS.sheet.rows.filter((x) => x[1] === V.name);
+  const realFetch = globalThis.fetch; let deletes = 0, fail = null;
+  globalThis.fetch = async (u, o) => { const b = o && o.body ? JSON.parse(o.body) : {}; if (b.action === 'solar-delete-v2') deletes++; if (fail) fail(b); return realFetch(u, o); };
+  const send = (path, body, key = crypto.randomUUID()) => req(path, { method: 'POST', headers: { ...base, Cookie: cookie, 'Idempotency-Key': key, 'X-Request-Time': String(Date.now()) }, body: JSON.stringify(body) });
+  const cur = async () => (await priv()).allItems.find((i) => i.name === V.name).rev;
+  const reset = async () => { fail = null; deletes = 0; GS = script('v40'); for (const k of [...kv.m.keys()]) kv.m.delete(k); env.SV_LIMITER = LIM.forKv({}); await send('/api/solar-update', V); };
+  const snapshot = () => JSON.stringify(GS.sheet.rows);
+  const edit = (rv, price) => send('/api/solar-edit', { ...V, price, originalCategory: 'Panels', expectRev: rv, reverified: true });
+  let r, before;
+
+  await reset(); before = snapshot(); r = await send('/api/solar-delete', D);
+  t('delete without a revision: rejected, nothing sent to the script, row kept', r.s === 428 && r.b.code === 'revision_required' && deletes === 0 && snapshot() === before);
+  // What a page cached from production sends, and what it shows: it prints an error text it does not know.
+  for (const [label, body] of [['normal', D], ['cleanup', { ...D, cleanup: true }]]) {
+    r = await send('/api/solar-delete', body);
+    const shown = 'Request fail hui (' + r.b.error + ')';
+    t('old cached page, ' + label + ' delete: clear reload message, row kept', r.s === 428 && /Kuch delete nahi hua/.test(shown) && /page reload karein/.test(shown) && snapshot() === before && deletes === 0);
+  }
+  for (const [label, bad] of [['empty', ''], ['null', null], ['number', 1], ['short', 'ab']]) {
+    r = await send('/api/solar-delete', { ...D, expectRev: bad });
+    t('delete with ' + label + ' revision: rejected', r.s === 400 && r.b.error === 'bad_revision' && deletes === 0 && snapshot() === before);
+  }
+  r = await send('/api/solar-delete', { ...D, expectRev: '0'.repeat(64) });
+  t('delete with a mismatched revision: rejected', r.s === 409 && r.b.error === 'stale_record' && deletes === 0 && snapshot() === before);
+
+  r = await send('/api/solar-delete', { ...D, expectRev: await cur() });
+  t('delete with the correct revision: the row is deleted once', r.s === 200 && at().length === 0 && deletes === 1);
+
+  await reset(); let rv = await cur(); await edit(rv, 111); r = await send('/api/solar-delete', { ...D, expectRev: rv });
+  t('delete with a stale revision (edited since listing): rejected', r.b.error === 'stale_record' && at()[0][2] === 111 && deletes === 0);
+  await reset(); rv = await cur(); at()[0][2] = 999; r = await send('/api/solar-delete', { ...D, expectRev: rv });
+  t('delete after a hand edit in the Sheet: rejected', r.b.error === 'stale_record' && at()[0][2] === 999 && deletes === 0);
+
+  // Retry after modification while the request STILL holds its lease (lock re-entry).
+  await reset(); rv = await cur(); let key = crypto.randomUUID();
+  fail = (b) => { if (b.action === 'solar-delete-v2') { const e = new Error('t'); e.name = 'TimeoutError'; throw e; } };
+  r = await send('/api/solar-delete', { ...D, expectRev: rv }, key); fail = null; deletes = 0;
+  at()[0][2] = 555;
+  r = await send('/api/solar-delete', { ...D, expectRev: rv }, key);
+  t('lock re-entry does not bypass the revision: retry refused, changed row kept', r.b.error === 'stale_record' && at()[0][2] === 555 && deletes === 0);
+  r = await send('/api/solar-delete', D, key);
+  t('lock re-entry without a revision is refused too', r.s === 428 && at().length === 1 && deletes === 0);
+
+  // Retry of an unknown outcome that did delete: reported as already applied, nothing sent again, even after a new row of that name appears.
+  await reset(); rv = await cur(); key = crypto.randomUUID();
+  const inner = globalThis.fetch; let lost = true;
+  globalThis.fetch = async (u, o) => { const out = await inner(u, o); if (lost && /solar-delete-v2/.test((o && o.body) || '')) { lost = false; const e = new Error('t'); e.name = 'TimeoutError'; throw e; } return out; };
+  await send('/api/solar-delete', { ...D, expectRev: rv }, key); r = await send('/api/solar-delete', { ...D, expectRev: rv }, key);
+  globalThis.fetch = inner;
+  t('retry after a delete that landed: already applied, one script delete only', r.s === 200 && r.b.status === 'already_applied' && deletes === 1 && at().length === 0);
+  env.SV_LIMITER = LIM.forKv({}); await send('/api/solar-update', { ...V, price: 700 });
+  r = await send('/api/solar-delete', { ...D, expectRev: rv }, key);
+  t('replay of that key cannot delete a newer row of the same name', r.s !== 200 && at().length === 1 && at()[0][2] === 700 && deletes === 1);
+
+  // Concurrent edit and delete holding the same revision, in both arrival orders.
+  for (const order of ['edit-first', 'delete-first']) {
+    await reset(); rv = await cur(); delay = 15;
+    const reqs = [() => edit(rv, 222), () => send('/api/solar-delete', { ...D, expectRev: rv })];
+    if (order === 'delete-first') reqs.reverse();
+    const both = await Promise.all(reqs.map((f) => f())); delay = 0;
+    const ok = both.filter((x) => x.s === 200).length, refused = both.filter((x) => x.s === 409).length;
+    const edited = both[order === 'edit-first' ? 0 : 1].s === 200;
+    t('concurrent ' + order + ': exactly one acts and the Sheet matches it', ok === 1 && refused === 1 && (edited ? at().length === 1 && at()[0][2] === 222 : at().length === 0));
+    // the loser tries again with its old revision
+    r = edited ? await send('/api/solar-delete', { ...D, expectRev: rv }) : await edit(rv, 222);
+    t('concurrent ' + order + ': the loser retrying with the old copy is refused', r.s === 409 && (edited ? r.b.error === 'stale_record' && at().length === 1 : at().length === 0));
+  }
+
+  await reset(); rv = await cur(); GS.sheet.rows.push(at()[0].slice()); before = snapshot(); r = await send('/api/solar-delete', { ...D, expectRev: rv });
+  t('two rows with one name: delete refused, neither removed', r.s === 409 && r.b.error === 'duplicate_record' && deletes === 0 && snapshot() === before);
+  await reset(); rv = await cur(); before = snapshot(); fail = (b) => { if (b.action === 'solar-read-v2') throw new Error('down'); };
+  r = await send('/api/solar-delete', { ...D, expectRev: rv }); fail = null;
+  t('Sheet unreadable: delete refused, row kept', r.s === 502 && r.b.error === 'read_failed' && deletes === 0 && snapshot() === before);
   globalThis.fetch = realFetch;
 }
 

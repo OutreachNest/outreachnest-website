@@ -163,7 +163,17 @@ async function worker(W, secret = FUEL) {
   const base = { Origin: ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' };
   const li = await req('/api/verifier-login', { method: 'POST', headers: base, body: JSON.stringify({ id: 'admin-01', password: PW }) });
   const cookie = (li.h.get('Set-Cookie') || '').split(';')[0];
-  return { kv, write: (p, body) => req(p, { method: 'POST', headers: { ...base, Cookie: cookie, 'Idempotency-Key': crypto.randomUUID(), 'X-Request-Time': String(Date.now()) }, body: JSON.stringify(body) }),
+  // 27 Dec 2026 (intentional): a delete through the NEW Worker names the revision it was shown. The OLD Worker rejects that field, so it gets none.
+  const rawWrite = (p, body) => req(p, { method: 'POST', headers: { ...base, Cookie: cookie, 'Idempotency-Key': crypto.randomUUID(), 'X-Request-Time': String(Date.now()) }, body: JSON.stringify(body) });
+  const write = async (p, body) => {
+    if (p !== '/api/solar-delete' || W === OLD) return rawWrite(p, body);
+    await kv.delete('solar_prices');
+    const items = (await req('/api/solar', { headers: { Referer: ORIGIN + '/market', Cookie: cookie } })).b.allItems || [];
+    const cur = items.find((i) => i.name === body.name);
+    await kv.delete('solar_prices');
+    return rawWrite(p, { ...body, expectRev: cur ? cur.rev : '0'.repeat(64) });
+  };
+  return { kv, write,
     pub: async () => { await kv.delete('solar_prices'); return (await req('/api/solar', { headers: { Referer: ORIGIN + '/market' } })).b; },
     priv: async () => { await kv.delete('solar_prices'); return (await req('/api/solar', { headers: { Referer: ORIGIN + '/market', Cookie: cookie } })).b; },
     pubCached: async () => (await req('/api/solar', { headers: { Referer: ORIGIN + '/market' } })).b,

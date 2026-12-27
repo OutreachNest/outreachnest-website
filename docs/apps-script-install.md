@@ -20,20 +20,20 @@ Both are POST JSON to the `/exec` URL. `secret` is `FUEL_API_SECRET`, checked by
 
 **Read**
 ```
-request   {"secret":"…","action":"solar-market-read"}
-reply     {"ok":true,"action":"solar-market-read","rows":[{category,model,spec,unit,price,city,available,source,url,published,fetchedAt,brand,gst,productUrl,priceMax}]}
+request   {"secret":"…","action":"solar-market-read","fence":<run token>}
+reply     {"ok":true,"action":"solar-market-read","fence":<same token>,"rows":[{category,model,spec,unit,price,city,available,source,url,published,fetchedAt,brand,gst,productUrl,priceMax}]}
 ```
 `price` is a number; every other field is a string. Creates the "Solar Market" tab if it is missing.
 
 **Upsert** (append only, never overwrites)
 ```
-request   {"secret":"…","action":"solar-market-upsert","rows":[ …1 to 100 rows with the fields above… ]}
-reply     {"ok":true,"action":"solar-market-upsert","results":[{"status":"inserted|unchanged|conflict|invalid"}]}
+request   {"secret":"…","action":"solar-market-upsert","fence":<run token>,"rows":[ …1 to 100 rows with the fields above… ]}
+reply     {"ok":true,"action":"solar-market-upsert","fence":<same token>,"results":[{"status":"inserted|unchanged|conflict|invalid"}]}
 error     {"ok":false,"error":"…"}
 ```
 Identity of a row: category, model, spec, unit, city, GST (when stated), source, published. The Worker does not rely on `results`; it reads the tab again and fails the run if any row is missing or has another price.
 
-Limits: the read returns the whole tab, which grows by up to the number of feed items per new publication date. Review its size after some months.
+Limits: the tab keeps all history and grows with each new publication date; the read returns only the newest row per product and source. Review the tab's size after some months.
 
 ## A. Solar Market routes (only when a permitted feed exists)
 
@@ -42,7 +42,7 @@ Use the `SOLAR_MARKET` block and both routes from this branch's `Code.gs`. It in
 2. In `doPost`, find `if (body.action === 'brent-read')` (line 340 in the earlier version). Add below it, **after** the secret check and inside the lock:
    ```
    if (body.action === 'solar-market-upsert') { return handleSolarMarketUpsert_(body); }
-   if (body.action === 'solar-market-read')   { return handleSolarMarketRead_(); }
+   if (body.action === 'solar-market-read')   { return handleSolarMarketRead_(body); }
    ```
    Do not place these above the secret check: the two handlers do not check it themselves.
 3. Paste the whole `// ==== SOLAR_MARKET BEGIN` … `END ====` block from the repository `Code.gs` at the end of the main file. Do not replace the file: the live file differs from the repository file.

@@ -5000,6 +5000,15 @@ function solarMarketPage(html, feed, page, nowMs, rejected) {
   }
   return { entries };
 }
+// '*' matches any run of characters, a final '$' anchors the end. No RegExp: a rule with many '*' must not backtrack and stall the cron.
+function smRuleMatches(rule, path) {
+  const end = rule.endsWith('$'), parts = (end ? rule.slice(0, -1) : rule).split('*'), last = parts.length - 1;
+  if (!path.startsWith(parts[0])) return false;
+  let at = parts[0].length;
+  for (let i = 1; i < (end ? last : last + 1); i++) { const j = path.indexOf(parts[i], at); if (j < 0) return false; at = j + parts[i].length; }
+  if (!end) return true;
+  return last === 0 ? path.length === at : path.length - parts[last].length >= at && path.endsWith(parts[last]);
+}
 // robots.txt: longest matching rule wins; our own group if present, otherwise "*".
 function smRobotsAllows(txt, path) {
   const groups = []; let cur = null, inRules = true;
@@ -5012,15 +5021,14 @@ function smRobotsAllows(txt, path) {
   const own = groups.filter(g => g.agents.some(a => a !== '*' && a && 'outreachnest-market'.startsWith(a))), use = own.length ? own : groups.filter(g => g.agents.includes('*'));
   let best = [true, -1];
   for (const [allow, rule] of use.flatMap(g => g.rules)) {
-    const re = new RegExp('^' + rule.replace(/\$$/, '\u0000').replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace('\u0000', '$'));
-    if (re.test(path) && (rule.length > best[1] || (rule.length === best[1] && allow))) best = [allow, rule.length];
+    if (smRuleMatches(rule, path) && (rule.length > best[1] || (rule.length === best[1] && allow))) best = [allow, rule.length];
   }
   return best[0];
 }
 async function solarMarketFetchSource(feed, fetchFn, nowMs) {
   const headers = { 'User-Agent': BRENT_FETCH_UA };
   if (feed.type !== 'html') {
-    const res = await fetchFn(feed.url, { headers, signal: AbortSignal.timeout(10000) });
+    const res = await fetchFn(feed.url, { headers, redirect: 'manual', signal: AbortSignal.timeout(10000) });
     if (!res.ok) return { error: 'HTTP ' + res.status, rejected: {} };
     const body = await res.text();
     return body.length > 500000 ? { error: 'feed too large', rejected: {} } : solarMarketParse(JSON.parse(body), feed, nowMs);

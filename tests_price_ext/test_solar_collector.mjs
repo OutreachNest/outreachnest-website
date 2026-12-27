@@ -118,5 +118,31 @@ env.SOLAR_MARKET_FEEDS = JSON.stringify([{ name: 'API', url: 'https://api.test/p
 web = { 'https://api.test/p?key=SECRET': JSON.stringify({ published: pkt(), items: [{ category: 'battery', model: 'API Cell', brand: 'Testbrand', spec: '5kWh', unit: 'PKR/unit', price: 200000, priceMax: 210000, gst: 'exclusive', productUrl: 'https://api.test/cell?token=x' }] }) };
 r = await quiet(() => auto('run')); const api = table().find(x => x.Model === 'API Cell');
 t('JSON source collected with brand, range, GST and URL (query stripped)', !!api && api.PriceMax === '210000' && api.GST === 'exclusive' && api.ProductURL === 'https://api.test/cell' && !JSON.stringify(r.b).includes('SECRET'));
+t('JSON source request never follows redirects', inits.at(-1).redirect === 'manual');
+const before = table().length;
+web = { 'https://api.test/p?key=SECRET': 301 }; calls = []; r = await quiet(() => auto('run'));
+t('redirecting JSON source: one request, reported, nothing added', calls.length === 1 && /HTTP 301/.test(r.b.status.sources[0].result) && table().length === before);
 t('manual Solar Prices tab never created or touched', !sheets['Solar Prices']);
+
+// ── robots.txt wildcard rules: same answers as a reference RegExp, and no stall ──
+const src0 = fs.readFileSync(root + '_worker.js', 'utf8');
+const RM = new Function(src0.slice(src0.indexOf('function smRuleMatches'), src0.indexOf('// robots.txt: longest')) + 'return smRuleMatches;')();
+const ref = (rule, path) => new RegExp('^' + rule.replace(/\$$/, '\u0000').replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace('\u0000', '$')).test(path);
+let diff = 0; const pick = (a, n) => Array.from({ length: n }, () => a[crypto.randomInt(a.length)]).join('');
+for (let i = 0; i < 20000; i++) { const rule = '/' + pick(['a', 'b', '/', '*'], crypto.randomInt(6)) + (i % 3 ? '' : '$'), path = '/' + pick(['a', 'b', '/'], crypto.randomInt(8)); if (ref(rule, path) !== RM(rule, path)) diff++; }
+t('robots wildcard matching agrees with the reference on 20,000 cases', diff === 0);
+const t0 = Date.now(); RM('/' + '*a'.repeat(200) + 'b', '/' + 'a'.repeat(2000));
+t('a rule with 200 wildcards answers at once', Date.now() - t0 < 200);
+
+// ── Run Now is refused without the right session ──
+env.SOLAR_MARKET_FEEDS = JSON.stringify(SOURCES); web = goodWeb(); calls = [];
+const post = h => req('/api/solar-auto/run', { method: 'POST', headers: { ...base, 'Idempotency-Key': crypto.randomUUID(), 'X-Request-Time': String(Date.now()), ...h }, body: '{}' });
+t('Run Now: signed-out request refused', (await post({})).s === 401);
+t('Run Now: cross-origin request refused', (await post({ Cookie: cookie, Origin: 'https://evil.test' })).s === 403);
+env.SOLAR_VERIFIERS = JSON.stringify([{ ...account, role: 'solar_editor' }]);
+t('Run Now: editor role refused', (await post({ Cookie: cookie })).s === 403);
+env.SOLAR_VERIFIERS = JSON.stringify([account]);
+await auto('disable');
+t('Run Now: refused while automation is disabled', (await auto('run')).b.error === 'automation_disabled');
+t('none of the refused calls contacted a source', calls.length === 0);
 summary('solar collector');

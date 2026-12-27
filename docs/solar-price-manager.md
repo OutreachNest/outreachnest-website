@@ -78,6 +78,7 @@ No path removes the old row before the new one has been read back. "Both" is a v
 | `SOLAR_MARKET_FEEDS` Cloudflare secret | Not set |
 | Solar Market routes in the live Apps Script | Not installed: `docs/apps-script-install.md` |
 | Brand/Model edit condition | Not installed: same document |
+| Revision check on delete (recommended, not for automatic updates) | Not installed: same document, C |
 
 ## Production steps
 1. Review and merge the PR; the Worker deploys from `main`. Ask every open editor tab to reload before using Delete or saving over an item.

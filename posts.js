@@ -25,6 +25,28 @@ content:`<h3>Why Most Outreach Emails Fail Immediately</h3>
 <p>Subject: Re: [original subject]</p>
 <p>Hi [Name], following up on the article idea I sent last week — [one-sentence reminder of what you proposed]. I also came across [relevant piece of information, recent development, or related article] that would connect well with the angle I had in mind. Still happy to send the outline if useful. [Your name]</p>
 <p>Follow-ups that add something — a new piece of relevant context, a connection to recent news, an additional resource — perform meaningfully better than those that simply repeat the original message. You're giving the recipient a new reason to respond rather than a reminder that they haven't.</p>
+<h3>Template 4: When the Editor Asks for Topic Ideas</h3>
+<p>Subject: Re: [original subject]</p>
+<p>Hi [Name], thanks for getting back to me. Here are three ideas, each written for your readers: 1) [title], which answers [question they ask]; 2) [title], a practical walkthrough of [task]; 3) [title], a comparison of [two options]. Tell me which one fits and I will send an outline first. [Your name]</p>
+<h3>Template 5: Asking About Terms</h3>
+<p>Subject: Contribution guidelines for [Site Name]</p>
+<p>Hi [Name], I would like to contribute an article on [topic] to [Site Name]. Before I write, could you tell me your guidelines: preferred length, linking rules, whether contributions are paid or unpaid, and how paid placements are labelled? [Your name]</p>
+<p>Ask this early. Google's link spam policies expect paid links to be marked as sponsored, so a site that sells unmarked links is a risk to your own domain.</p>
+<h3>Subject Lines You Can Adapt</h3>
+<ul>
+<li>Article idea for [Site Name]: [specific topic]</li>
+<li>A gap in your [topic] coverage</li>
+<li>[Topic] guide for your readers?</li>
+<li>Follow-up: [proposed title]</li>
+</ul>
+<h3>Check Before You Press Send</h3>
+<ul>
+<li>You have read at least one recent article on the site.</li>
+<li>The proposed title is not already published there.</li>
+<li>The editor's name and the site name are correct.</li>
+<li>The email asks one clear question.</li>
+<li>You can deliver the article if they say yes today.</li>
+</ul>
 <h3>What to Avoid</h3>
 <p>Several patterns reliably kill response rates. Opening with "I hope this email finds you well" signals immediately that what follows is a template. Describing yourself or your company for more than one sentence before making a specific offer is another common failure — the recipient doesn't care about your background until they care about your offer. Asking "do you accept guest posts?" without proposing a specific topic forces the editor to do work before they've agreed to anything, and most won't bother.</p>
 <p>The underlying principle across all of these is the same: every sentence in a cold outreach email should either demonstrate that you understand their site or make it easier for them to say yes. Sentences that do neither should be cut.</p>
@@ -108,6 +130,19 @@ content:`<h2>Electrician B2B Lead Generation: Why This Niche Is Worth Targeting<
 <h3>The Offer That Converts</h3>
 <p>Electrical contractors respond to offers that connect directly to more jobs or more money. Abstract benefits like "improved brand awareness" or "stronger digital presence" do not land the same way as "appearing when someone in your area searches for an electrician" or "getting more Google reviews so you convert more of the referrals you're already getting."</p>
 <p>Lead generation services, local SEO, review management, and targeted advertising tied to specific service types (panel upgrades, EV charger installation, commercial maintenance contracts) all have clear revenue connection that makes the value conversation straightforward. The more specifically you can tie your service to a job type or revenue stream the contractor already cares about, the shorter the path from initial conversation to agreement.</p>
+<h3>Search Strings to Start Your List</h3>
+<ul>
+<li>"electrical contractor" [city]</li>
+<li>"commercial electrician" [city]</li>
+<li>"panel upgrade" OR "EV charger installation" [city]</li>
+<li>"licensed electrical contractor" [state or province] directory</li>
+</ul>
+<h3>A Simple Qualification Sheet</h3>
+<p>Record the same few facts for every company so you can sort the list before contacting anyone: company name, city, website, decision maker, main type of work (residential, commercial or industrial), date of the latest review or website update, and one observation you can mention in your first message. Drop any entry where you cannot confirm the business is still trading.</p>
+<h3>Example First Email</h3>
+<p>Subject: [Service] enquiries in [city]</p>
+<p>Hi [Name], I searched for "[service] [city]" and [what you observed about their listing or website]. I help electrical contractors with [one specific thing]. Would it help if I sent a short note on what I would change? If not, tell me and I will not follow up. [Your name, company, contact details]</p>
+<p>Check the email marketing rules that apply where the recipient is based, identify yourself honestly and honour every request to stop.</p>
 <h3>Follow-Up Cadence and Timing</h3>
 <p>Electrical contractors are busy in cycles. Commercial contractors tend to be busiest during active project phases and more receptive to new conversations during planning periods. Residential contractors are often busiest in spring and summer and more reflective in autumn and winter. Timing your outreach to match these patterns — reaching out in January about spring preparation, or in September about year-end review — demonstrates awareness of their business cycle and improves the relevance of your approach.</p>
 <p>A follow-up sequence of three to four contacts over three to four weeks is appropriate for this sector. More than that crosses into territory that damages the professional relationship you're trying to build. Less than that, and you're likely missing prospects who were genuinely interested but simply didn't respond to the first message.</p>
@@ -726,6 +761,19 @@ content:`<p>Cold outreach has a reputation problem, and it's earned. The inbox o
 <h2>Vet before you pitch</h2>
 <p>Once you have a list of candidates, run each one through a simple filter: DA 20+, DR 15+, spam score below 10%, at least some measurable organic traffic, no obvious PBN signals (huge link spikes in Ahrefs history, identical content patterns, hosting clusters). The free MozBar extension handles DA and spam score on any site you visit — you don't need a paid subscription to do basic vetting.</p>
 <p>Read three or four recent posts on the site. Do they have consistent quality? Does the editorial voice feel human? Are the outbound links to relevant, legitimate sources? That thirty seconds of reading tells you more than any metric score.</p>
+<h2>A quick vetting checklist</h2>
+<ul>
+<li>Recent solar articles, published by identifiable authors.</li>
+<li>An About page and working contact details.</li>
+<li>Topics stay close to energy, electrical or building work.</li>
+<li>Readers in the country your customers are in.</li>
+<li>Paid or sponsored posts are clearly labelled.</li>
+<li>Outgoing links make sense inside the articles.</li>
+</ul>
+<p>If a site fails two or more of these, skip it, whatever its metrics say. Keep a simple sheet with the site, editor, date contacted, topic offered and reply, so you never pitch the same person twice by mistake.</p>
+<h2>A short pitch example</h2>
+<p>Subject: Article idea: battery sizing mistakes homeowners make</p>
+<p>Hi [Name], I read your recent piece on [topic]. I could write a practical follow-up on how to size a home battery: what to measure, the common mistakes and a worked example. Would that suit your readers? [Your name]</p>
 <h2>Making the pitch</h2>
 <p>Solar editors get a lot of generic pitches. What cuts through: propose a specific angle they haven't covered recently (check their recent posts), keep the pitch to three or four sentences, and attach one or two samples of past work in the same space. Don't offer to "write about solar" — offer to write "a piece on what affects solar panel output in hot, humid climates, with data from recent studies." Specificity signals that you've done your homework, and editors respond to that.</p><div style="margin-top:2.5rem;padding:1.5rem;background:#f8f9fa;border-left:4px solid #2563eb;border-radius:4px"><h2 style="font-size:1rem;font-weight:700;margin:0 0 1rem;color:#1e293b">Related Articles</h2><ul style="margin:0;padding:0;list-style:none"><li style="margin-bottom:0.5rem"><a href="/blog/solar-niche-goldmine" style="color:#2563eb;text-decoration:none">Why the Solar Niche Is a Goldmine for Link Building</a></li><li style="margin-bottom:0.5rem"><a href="/blog/solar-guest-post-cost-2026" style="color:#2563eb;text-decoration:none">How Much Does a Solar Guest Post Actually Cost in 2026?</a></li><li style="margin-bottom:0.5rem"><a href="/blog/choosing-solar-installer-guide" style="color:#2563eb;text-decoration:none">How Homeowners Choose a Solar Installer (What Marketers Should Know)</a></li></ul></div>`
   },

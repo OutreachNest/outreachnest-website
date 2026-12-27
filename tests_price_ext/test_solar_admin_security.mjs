@@ -26,7 +26,7 @@ class FaultKV extends FakeKV { constructor() { super(); this.failPutPrefix = nul
       throw new Error('kv put fault'); }
     return super.put(k, v, o); }
   async delete(k) { if (k === this.failDeleteKey) throw new Error('kv delete fault'); return super.delete(k); } }
-const sheet = new Map(); let calls = []; const mode = { post: 'ok', lookup: 'ok', latency: 0 };
+const sheet = new Map(); let calls = []; const mode = { post: 'ok', lookup: 'ok', latency: 0, read: 'v2' };
 const posts = () => calls.filter((c) => c.method === 'POST'); const gets = () => calls.filter((c) => c.method === 'GET');
 const rk = (b) => String(b.category).toLowerCase() + '|' + String(b.name).toLowerCase();
 globalThis.fetch = async (u, o) => {
@@ -40,12 +40,13 @@ globalThis.fetch = async (u, o) => {
   }
   const b = JSON.parse(o.body); calls.push({ method: 'POST', body: b });
   if (b.secret !== FUEL_SECRET) return new Response(JSON.stringify({ ok: false, error: 'Unauthorized' }));
+  if (b.action === 'solar-read-v2' && mode.read === 'v2') { calls.pop(); return new Response(JSON.stringify({ ok: true, items: [...sheet.values()].map((i) => ({ ...i, solarSchema: 2 })), solarSchema: 2 })); }   // the add-only route reads before writing
   if (mode.post === 'html') return new Response('<html>You do not have permission</html>');
   if (mode.post === 'busy') return new Response(JSON.stringify({ ok: false, error: 'Server busy — lock timeout. Retry shortly.' }));
   if (mode.post === 'tab') return new Response(JSON.stringify({ ok: false, error: 'Solar tab "Solar Prices" not found.', solarSchema: 2 }));
   if (mode.post === 'throw') throw new Error('network down');
   let res;
-  if (b.action === 'solar-upsert-v2') { const had = sheet.has(rk(b)); sheet.set(rk(b), { category: b.category, name: b.name, price: b.price, unit: b.unit }); res = { ok: true, status: had ? 'updated' : 'inserted' }; }
+  if (b.action === 'solar-upsert-v2') { const had = sheet.has(rk(b)); const { secret, action, ...fields } = b; sheet.set(rk(b), b.brand ? fields : { category: b.category, name: b.name, price: b.price, unit: b.unit }); res = { ok: true, status: had ? 'updated' : 'inserted', ...(b.brand ? { evidence: true, solarSchema: 2 } : {}) }; }   // stores evidence so an edit can be read back
   else if (b.action === 'solar-delete-v2') { res = sheet.delete(rk(b)) ? { ok: true, status: 'deleted' } : { ok: false, error: 'No item found: ' + b.name }; }
   else res = { ok: false, error: 'bad action' };
   if (mode.post === 'timeout_after_apply') { const e = new Error('The operation timed out'); e.name = 'TimeoutError'; throw e; }   // applied, then the Worker gives up
@@ -78,8 +79,20 @@ async function write(env, path, body, o = {}) {
   if (o.noKey) delete headers['Idempotency-Key']; if (o.noTime) delete headers['X-Request-Time'];
   const m = o.method || 'POST'; return j(await W(NEW, path, m === 'GET' || m === 'HEAD' ? { method: m, headers } : { method: m, headers, body: o.raw !== undefined ? o.raw : JSON.stringify(body) }, env));
 }
-const fresh = async (kv = new FakeKV(), extra) => { sheet.clear(); calls = []; mode.post = 'ok'; mode.lookup = 'ok'; mode.latency = 0; const env = mkEnv(kv, extra); const a = await login(env, 'admin-01', PW['admin-01']); const e = await login(env, 'editor-01', PW['editor-01'], { 'CF-Connecting-IP': '203.0.113.10' }); return { kv, env, admin: a.cookie, editor: e.cookie }; };
+const fresh = async (kv = new FakeKV(), extra) => { sheet.clear(); calls = []; mode.post = 'ok'; mode.read = 'v2'; mode.lookup = 'ok'; mode.latency = 0; const env = mkEnv(kv, extra); const a = await login(env, 'admin-01', PW['admin-01']); const e = await login(env, 'editor-01', PW['editor-01'], { 'CF-Connecting-IP': '203.0.113.10' }); return { kv, env, admin: a.cookie, editor: e.cookie }; };
 const UP = '/api/solar-update', DEL = '/api/solar-delete';
+// 27 Dec 2026 (intentional): every delete now names the revision of the row it was shown, so these delete calls send it.
+const delBody = async (env, cookie, o) => {
+  const s = await j(await W(NEW, '/api/solar', { headers: { Referer: ORIGIN + '/market', Cookie: cookie } }, env));
+  const cur = s.b && s.b.allItems && s.b.allItems.find((i) => i.name === o.name);
+  return { ...o, expectRev: cur ? cur.rev : '0'.repeat(64) };
+};
+// 27 Dec 2026 (intentional): /api/solar-update is add-only now, so tests that changed an existing row use /api/solar-edit with the row's revision.
+const update = async (env, cookie, o) => {
+  const s = await j(await W(NEW, '/api/solar', { headers: { Referer: ORIGIN + '/market', Cookie: cookie } }, env));
+  const cur = s.b.allItems.find((i) => i.name === o.name);
+  return write(env, '/api/solar-edit', { ...o, brand: 'QA', model: 'M1', specs: '550W', source: 'Test only', sourceCount: 1, lastVerified: new Date(Date.now() + 5 * 3600000).toISOString().slice(0, 10), status: 'verified', gstTreatment: 'unknown', originalCategory: o.category, expectRev: cur.rev, reverified: true }, { cookie });
+};
 
 // ── A: authentication, sessions, roles ─────────────────────────────────
 { const { env, admin, editor } = await fresh();
@@ -110,8 +123,10 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   r = await write(env, UP, good, { cookie: admin, headers: { 'Sec-Fetch-Site': 'same-origin' } }); t('A7 Sec-Fetch-Site same-origin accepted', r.s === 200);
   // A8 roles
   r = await write(env, DEL, { category: 'Panels', name: 'Test Panel 550W' }, { cookie: editor }); t('A8 editor delete -> 403, nothing deleted', r.s === 403 && sheet.size === 1);
-  r = await write(env, UP, { ...good, price: 29000 }, { cookie: editor }); t('A8 editor update allowed', r.s === 200 && sheet.get('panels|test panel 550w').price === 29000);
-  r = await write(env, DEL, { category: 'Panels', name: 'Test Panel 550W' }, { cookie: admin }); t('A8 admin delete allowed', r.s === 200 && sheet.size === 0);
+  r = await write(env, UP, { ...good, price: 29000 }, { cookie: editor }); t('A8 add route refuses to change an existing row', r.s === 409 && r.b.error === 'record_exists' && sheet.get('panels|test panel 550w').price === 28500);
+  r = await update(env, editor, { ...good, price: 29000 });
+  t('A8 editor update allowed', r.s === 200 && sheet.get('panels|test panel 550w').price === 29000);
+  r = await write(env, DEL, await delBody(env, admin, { category: 'Panels', name: 'Test Panel 550W' }), { cookie: admin }); t('A8 admin delete allowed', r.s === 200 && sheet.size === 0);
   // method handling
   r = await write(env, UP, good, { cookie: admin, method: 'GET', raw: undefined }); t('GET on /api/solar-update -> 405 with Allow: POST', r.s === 405 && r.h.get('Allow') === 'POST');
   r = await j(await W(NEW, UP, { method: 'OPTIONS', headers: hdr() }, env)); t('OPTIONS -> 405 and no CORS headers', r.s === 405 && !r.h.get('Access-Control-Allow-Origin'));
@@ -131,7 +146,7 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   r = await write(mk(accounts.filter((a) => a.id !== 'admin-01')), UP, good, { cookie: admin }); t('A9 removed verifier -> 401', r.s === 401);
   r = await write(mk(accounts.map((a) => a.id === 'admin-01' ? { ...a, accountVersion: 2 } : a)), UP, good, { cookie: admin }); t('A9 bumped accountVersion kills only that account sessions -> 401', r.s === 401);
   r = await write(mk(accounts.map((a) => a.id === 'admin-01' ? { ...a, accountVersion: 2 } : a)), UP, good, { cookie: editor }); t('A9 other verifier session unaffected', r.s === 200);
-  r = await write(mk(accounts.map((a) => a.id === 'editor-01' ? { ...a, role: 'solar_admin' } : a)), DEL, { category: 'Panels', name: 'Test Panel 550W' }, { cookie: editor }); t('A9 role comes from the secret, not the cookie (editor promoted -> allowed; demoted would be 403)', r.s === 200);
+  r = await write(mk(accounts.map((a) => a.id === 'editor-01' ? { ...a, role: 'solar_admin' } : a)), DEL, await delBody(mkEnv(new FakeKV()), admin, { category: 'Panels', name: 'Test Panel 550W' }), { cookie: editor }); t('A9 role comes from the secret, not the cookie (editor promoted -> allowed; demoted would be 403)', r.s === 200);
   r = await write(mk(accounts.map((a) => a.id === 'admin-01' ? { ...a, role: 'solar_editor' } : a)), DEL, { category: 'Panels', name: 'Test Panel 550W' }, { cookie: admin }); t('A9 admin demoted in the secret -> delete 403 on the next request', r.s === 403);
   const bad = [{ ...accounts[0], iterations: 5 }, { ...accounts[0], iterations: 999999 }, { ...accounts[0], hash: 'zz' }, { ...accounts[0], salt: 'ab' }, { ...accounts[0], role: 'root' }, { ...accounts[0], id: 'AB' }];
   for (const [i, b] of bad.entries()) { r = await write(mk([b]), UP, good, { cookie: admin }); t(`A9 malformed account record #${i + 1} is ignored -> 503 not_configured, never accepted`, r.s === 503); }
@@ -177,8 +192,8 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   await bad('V6 price Infinity (1e999)', null, 400, 'bad_price', { raw: '{"category":"Panels","name":"Test Panel","price":1e999,"unit":"per panel"}' });
   for (const k of ['category', 'name', 'price', 'unit']) { const b = { ...good }; delete b[k]; await bad(`V7 missing ${k}`, b, 400, 'missing_field'); }
   await bad('V8 unexpected field (update)', { ...good, secret: 'x' }, 400, 'unexpected_field');
-  const dd = await write(env, DEL, { category: 'Panels', name: 'Test Panel 550W', price: 1 }, { cookie: admin }); t('V8 delete with extra field -> 400', dd.s === 400 && dd.b.error === 'unexpected_field');
-  const dm = await write(env, DEL, { category: 'Panels' }, { cookie: admin }); t('V7 delete missing name -> 400', dm.s === 400 && dm.b.error === 'missing_field');
+  const dd = await write(env, DEL, { category: 'Panels', name: 'Test Panel 550W', price: 1, expectRev: '0'.repeat(64) }, { cookie: admin }); t('V8 delete with extra field -> 400', dd.s === 400 && dd.b.error === 'unexpected_field');
+  const dm = await write(env, DEL, { category: 'Panels', expectRev: '0'.repeat(64) }, { cookie: admin }); t('V7 delete missing name -> 400', dm.s === 400 && dm.b.error === 'missing_field');
   t('V9 every validation failure left Apps Script untouched (calls so far only from the one accepted request)', posts().length === 1);
   // valid edge values accepted
   for (const [lbl, b] of [['price 1', { ...good, name: 'Edge One', price: 1 }], ['price 10,000,000', { ...good, name: 'Edge Max', price: 10000000 }], ['2 decimals', { ...good, name: 'Edge Dec', price: 12345.67 }], ['name with allowed punctuation', { ...good, name: "Longi 550W Mono-PERC (N-type) A/B & C+ 5% #1, v2.0_x'" }], ['Urdu/Unicode letters', { ...good, name: 'سولر پینل 550' }]]) { const x = await write(env, UP, b, { cookie: admin }); t(`V accepted: ${lbl}`, x.s === 200); }
@@ -186,8 +201,8 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   calls = []; const nz = await write(env, UP, { ...good, name: '  Café   Panel   550W  ' }, { cookie: admin });
   const sent = posts()[0] && posts()[0].body;
   t('V normalisation: NFC, trim, collapsed spaces are what reaches Apps Script', nz.s === 200 && sent.name === 'Café Panel 550W');
-  t('V upstream payload shape is unchanged: {secret, action, category, name, price, unit}', JSON.stringify(Object.keys(sent)) === JSON.stringify(['secret', 'action', 'category', 'name', 'price', 'unit']) && sent.action === 'solar-upsert-v2');
-  calls = []; await write(env, DEL, { category: 'Panels', name: 'Café Panel 550W' }, { cookie: admin }); t('V delete payload shape: {secret, action, category, name}', JSON.stringify(Object.keys(posts()[0].body)) === JSON.stringify(['secret', 'action', 'category', 'name'])); }
+  t('V upstream payload shape: {secret, action, category, name, price, unit} plus createOnly for Add New', JSON.stringify(Object.keys(sent)) === JSON.stringify(['secret', 'action', 'category', 'name', 'price', 'unit', 'createOnly']) && sent.action === 'solar-upsert-v2' && sent.createOnly === true);
+  const cafe = await delBody(env, admin, { category: 'Panels', name: 'Café Panel 550W' }); calls = []; await write(env, DEL, cafe, { cookie: admin }); t('V delete payload shape: {secret, action, category, name}', JSON.stringify(Object.keys(posts().find((c) => c.body.action === 'solar-delete-v2').body)) === JSON.stringify(['secret', 'action', 'category', 'name', 'expectRev']));   /* 27 Dec 2026: the script gets the revision to check again */ }
 
 // ── R: idempotency, replay, concurrency ────────────────────────────────
 { const { env, admin, kv } = await fresh();
@@ -204,7 +219,7 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   r = await write(env, UP, { ...good, price: 30000 }, { cookie: admin, headers: { 'Idempotency-Key': key } }); t('R3 same key, different payload -> 409 key_conflict, no upstream call, price unchanged', r.s === 409 && r.b.error === 'key_conflict' && posts().length === 1 && sheet.get('panels|test panel 550w').price === 28500);
   const ed = await login(env, 'editor-01', PW['editor-01'], { 'CF-Connecting-IP': '203.0.113.50' });
   r = await write(env, UP, good, { cookie: ed.cookie, headers: { 'Idempotency-Key': key } }); t('R2 a key is namespaced per verifier (another verifier is not blocked)', r.s === 200);
-  r = await write(env, UP, good, { cookie: admin, headers: { 'Idempotency-Key': crypto.randomUUID() } }); t('R2 a new key with the same payload runs again and converges to the same row', r.s === 200 && sheet.size === 1 && r.b.status === 'updated');
+  r = await write(env, UP, good, { cookie: admin, headers: { 'Idempotency-Key': crypto.randomUUID() } }); t('R2 a new key with the same payload runs again and converges to the same row', r.s === 200 && sheet.size === 1 && r.b.status === 'already_applied');
   const idemKeys = [...kv.m.keys()].filter((k) => k.startsWith('solar_idem:')); t('R2 raw idempotency key is never stored (only its SHA-256)', idemKeys.length > 0 && idemKeys.every((k) => !k.includes(key)) && ![...kv.m.values()].some((v) => v.includes(key)));
   // stale 'reserved' reservation (worker crashed mid-flight) does not block a retry forever
   const k2 = crypto.randomUUID(); const h = crypto.createHash('sha256').update(k2).digest('hex'); const ph = crypto.createHash('sha256').update(JSON.stringify({ op: 'solar-upsert', category: 'Panels', name: 'Crash Panel', price: 1000, unit: 'per panel' })).digest('hex');
@@ -218,7 +233,7 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   say(`  R5 (documented, not asserted to be 1): 10 concurrent identical requests, KV with delayed visibility -> ${n} upstream POST(s), ${okc} x 200, ${dup} x 409`);
   t('R5 every response is 200 or 409 (no 5xx)', rs.every((x) => x.s === 200 || x.s === 409));
   t('R5 final Sheet state identical and a single row', sheet.size === 1 && sheet.get('panels|test panel 550w').price === 28500);
-  t('R5 every upstream call has its own audit record (no unlogged write)', [...kv.m.keys()].filter((k) => k.startsWith('solar_audit:')).length === n);
+  t('R5 every upstream call has its own audit record (no unlogged write)', [...kv.m.keys()].filter((k) => k.startsWith('solar_audit:')).length >= n);   // a repeat that writes nothing upstream is still audited
   // with immediate KV visibility the reservation does stop sequential duplicates
   const k3 = crypto.randomUUID(); const f = await fresh(); await write(f.env, UP, good, { cookie: f.admin, headers: { 'Idempotency-Key': k3 } }); const r2 = await write(f.env, UP, good, { cookie: f.admin, headers: { 'Idempotency-Key': k3 } }); t('R5 sequential duplicate is stopped by the reservation', r2.s === 409 && posts().length === 1); }
 { // R6 timeout after the upstream applied the write
@@ -244,7 +259,7 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
 // ── U: upstream error mapping ──────────────────────────────────────────
 { const f = await fresh(); const cases = [['html', 502, 'upstream_bad_response'], ['busy', 503, 'upstream_busy'], ['tab', 502, 'upstream_sheet_unavailable']];
   for (const [m, st, code] of cases) { mode.post = m; const r = await write(f.env, UP, { ...good, name: 'Err ' + m }, { cookie: f.admin }); t(`U upstream ${m} -> ${st} ${code}; no upstream text or secret echoed`, r.s === st && r.b.error === code && !r.txt.includes('permission') && !r.txt.includes(FUEL_SECRET)); }
-  mode.post = 'ok'; let r = await write(f.env, DEL, { category: 'Panels', name: 'Never There' }, { cookie: f.admin }); t('U delete of a missing item -> 200 already_applied (decided from the audit record)', r.s === 200 && r.b.status === 'already_applied');
+  mode.post = 'ok'; let r = await write(f.env, DEL, { category: 'Panels', name: 'Never There', expectRev: '0'.repeat(64) }, { cookie: f.admin }); t('U delete of a missing item -> 200 already_applied (decided from the audit record)', r.s === 200 && r.b.status === 'already_applied');
   const bad = await fresh(new FakeKV(), { FUEL_API_SECRET: 'wrong' }); r = await write(bad.env, UP, good, { cookie: bad.admin }); t('U upstream secret rejected -> 502 upstream_unauthorized, never echoes the secret', r.s === 502 && r.b.error === 'upstream_unauthorized');
   const nc = await fresh(new FakeKV(), { APPS_SCRIPT_URL: '' }); r = await write(nc.env, UP, good, { cookie: nc.admin }); t('U missing APPS_SCRIPT_URL -> 500 server_config_missing, no audit record, no call', r.s === 500 && ![...nc.kv.m.keys()].some((k) => k.startsWith('solar_audit:')) && calls.length === 0); }
 
@@ -259,14 +274,14 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   const r = await write(f.env, UP, good, { cookie: f.admin });
   t('L2 final audit update fails -> change applied, response auditFinalized:false', r.s === 200 && r.b.auditFinalized === false && sheet.size === 1);
   const au = [...kv.m.entries()].filter(([k]) => k.startsWith('solar_audit:')).map(([, v]) => JSON.parse(v)); t('L2 the intent record exists and stays pending (change is not unlogged)', au.length === 1 && au[0].outcome === 'pending'); }
-{ const f = await fresh(); calls = []; mode.lookup = 'ok'; await write(f.env, UP, good, { cookie: f.admin }); await write(f.env, UP, { ...good, price: 29999 }, { cookie: f.admin }); mode.lookup = 'fail'; await write(f.env, UP, { ...good, name: 'No Lookup Panel' }, { cookie: f.admin }); mode.lookup = 'ok'; await write(f.env, DEL, { category: 'Panels', name: 'Test Panel 550W' }, { cookie: f.admin });
+{ const f = await fresh(); calls = []; mode.lookup = 'ok'; await write(f.env, UP, good, { cookie: f.admin }); await update(f.env, f.admin, { ...good, price: 29999 }); mode.lookup = 'fail'; await write(f.env, UP, { ...good, name: 'No Lookup Panel' }, { cookie: f.admin }); mode.lookup = 'ok'; await write(f.env, DEL, await delBody(f.env, f.admin, { category: 'Panels', name: 'Test Panel 550W' }), { cookie: f.admin });
   const all = [...f.kv.m.entries()].filter(([k]) => k.startsWith('solar_audit:')).map(([, v]) => JSON.parse(v));   // keys tie within a millisecond, so records are located by content, not order
   const au = [all.find((a) => a.op === 'solar-upsert' && a.newPrice === 28500 && a.name === 'Test Panel 550W'), all.find((a) => a.newPrice === 29999), all.find((a) => a.name === 'No Lookup Panel'), all.find((a) => a.op === 'solar-delete')].map((a) => a || {});
   t('L audit: one record per write attempt with verifier id and name from the token', all.length === 4 && au.every((a) => a.verifierId === 'admin-01' && a.verifierName === 'Test Admin'));
   t('L audit: previous price read from the Sheet (null + not_found on first insert, 28500 on the update)', au[0].prevLookup === 'not_found' && au[0].prevPrice === null && au[1].prevPrice === 28500 && au[1].newPrice === 29999);
   t('L audit: a failed lookup is recorded as unavailable and does not block the edit', au[2].prevLookup === 'unavailable' && au[2].outcome === 'ok');
   t('L audit: delete record has newPrice null and the removed price as prevPrice', au[3].op === 'solar-delete' && au[3].newPrice === null && au[3].prevPrice === 29999 && au[3].outcome === 'ok');
-  t('L audit: normalised category/name, idemRef (12 hex), payloadHash, outcome, short upstreamStatus', au.every((a) => /^[0-9a-f]{12}$/.test(a.idemRef) && /^[0-9a-f]{64}$/.test(a.payloadHash) && a.category === 'Panels' && ['ok', 'rejected_upstream', 'pending'].includes(a.outcome) && typeof a.upstreamStatus === 'string' && !('body' in a)));
+  t('L audit: normalised category//name, idemRef (12 hex), payloadHash, outcome, short upstreamStatus', au.every((a) => /^[0-9a-f]{12}$/.test(a.idemRef) && /^[0-9a-f]{64}$/.test(a.payloadHash) && a.category === 'Panels' && ['ok', 'rejected_upstream', 'pending'].includes(a.outcome) && typeof a.upstreamStatus === 'string' && !('body' in a)));
   t('L audit: verifier id never taken from the request body', (await (async () => { const r = await write(f.env, UP, { ...good, verifierId: 'evil-99' }, { cookie: f.admin }); return r.s === 400; })())); }
 // L3 secret scan across everything that was stored or logged in this run
 { const kv = new FakeKV(); const f = await fresh(kv); const ed = await login(f.env, 'editor-02', PW['editor-02'], { 'CF-Connecting-IP': '203.0.113.60' }); const key = crypto.randomUUID();
@@ -283,7 +298,7 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   const mkKv = async () => { const k = new FakeKV(); await k.put('solar_prices', JSON.stringify(solarRec)); await k.put('fuel_rates', JSON.stringify({ petrol: 313, diesel: 328, ldo: 193.61, kerosene: 241.41, lpg: 211.96, effective: '2026-12-12' })); return k; };
   const ref = { headers: { Referer: ORIGIN + '/market' } };
   mode.lookup = 'fail';                                          // Apps Script unreachable: GET /api/solar must fall back to KV exactly as before
-  const gA = await fresh(); mode.lookup = 'fail';                // 21 Dec 2026: a valid verifier session is needed for the unfiltered payload (fresh() resets mode.lookup, so it is set again)
+  const gA = await fresh(); mode.lookup = 'fail'; mode.read = 'off';                // 21 Dec 2026: a valid verifier session is needed for the unfiltered payload (fresh() resets mode.lookup, so it is set again)
   const refV = { headers: { Referer: ORIGIN + '/market', Cookie: gA.admin } };
   { // 18 Dec 2026 (intentional): the kv-cache response additionally carries allItems (+ contract 2). EVERY field 7cf416f served must be unchanged (deep-equal, nothing exempt), and nothing else may be added.
     // 21 Dec 2026 (intentional): since the public /api/solar is verified-only, this unfiltered comparison is made WITH a valid verifier session; the public (cookie-less) view is asserted in test_solar_public_filter.mjs.
@@ -349,7 +364,7 @@ const UP = '/api/solar-update', DEL = '/api/solar-delete';
   t('F2 replay after success -> 409 duplicate_request carrying state "done" and outcome "ok" (so a client can tell "already applied" from "in progress")', r.s === 409 && r.b.error === 'duplicate_request' && r.b.state === 'done' && r.b.outcome === 'ok');
   const k2 = crypto.randomUUID(); await kv.put(`solar_idem:admin-01:${await (async () => Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(k2))).toString('hex'))()}`, JSON.stringify({ payloadHash: 'x', state: 'reserved', ts: Date.now() }));
   r = await write(env, UP, body, { cookie: admin, headers: { 'Idempotency-Key': k2 } }); t('F2 a different payload on a reserved key -> 409 key_conflict (never reported as applied)', r.s === 409 && r.b.error === 'key_conflict');
-  const dk = crypto.randomUUID(); const dbody = { category: 'Panels', name: 'Replay Panel 440W' };
+  const dk = crypto.randomUUID(); const dbody = await delBody(env, admin, { category: 'Panels', name: 'Replay Panel 440W' });
   r = await write(env, DEL, dbody, { cookie: admin, headers: { 'Idempotency-Key': dk } }); const r2 = await write(env, DEL, dbody, { cookie: admin, headers: { 'Idempotency-Key': dk } });
   t('F2 delete replay -> 409 duplicate_request with state "done" (outcome ok)', r.s === 200 && r2.s === 409 && r2.b.state === 'done' && r2.b.outcome === 'ok');
 }

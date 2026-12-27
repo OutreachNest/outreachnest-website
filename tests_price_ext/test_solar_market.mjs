@@ -23,7 +23,8 @@ globalThis.fetch = async (u, o) => { u = String(u);
   return new Response('', { status: 503 }); };
 let puts = []; const kv = { m: new Map(), async get(k, type) { const v = this.m.get(k) ?? null; return type === 'json' && v ? JSON.parse(v) : v; }, async put(k, v) { puts.push(k); this.m.set(k, v); }, async delete() {}, async list() { return { keys: [] }; } };
 const A = 'https://feed-a.test/p.json', B = 'https://feed-b.test/p.json';
-const env = { LICENSE_KV: kv, APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SESSION_SECRET: 's', ADMIN_PASS: 'x', ASSETS: { fetch: async () => new Response('a') } };
+kv.m.set('solar_auto_enabled', 'on');   // collection is off until an administrator enables it
+const env = { SOLAR_MARKET_PUBLIC: 'yes', LICENSE_KV: kv, APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SESSION_SECRET: 's', ADMIN_PASS: 'x', ASSETS: { fetch: async () => new Response('a') } };
 let now = Date.parse('2026-12-20T01:00:00Z'); const RealNow = Date.now; Date.now = () => now; const log = console.log; console.error = console.warn = () => {};
 const cron = async () => { const p = []; console.log = () => {}; await W.scheduled({}, env, { waitUntil: x => p.push(x) }); await Promise.allSettled(p); console.log = log; };
 const smPuts = () => puts.filter(k => k.startsWith('solar_market')).length;
@@ -63,4 +64,13 @@ let h = await render({ ok: true, items: [] }); t('page: nothing to show -> secti
 h = await render(d); t('page: title, range, source link, real date, no Verified/Unverified wording', h.includes('Solar Market Price Range') && h.includes('Rs 46') && h.includes('https://feed-b.test') && h.includes('Last updated') && !/verified/i.test(h));
 h = await render({ ok: true, items: [{ category: 'panel', model: '<img src=x>', spec: '', unit: 'PKR/W', city: '', min: 1, max: 1, updated: '2026-12-01', sources: [{ name: 'x', url: 'javascript:alert(1)' }] }] });
 t('page: text is escaped and non-https links are dropped', !h.includes('<img') && !h.includes('javascript:'));
+// A feed address can carry an access key; it must not reach the Sheet, the KV copy or any response.
+{
+  const K = 'https://feed-k.test/v1/TOKEN123/p.json?apikey=SECRET456';
+  kv.m.delete('solar_market'); kv.m.delete('solar_market_status'); delete sheets['Solar Market'];
+  env.SOLAR_MARKET_FEEDS = JSON.stringify([{ name: 'Keyed', url: K, permission: 'test' }]); feeds = { [K]: feed(new Date(now).toISOString().slice(0, 10), [item(41)]) };
+  await cron(); const out = await api(); const everywhere = JSON.stringify([out, [...kv.m.values()], sheets['Solar Market'] && sheets['Solar Market'].rows]);
+  t('keyed feed URL: rows are collected and published with the site address only', out.items.length === 1 && out.items[0].sources[0].url === 'https://feed-k.test/');
+  t('keyed feed URL: no key or path token in the Sheet, KV or response', !/TOKEN123|SECRET456/.test(everywhere));
+}
 Date.now = RealNow; summary('solar market');

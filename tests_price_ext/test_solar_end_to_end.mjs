@@ -26,7 +26,7 @@ function script(mode) {
   const sheet = new Sheet([HEAD.slice(), ...LEGACY.map((r) => r.slice())]);
   const c = { console, Date, Math, JSON, parseFloat, parseInt, isNaN, isFinite, String, Number, Object, Array, RegExp, Error,
     SpreadsheetApp: { openById: () => ({ getSpreadsheetTimeZone: () => 'Asia/Karachi', getSheetByName: (n) => (n === 'Solar Prices' ? sheet : null) }), flush() {} },
-    Utilities: { formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
+    Utilities: { DigestAlgorithm: { SHA_256: 'sha256' }, computeDigest: (a, v) => [...crypto.createHash(a).update(v, 'utf8').digest()].map((b) => (b > 127 ? b - 256 : b)), formatDate: (d) => d.toISOString().slice(0, 10), Charset: {}, base64Encode: (b) => Buffer.from(b).toString('base64'), computeHmacSha256Signature: (v, k) => [...crypto.createHmac('sha256', k).update(v).digest()] },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (s) => ({ setMimeType() { return this; }, getContent: () => s }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, tryLock: () => true, releaseLock() {} }) },
     PropertiesService: (() => { const mem = { FUEL_API_SECRET: FUEL_SECRET, SOLAR_SIGNING_SECRET: 'TEST_SIGNING_'.repeat(3) }; return { getScriptProperties: () => ({ getProperty: (k) => mem[k] ?? null, setProperty: (k, v) => { mem[k] = v; }, deleteProperty: (k) => { delete mem[k]; }, getProperties: () => ({ ...mem }) }) }; })(), Logger: { log() {} } };
@@ -50,7 +50,7 @@ globalThis.fetch = async (u, o) => {
 const PW = 'pw-' + crypto.randomBytes(9).toString('hex'), salt = crypto.randomBytes(16);
 const account = { id: 'editor-01', name: 'Test Editor', role: 'solar_admin', status: 'active', accountVersion: 1, salt: salt.toString('hex'), iterations: 10000, hash: crypto.pbkdf2Sync(PW, salt, 10000, 32, 'sha256').toString('hex') };
 const kv = new FakeKV(), ORIGIN = 'https://getoutreachnest.com';
-const env = { LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), SESSION_SECRET: 'TEST_NOT_REAL_' + crypto.randomBytes(24).toString('hex'), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: FUEL_SECRET, SOLAR_VERIFIERS: JSON.stringify([account]), ASSETS: { fetch: async () => new Response('asset') } };
+const env = { LICENSE_KV: kv, SOLAR_SHOW_TEST_RECORDS: 'yes', /* these fixtures are named ZZ-TEST, which the public board now hides */ SV_LIMITER: LIM.forKv(kv), SESSION_SECRET: 'TEST_NOT_REAL_' + crypto.randomBytes(24).toString('hex'), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: FUEL_SECRET, SOLAR_VERIFIERS: JSON.stringify([account]), ASSETS: { fetch: async () => new Response('asset') } };
 const req = async (path, init = {}) => { const r = await W.default.fetch(new Request(ORIGIN + path, init), env, { waitUntil() {} }); return { s: r.status, b: await r.json(), h: r.headers }; };
 const base = { Origin: ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' };
 const li = await req('/api/verifier-login', { method: 'POST', headers: base, body: JSON.stringify({ id: 'editor-01', password: PW }) });
@@ -62,6 +62,10 @@ const priv = async () => (await req('/api/solar', { headers: { Referer: ORIGIN +
 const day = (off) => new Date(Date.now() + 5 * 3600000 - off * 86400000).toISOString().slice(0, 10);
 const legacy = { category: 'Panels', name: 'ZZ-TEST Panel', price: 100, unit: 'per panel' };
 const full = { ...legacy, brand: 'ZZ', model: 'T1', specs: '1W', source: 'Test quotation (not real)', sourceCount: 1, lastVerified: day(0), status: 'verified', gstTreatment: 'unknown' };
+// 27 Dec 2026 (intentional): /api/solar-update is add-only now, so tests that changed an existing row use /api/solar-edit with the row's revision.
+// Revision of the last matching ZZ-TEST row as a signed-in verifier sees it.
+const delRev = async () => { await kv.delete('solar_prices'); const hit = (await priv()).allItems.filter((i) => /^zz-test/i.test(i.name.trim())).pop(); return hit ? hit.rev : '0'.repeat(64); };
+const update = async (o) => write('/api/solar-edit', { ...o, originalCategory: o.category, expectRev: (await priv()).allItems.find((i) => i.name === o.name).rev, reverified: true });
 const snap = () => JSON.stringify(GS.sheet.rows.filter((r) => LEGACY.some((l) => l[1] === r[1])).map((r) => r.slice(0, 5)));
 const before = snap();
 
@@ -94,14 +98,16 @@ const row = () => GS.sheet.rows[1];
 const frozen = () => JSON.stringify(GS.sheet.rows);
 let keep = frozen();
 r = await write('/api/solar-update', { ...legacy, price: 999 });
-t('four-field write onto a verified row is refused (409), sheet untouched', r.s === 409 && r.b.error === 'upstream_evidence_required' && frozen() === keep);
+t('four-field write onto a verified row is refused (409), sheet untouched', r.s === 409 && r.b.error === 'record_exists' && frozen() === keep);
 t('...and the old verified price stays public', (await pub()).allItems[0]?.price === 100);
 r = await write('/api/solar-update', { ...full, price: 999, source: '' });
 t('partial evidence is rejected before the script is called', r.s === 400 && frozen() === keep);
 r = await write('/api/solar-update', { ...full, price: 101 });
+t('a complete record sent to the add route cannot change the row either', r.s === 409 && r.b.error === 'record_exists' && frozen() === keep);
+r = await update({ ...full, price: 101 });
 t('complete update is accepted and re-verified', r.s === 200 && r.b.verified === true && (await pub()).allItems[0].price === 101);
 r = await write('/api/solar-update', { ...full, price: 5, model: 'T9' });
-t('same name with a different model -> identity_conflict, nothing written', r.s === 409 && r.b.error === 'upstream_identity_conflict' && row()[2] === 101);
+t('same name with a different model -> refused, nothing written', r.s === 409 && r.b.error === 'record_exists' && row()[2] === 101);
 
 // ---- manual Sheet edits
 for (const [col, label, val] of [[2, 'price', 777], [8, 'source', 'typed by hand'], [10, 'verification date', day(1)], [1, 'name', 'Renamed'], [14, 'signature', 'forged']]) {
@@ -113,7 +119,7 @@ for (const [col, label, val] of [[2, 'price', 777], [8, 'source', 'typed by hand
 await kv.delete('solar_prices');
 t('restoring the cells restores verification', (await pub()).allItems.length === 1);
 row()[2] = 777;
-r = await write('/api/solar-update', { ...full, price: 102 });
+r = await update({ ...full, price: 102 });
 t('a full re-verification repairs a modified row', r.s === 200 && (await pub()).allItems[0].price === 102);
 t('the signature never leaves the script (public or verifier)', !JSON.stringify([await pub(), await priv()]).includes(row()[14]));
 
@@ -146,21 +152,22 @@ for (const kind of ['throw-half', 'drop-cell']) {
 // ---- duplicates and delete safety
 GS.sheet.rows.push(row().slice()); keep = frozen(); await kv.delete('solar_prices');
 r = await write('/api/solar-update', { ...full, price: 600 });
-t('duplicate category/name: update refused, nothing changed', r.s === 409 && r.b.error === 'upstream_duplicate_record' && frozen() === keep);
-r = await write('/api/solar-delete', { category: 'Panels', name: '  zz-test   PANEL ' });
+t('duplicate category/name: update refused, nothing changed', r.s === 409 && r.b.error === 'duplicate_record' && frozen() === keep);
+// 27 Dec 2026 (intentional): every delete now names the revision of the row it was shown, so these delete calls send it.
+r = await write('/api/solar-delete', { category: 'Panels', name: '  zz-test   PANEL ', expectRev: await delRev() });
 t('duplicate category/name: delete refused, no row removed', r.s === 409 && frozen() === keep);
 GS.sheet.rows.pop();
-r = await write('/api/solar-delete', { category: 'Panels', name: 'ZZ-TEST Panel' });
+r = await write('/api/solar-delete', { category: 'Panels', name: 'ZZ-TEST Panel', expectRev: await delRev() });
 t('delete removes exactly the test row', r.s === 200 && GS.sheet.rows.length === rowsBefore && snap() === before);
 r = await write('/api/solar-update', { ...legacy, name: 'ZZ-TEST Legacy' });
 t('four-field write on a row without evidence still works and stays unpublished', r.s === 200 && r.b.verified === false && (await pub()).allItems.length === 0);
-r = await write('/api/solar-delete', { category: 'Panels', name: 'ZZ-TEST Legacy' });
+r = await write('/api/solar-delete', { category: 'Panels', name: 'ZZ-TEST Legacy', expectRev: await delRev() });
 t('legacy rows A-E unchanged after the whole run', r.s === 200 && snap() === before);
 
 // ---- new Worker + script without the patch (or without the routing line): nothing may be written
 for (const mode of ['old', 'no-route']) {
   GS = script(mode); await kv.delete('solar_prices'); keep = frozen();
-  for (const [label, path, body] of [['evidence write', '/api/solar-update', full], ['four-field write', '/api/solar-update', { ...legacy, name: LEGACY[0][1], price: 1 }], ['delete', '/api/solar-delete', { category: 'Panels', name: LEGACY[0][1] }]]) {
+  for (const [label, path, body] of [['evidence write', '/api/solar-update', full], ['four-field write', '/api/solar-update', { ...legacy, name: LEGACY[0][1], price: 1 }], ['delete', '/api/solar-delete', { category: 'Panels', name: LEGACY[0][1], expectRev: '0'.repeat(64) }]]) {
     r = await write(path, body);
     t(mode + ' script, ' + label + ' -> upstream_script_outdated, sheet unchanged', r.s === 502 && r.b.error === 'upstream_script_outdated' && frozen() === keep);
   }

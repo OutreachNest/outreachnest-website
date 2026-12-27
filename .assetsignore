@@ -17,3 +17,4 @@ tests_price_ext
 .assetsignore
 make_verifier_record.mjs
 phase1b
+docs

@@ -1,5 +1,5 @@
 /**
- * OutreachNest Apps Script v40 (revision 11) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
+ * OutreachNest Apps Script v40 (revision 13) — SOLAR SECTION ONLY (patch for the project "OutreachNest Fuel Rates").
  * NOT DEPLOYED. Keep the current deployment version as rollback (deploy this as a NEW version of the SAME deployment).
  *
  * Owner steps in the live project (do NOT paste the repository Code.gs over it):
@@ -258,7 +258,25 @@ function handleSolarWrite_(body) {
     if (needsCleanup && !cleanup) return solarReply_({ ok: false, error: 'modified_row: this row is ' + state + '; only a cleanup delete removes it.' });
     if (!needsCleanup && cleanup) return solarReply_({ ok: false, error: 'cleanup_not_needed: this row is ' + state + '; use the normal delete.' });
     if (state !== 'legacy' && body.action !== 'solar-delete-v2') return solarReply_({ ok: false, error: 'legacy_action: this row is ' + state + '; delete it after the new Worker is deployed.' });
-    return solarDeleteRow_(sheet, old.sheetRow, cat, name, key);
+    // expectRev: the revision the editor was shown. A caller that sends none (the production-main Worker) keeps the earlier behaviour.
+    if (body.expectRev === undefined) return solarDeleteRow_(sheet, old.sheetRow, cat, name, key, null);
+    var changed = 'stale_record: the row changed after it was listed; nothing was deleted.';
+    var kept = solarKeptCells_(sheet, old, key, body.expectRev, ncol);
+    if (!kept) return solarReply_({ ok: false, error: changed });
+    return solarDeleteRow_(sheet, old.sheetRow, cat, name, key, kept);
+  }
+
+  // Category move: the SAME row gets the new category in one write, so there is never a moment with two rows or none.
+  var from = null;
+  if (body.moveFrom !== undefined && body.moveFrom !== null) {
+    var fromKey = solarKey_(validSolarCategory_(body.moveFrom), name);
+    if (body.brand === undefined || body.brand === null || fromKey === key || body.expectRev === undefined) return solarReply_({ ok: false, error: 'invalid_move: a move needs a full record, another category and the revision that was shown.' });
+    if (old) return solarReply_({ ok: false, error: 'record_exists: the target category already has this name; nothing was written.' });
+    var source = rows.filter(function (r) { return solarKey_(r.category, r.name) === fromKey; });
+    if (source.length > 1) return solarReply_({ ok: false, error: 'duplicate_record: ' + source.length + ' rows match the record to move.' });
+    if (!source.length) return solarReply_({ ok: false, error: 'stale_record: the record to move is no longer there; nothing was written.' });
+    old = source[0]; from = fromKey;
+    state = solarRowState_(sheet.getRange(old.sheetRow, 1, 1, ncol).getValues()[0]);
   }
 
   var price = validSolarPrice_(body.price);
@@ -281,22 +299,61 @@ function handleSolarWrite_(body) {
   if (!old && [cat, name, unit].some(function (s) { return /^[=+\-@]/.test(s) || /[\u0000-\u001f]/.test(s); })) throw new Error('Invalid text in category, name or unit.');
   if (old) {
     if (!full && state !== 'legacy') return solarReply_({ ok: false, error: 'evidence_required: this row is ' + state + '; a four-field write is not allowed.' });
-    if (full && state === 'incomplete') return solarReply_({ ok: false, error: 'unexpected_row_data: row ' + old.sheetRow + ' has data in F-O that was never verified. Check it in the Sheet.' });
-    if ((old.brand || old.model) && solarKey_(old.brand, old.model) !== solarKey_(values[5], values[6]))
+    if (full && state === 'incomplete' && !from) return solarReply_({ ok: false, error: 'unexpected_row_data: row ' + old.sheetRow + ' has data in F-O that was never verified. Check it in the Sheet.' });
+    // identityChange: sent only by the editor's Edit action, after the Worker has checked the loaded row and the re-verification tick.
+    if (body.identityChange !== true && (old.brand || old.model) && solarKey_(old.brand, old.model) !== solarKey_(values[5], values[6]))
       return solarReply_({ ok: false, error: 'identity_conflict: same name but different brand/model.' });
   }
-  return full ? solarHeldWrite_(sheet, old ? old.sheetRow : null, values, key) : solarWriteRow_(sheet, old ? old.sheetRow : null, values, full).reply;
+  // createOnly (Add New) and expectRev (Edit): checked here, under the lock. A caller that sends neither keeps the earlier behaviour.
+  if (body.createOnly === true && old) return solarReply_({ ok: false, error: 'record_exists: a row of this name is already there; nothing was written.' });
+  var expect = null;
+  if (body.expectRev !== undefined) {
+    var cellsNow = old ? solarKeptCells_(sheet, old, from || key, body.expectRev, ncol) : null;
+    if (!cellsNow) return solarReply_({ ok: false, error: 'stale_record: the row changed after it was listed; nothing was written.' });
+    expect = { cells: cellsNow, wasKey: from || key, moved: !!from };
+  }
+  if (!full) return solarWriteRow_(sheet, old ? old.sheetRow : null, values, full, expect).reply;
+  if (!from) return solarHeldWrite_(sheet, old ? old.sheetRow : null, values, key, expect);
+  return solarMoveWrite_(sheet, old.sheetRow, values, key, from, expect);
+}
+
+// The cells of the row, only if it is still the revision that was shown: checked, kept, and checked again. null otherwise.
+function solarKeptCells_(sheet, old, key, rev, ncol) {
+  var shown = function () {
+    var hit = readSolarRowsFull_(sheet).filter(function (r) { return solarKey_(r.category, r.name) === key; });
+    return hit.length === 1 && hit[0].sheetRow === old.sheetRow && solarRev_(hit[0]) === rev;
+  };
+  if (solarRev_(old) !== rev) return null;
+  var kept = sheet.getRange(old.sheetRow, 1, 1, ncol).getValues()[0];
+  return shown() ? kept : null;
+}
+
+// Moving a record: the old category's safety record is removed first (fail closed) and put back if nothing was saved.
+function solarMoveWrite_(sheet, sheetRow, values, key, fromKey, expect) {
+  var registered = null;
+  try { registered = solarProps_().getProperty(solarRecKey_(fromKey)); }
+  catch (e) { return solarReply_({ ok: false, error: 'record_not_removed: the safety record could not be read; nothing was written.' }); }
+  if (!solarUnregister_(fromKey)) return solarReply_({ ok: false, error: 'record_not_removed: the safety record could not be cleared; nothing was written.' });
+  var info = {};
+  var reply = solarHeldWrite_(sheet, sheetRow, values, key, expect, info);
+  if (info.state === 'saved') solarRelease_(fromKey);
+  else if (registered && (info.state === undefined || info.state === 'restored')) {
+    try { solarProps_().setProperty(solarRecKey_(fromKey), registered); }
+    catch (e) { return solarReply_({ ok: false, error: 'record_not_registered: the record was not moved, and its safety record could not be put back, so it is not public. Save the record again.' }); }
+  }
+  return reply;
 }
 
 // A full write under a hold marker, which survives a failed restore or a killed execution.
-function solarHeldWrite_(sheet, oldRow, values, key) {
+function solarHeldWrite_(sheet, oldRow, values, key, expect, info) {
   var wasHeld = false;
   try {
     var p = solarProps_();
     wasHeld = p.getProperty(solarHoldKey_(key)) !== null;
     p.setProperty(solarHoldKey_(key), new Date().toISOString());
   } catch (e) { return solarReply_({ ok: false, error: 'hold_unavailable: the safety marker could not be recorded; nothing was written.' }); }
-  var out = solarWriteRow_(sheet, oldRow, values, true);
+  var out = solarWriteRow_(sheet, oldRow, values, true, expect);
+  if (info) info.state = out.state;
   if (out.state === 'saved') {
     try { solarProps_().setProperty(solarRecKey_(key), values[14]); }
     catch (e) { return solarReply_({ ok: false, error: 'record_not_registered: saved, but not public yet. Save the record again.' }); }   // hold stays
@@ -316,14 +373,17 @@ function solarRowIsBlank_(sheet, row) {
 }
 
 // Write one row, read it back, and on any failure put the previous state back. Each failure point has its own error code.
-function solarWriteRow_(sheet, oldRow, values, full) {
+function solarWriteRow_(sheet, oldRow, values, full, expect) {
   var width = values.length, sheetRow = oldRow || 2, before = null, lastBefore = sheet.getLastRow();
 
   if (oldRow) {                       // snapshot first; if this fails nothing has been changed
     var src = sheet.getRange(sheetRow, 1, 1, width);
     before = { values: src.getValues(), formulas: src.getFormulas(), formats: src.getNumberFormats() };
-    if (solarKey_(before.values[0][0], before.values[0][1]) !== solarKey_(values[0], values[1]))   // rows moved by hand since they were listed
+    if (solarKey_(before.values[0][0], before.values[0][1]) !== (expect ? expect.wasKey : solarKey_(values[0], values[1])))   // rows moved by hand since they were listed
       return { state: 'restored', reply: solarReply_({ ok: false, error: 'row_moved: the Sheet changed while saving; nothing was written.', sheetState: 'restored' }) };
+    // The snapshot that a restore would put back must be the revision that was shown.
+    if (expect && !before.values[0].every(function (v, i) { return solarSameValue_(v, expect.cells[i]); }))
+      return { state: 'restored', reply: solarReply_({ ok: false, error: 'stale_record: the row changed while saving; nothing was written.', sheetState: 'restored' }) };
   } else {
     try { sheet.insertRowBefore(2); SpreadsheetApp.flush(); }
     catch (e) {
@@ -336,16 +396,25 @@ function solarWriteRow_(sheet, oldRow, values, full) {
     }
   }
 
-  var cause = '', original = '', saved = null;
+  var cause = '', original = '', saved = null, edited = false;
+  var wasKey = expect ? expect.wasKey : null;
   try {
     var range = sheet.getRange(sheetRow, 1, 1, width);
     // Each Sheet call is separate and hand edits are not locked out: check the row before the first change to it (formats)...
-    if (!solarOwnsRow_(sheet, sheetRow, values, !!oldRow)) throw new Error('row_moved: the Sheet changed before the write.');
+    if (!solarOwnsRow_(sheet, sheetRow, values, !!oldRow, wasKey)) throw new Error('row_moved: the Sheet changed before the write.');
     if (full) {   // text columns stay text, so Sheets cannot turn a date or a spec such as 1/2 into something else
       [2, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15].forEach(function (c) { sheet.getRange(sheetRow, c).setNumberFormat('@'); });
     }
     // ...and again immediately before the values are written.
-    if (!solarOwnsRow_(sheet, sheetRow, values, !!oldRow)) throw new Error('row_moved: the Sheet changed before the write.');
+    if (!solarOwnsRow_(sheet, sheetRow, values, !!oldRow, wasKey)) throw new Error('row_moved: the Sheet changed before the write.');
+    if (expect) {   // last look for a hand edit; dates (E, K) are left out because the text format above may change how they read
+      var latest = range.getValues()[0];
+      edited = [0, 1, 2, 3, 5, 6, 7, 8, 9, 11, 12, 13, 14].some(function (i) { return i < latest.length && solarCell_(latest[i]) !== solarCell_(expect.cells[i]); });
+    }
+    if (edited) {   // somebody else's cells: write nothing and put nothing "back"; only the formats return
+      try { sheet.getRange(sheetRow, 1, 1, width).setNumberFormats(before.formats); } catch (e3) {}
+      return { state: 'restored', reply: solarReply_({ ok: false, error: 'stale_record: the row changed while saving; nothing was written.', sheetState: 'restored' }) };
+    }
     range.setValues([values]);        // one call for price and evidence
     SpreadsheetApp.flush();
   } catch (e) { cause = 'write_failed'; original = String(e.message); }
@@ -364,11 +433,11 @@ function solarWriteRow_(sheet, oldRow, values, full) {
   }
 
   if (!cause) {
-    return { state: 'saved', reply: solarReply_({ ok: true, action: oldRow ? 'solar-updated' : 'solar-inserted', sheetRow: sheetRow, evidence: full,
+    return { state: 'saved', reply: solarReply_({ ok: true, action: oldRow ? 'solar-updated' : 'solar-inserted', sheetRow: sheetRow, evidence: full, revChecked: !!expect, moved: !!(expect && expect.moved),
       written: { category: String(saved[0]), name: String(saved[1]), price: parseFloat(saved[2]), unit: String(saved[3]), updatedAt: String(saved[4]) } }) };
   }
 
-  if (!solarOwnsRow_(sheet, sheetRow, values, !!before)) {   // rows may have moved: change nothing, keep the hold, ask the owner
+  if (!solarOwnsRow_(sheet, sheetRow, values, !!before, wasKey)) {   // rows may have moved: change nothing, keep the hold, ask the owner
     return { state: 'unknown', reply: solarReply_({ ok: false, error: 'restore_failed: recovery required. Row ' + sheetRow + ' no longer provably holds this record, so it was left untouched. Check the Sheet.',
       cause: cause, originalError: original, restoreError: 'row ownership not proven', sheetRow: sheetRow, recoveryRequired: true, quarantined: false, sheetState: 'unknown' }) };
   }
@@ -385,11 +454,11 @@ function solarWriteRow_(sheet, oldRow, values, full) {
 // Update: the row still carries this record's identity. Insert (which would be undone by deleting the row): the row is
 // completely empty, or it carries this record's category and name and every other cell is empty or exactly what was written
 // (a partial write), so deleting it cannot lose anything else. False when it cannot be read.
-function solarOwnsRow_(sheet, sheetRow, values, existed) {
+function solarOwnsRow_(sheet, sheetRow, values, existed, wasKey) {
   try {
     var range = sheet.getRange(sheetRow, 1, 1, Math.min(sheet.getMaxColumns(), SOLAR_NCOL_));
     var v = range.getValues()[0];
-    if (existed) return solarKey_(v[0], v[1]) === solarKey_(values[0], values[1]);
+    if (existed) return solarKey_(v[0], v[1]) === solarKey_(values[0], values[1]) || solarKey_(v[0], v[1]) === wasKey;
     if (range.getFormulas()[0].some(function (f) { return !!f; })) return false;
     if (v.every(function (x) { return solarCell_(x) === ''; })) return true;
     if (solarCell_(v[0]) !== solarCell_(values[0]) || solarCell_(v[1]) !== solarCell_(values[1])) return false;
@@ -459,7 +528,16 @@ function solarRestore_(sheet, sheetRow, before, lastBefore) {
   } catch (e) { return error || String(e.message); }
 }
 
-function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
+// Revision of a row as the Worker computes it (svRev in _worker.js): the same fields, in the same order, as strings.
+function solarRev_(row) {
+  var fields = ['category', 'name', 'price', 'unit', 'brand', 'model', 'specs', 'source', 'sourceCount', 'lastVerified', 'gstTreatment', 'status'];
+  var text = JSON.stringify(fields.map(function (k) { return String(row[k] === undefined || row[k] === null ? '' : row[k]); }));
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text, Utilities.Charset.UTF_8)
+    .map(function (b) { return ('0' + ((b + 256) % 256).toString(16)).slice(-2); }).join('');
+}
+
+// kept: the row's cells for a revision-checked delete, or null.
+function solarDeleteRow_(sheet, sheetRow, cat, name, key, kept) {
   var original = '';
   var registered = null;
   // Without the current entry it could not be put back if the delete did not happen.
@@ -483,6 +561,20 @@ function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
     if (lost) return lost;
     return solarReply_({ ok: false, error: 'row_moved: the Sheet changed while deleting; nothing was removed.' });
   }
+  if (kept) {   // last look, directly before the delete: every cell as checked, and still the only row of this name
+    var same = false;
+    try {
+      var cells = sheet.getRange(sheetRow, 1, 1, kept.length).getValues()[0];
+      var names = sheet.getRange(2, 1, sheet.getLastRow() - 1, 2).getValues();
+      same = cells.every(function (x, i) { return solarSameValue_(x, kept[i]); }) &&
+        names.filter(function (r) { return solarKey_(solarCell_(r[0]), solarCell_(r[1])) === key; }).length === 1;
+    } catch (e) {}
+    if (!same) {
+      var notBack = reRegister('stale_record', '');
+      if (notBack) return notBack;
+      return solarReply_({ ok: false, error: 'stale_record: the row changed while deleting; nothing was removed.' });
+    }
+  }
   try { sheet.deleteRow(sheetRow); }
   catch (e) { original = String(e.message); }
   try { SpreadsheetApp.flush(); }
@@ -499,8 +591,16 @@ function solarDeleteRow_(sheet, sheetRow, cat, name, key) {
       return solarReply_({ ok: false, error: 'delete_unconfirmed: check the Sheet.', originalError: original, restoreError: String(e2.message) });
     }
   }
+  if (kept && !original) {   // read back before reporting success
+    try {
+      if (readAllSolarRows_(sheet).some(function (r) { return solarKey_(r.category, r.name) === key; }))
+        return solarReply_({ ok: false, error: 'delete_unconfirmed: a row with this name is still there. Check the Sheet.' });
+    } catch (e3) { return solarReply_({ ok: false, error: 'delete_unconfirmed: check the Sheet.', originalError: String(e3.message) }); }
+  }
   solarRelease_(key);
-  return solarReply_({ ok: true, action: 'solar-deleted', category: cat, name: name, rowsDeleted: 1 });
+  var done = { ok: true, action: 'solar-deleted', category: cat, name: name, rowsDeleted: 1 };
+  if (kept) done.revChecked = true;
+  return solarReply_(done);
 }
 
 // ── Registry maintenance. Owner runs these from the editor; no web request reaches them.

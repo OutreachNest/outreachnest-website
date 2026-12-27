@@ -4673,6 +4673,10 @@ function solarMarketPayload(rows, nowMs) {
 //  2. An undated record whose Petrol/Diesel equal the latest stored record only CONFIRMS it (keeps the stored effective date; no new row).
 //  3. OGRA notifications recorded here are authoritative for Petrol/HSD: an aggregator/PSO value for the same or an older effective date never overrides them.
 //  4. A record with an effective date older than the latest stored record is never written (Sheet or KV).
+// Added 27 Dec 2026 (autoones rolled its date forward daily on unchanged prices and replaced the OGRA attribution):
+//  5. UNCHANGED: a non-OGRA record repeating the stored prices stays on the stored effective date and keeps the stored
+//     Petrol/Diesel attribution, whether or not the source sent a date. If nothing at all is new, nothing is written.
+//  6. SOURCE_DISAGREEMENT: an undated record with different Petrol/Diesel is not published (it has no effective date to record).
 // Ledger entries are added ONLY from the official OGRA press release/notification (never from aggregators).
 const FUEL_OGRA_NOTICES = [
   { effective: '2026-12-17', petrol: 306, diesel: 315, issued: '2026-12-16',
@@ -4698,7 +4702,12 @@ async function fuelStoredLatest(env) {
     if (!h || !(h.petrol > 0)) return null;
     let eff = fuelNormEffective(h.effective);
     if (!eff) { const dp = String(h.date || '').split(' '); const mo = MON.indexOf(dp[1]); if (dp.length === 3 && mo >= 0) eff = dp[2] + '-' + String(mo + 1).padStart(2, '0') + '-' + String(parseInt(dp[0], 10)).padStart(2, '0'); }
-    return eff ? { effective: eff, petrol: +h.petrol, diesel: +h.diesel } : null;
+    if (!eff) return null;
+    const m = h.meta || h._sheetMeta || {};
+    const known = (v) => (v && v !== 'sheet' ? String(v) : '');
+    const side = (f) => ({ source: known((m[f] || {}).source || h[f + 'Source'] || h.source), effective: fuelNormEffective((m[f] || {}).effective || h[f + 'Effective']) });
+    return { effective: eff, petrol: +h.petrol, diesel: +h.diesel, kerosene: +h.kerosene > 0 ? +h.kerosene : null, ldo: +h.ldo > 0 ? +h.ldo : null,
+      meta: { petrol: side('petrol'), diesel: side('diesel') } };
   };
   try {
     if (env.APPS_SCRIPT_URL) {
@@ -4723,10 +4732,39 @@ async function fuelApplyEffectiveGuard(result, env, nowMs) {
   const today = fuelPktToday(nowMs);
   const stored = await fuelStoredLatest(env);
   const eq = (a, b) => typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) < 0.005;
-  // Rule 2: undated source that merely repeats the stored Petrol/Diesel confirms the stored record; it must not open a new effective date.
-  if (result && result.effectiveInferred && stored && eq(result.petrol, stored.petrol) && eq(result.diesel, stored.diesel) && result.effective > stored.effective) {
-    await fuelFlag(env, { reason: 'undated_source_repeats_stored_prices', source: result.source, keptEffective: stored.effective });
-    result.effective = stored.effective;
+  const samePrimary = (r) => eq(r.petrol, stored.petrol) && eq(r.diesel, stored.diesel);
+  // Freshly fetched LDO/kerosene that differ from the stored row (carried-forward stale values are not news).
+  const newSecondary = (r) => ['kerosene', 'ldo'].filter((f) => r[f] > 0 && !r[f + 'Stale'] && !eq(r[f], stored[f]));
+  // LDO/kerosene keep their OWN attribution even when the Petrol/Diesel attribution below changes.
+  for (const f of ['kerosene', 'ldo']) {
+    if (!result || !(result[f] > 0) || result[f + 'Source']) continue;
+    result[f + 'Source'] = result.source;
+    if (!result.effectiveInferred && !result[f + 'Effective']) result[f + 'Effective'] = result.effective;
+  }
+  // Rule 6: no date and different prices (or nothing to compare with): there is no effective date to record.
+  if (result && result.effectiveInferred && !(stored && samePrimary(result))) {
+    await fuelFlag(env, { status: 'SOURCE_DISAGREEMENT', reason: 'undated_price_change_held', source: result.source || null,
+      sourcePetrol: result.petrol, sourceDiesel: result.diesel, storedEffective: stored ? stored.effective : null });
+    result = null;   // an OGRA notice, if one applies, is still published below
+  }
+  // Rule 5: a repeat of the stored Petrol/Diesel confirms the stored record; it is not a new price event.
+  if (result && stored && result.source !== FUEL_OGRA_SOURCE && samePrimary(result) && (result.effectiveInferred || result.effective >= stored.effective)) {
+    if (result.effectiveInferred && result.effective > stored.effective) {
+      await fuelFlag(env, { status: 'UNCHANGED', reason: 'undated_source_repeats_stored_prices', source: result.source, keptEffective: stored.effective });
+    }
+    // A changed secondary price that came without any date is not recorded against the stored date.
+    if (result.effectiveInferred) for (const f of newSecondary(result)) if (!result[f + 'Effective'] && stored[f] != null) result[f] = null;
+    // A changed LDO/kerosene with its own later source date is a real event and gets that date; otherwise the stored date stays.
+    const later = newSecondary(result).filter((f) => stored[f] != null).map((f) => result[f + 'Effective']).filter((d) => d && d > stored.effective).sort().pop();
+    result.effective = later || stored.effective;
+    for (const f of ['petrol', 'diesel']) {
+      const m = stored.meta[f];
+      if (m.source) { result[f + 'Source'] = m.source; result[f + 'Effective'] = m.effective; }
+    }
+    if (stored.meta.petrol.source) {
+      result.source = stored.meta.petrol.source;
+      if (stored.meta.petrol.effective) delete result.effectiveInferred; else result.effectiveInferred = true;
+    }
   }
   // Rule 3: OGRA ledger is authoritative for Petrol/HSD.
   const notice = fuelOgraNotice(today);
@@ -4734,7 +4772,7 @@ async function fuelApplyEffectiveGuard(result, env, nowMs) {
     if (!result) result = { petrol: notice.petrol, diesel: notice.diesel, kerosene: null, lpg: null, lpgUnit: 'PKR/kg', ldo: null, fetchedAt: nowMs === undefined ? Date.now() : nowMs };
     if (!result.effective || result.effective <= notice.effective) {
       if (!eq(result.petrol, notice.petrol) || !eq(result.diesel, notice.diesel)) {
-        await fuelFlag(env, { reason: 'source_disagrees_with_ogra', source: result.source || null, sourcePetrol: result.petrol, sourceDiesel: result.diesel, ograEffective: notice.effective, ograPetrol: notice.petrol, ograDiesel: notice.diesel, ograRef: notice.ref });
+        await fuelFlag(env, { status: 'SOURCE_DISAGREEMENT', reason: 'source_disagrees_with_ogra', source: result.source || null, sourcePetrol: result.petrol, sourceDiesel: result.diesel, ograEffective: notice.effective, ograPetrol: notice.petrol, ograDiesel: notice.diesel, ograRef: notice.ref });
       }
       Object.assign(result, { petrol: notice.petrol, diesel: notice.diesel, effective: notice.effective, source: FUEL_OGRA_SOURCE,
         petrolSource: FUEL_OGRA_SOURCE, dieselSource: FUEL_OGRA_SOURCE, petrolEffective: notice.effective, dieselEffective: notice.effective, ograRef: notice.ref });
@@ -4746,6 +4784,20 @@ async function fuelApplyEffectiveGuard(result, env, nowMs) {
   if (stored && result.effective && result.effective < stored.effective) {
     await fuelFlag(env, { reason: 'older_effective_rejected', source: result.source || null, incoming: result.effective, stored: stored.effective });
     return null;
+  }
+  // Nothing new at all: do not rewrite the stored row (its source and fetch time stay as first recorded).
+  // KV must already agree, so a missing or lagging KV copy is still repaired; OGRA may still upgrade an aggregator attribution.
+  if (stored && result.effective === stored.effective && samePrimary(result) && !newSecondary(result).length &&
+      !(result.source === FUEL_OGRA_SOURCE && stored.meta.petrol.source && stored.meta.petrol.source !== FUEL_OGRA_SOURCE)) {
+    let kv = null;
+    try { kv = JSON.parse((await env.LICENSE_KV.get('fuel_rates')) || 'null'); } catch (e) { /* treat as missing */ }
+    if (kv && kv.effective === stored.effective && eq(kv.petrol, stored.petrol) && eq(kv.diesel, stored.diesel) &&
+        ['kerosene', 'ldo'].every((f) => !(result[f] > 0) || eq(kv[f], result[f]))) {
+      console.log('[fuel] status=UNCHANGED effective=' + stored.effective);
+      return null;
+    }
+  } else if (!stored || result.effective > stored.effective) {
+    console.log('[fuel] status=NEW_PRICE effective=' + result.effective + ' source=' + result.source);
   }
   return result;
 }

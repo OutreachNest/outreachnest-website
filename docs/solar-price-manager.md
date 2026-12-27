@@ -96,7 +96,7 @@ Run: `sh tests_price_ext/run_all.sh` (with `set -e` relaxed so every suite runs)
 
 | Run | Result |
 |---|---|
-| This branch | New: price manager 41/41, safety 62/62, manager browser 14/14. Existing: 3 failures |
+| This branch | New: price manager 41/41, safety 83/83, manager browser 14/14. Existing: 3 failures |
 | `main` baseline | The same 3 failures (brent-reliability 1, solar admin security 2: byte-identity against old commits) |
 | New failures | None |
 
@@ -121,5 +121,15 @@ An earlier commit on this branch renamed the fixtures instead; that was reverted
 | admin security mock | Answers the authenticated read and stores evidence fields; the read is switched off for the old KV comparison (G1) |
 | end-to-end refusal codes | `record_exists` and `duplicate_record` from the Worker replace the script's `evidence_required`, `identity_conflict`, `duplicate_record` |
 | recovery R3-3 (read route forgotten) | Was: write works but nothing is published as verified. Now: write is refused |
+
+**Changed for the delete-revision rule:**
+
+| Test | Change |
+|---|---|
+| admin security, end-to-end, recovery (new Worker only), price manager | Delete calls now send the row revision. The old Worker still gets none |
+| admin security payload check | Looks up the delete call by action, because a read now comes first |
+| admin security and editor browser mocks | Rows in the authenticated read carry `solarSchema`, as the real script's rows do |
+| editor browser | Lists are loaded with revisions; added a check that a row without one is never sent |
+| safety | The "delete without a revision" retry cases now carry a revision; added missing, wrong, stale, old-page, lock re-entry, replay, concurrency and duplicate-row cases |
 
 The `safety` suite includes a control: with the lock removed, two simultaneous edits both report success and one value is lost.

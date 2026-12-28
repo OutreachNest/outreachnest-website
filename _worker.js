@@ -228,8 +228,8 @@ const POSTS_META = {
     desc: "Fewer companies, higher deal value. Here's why industrial automation is worth targeting for B2B outreach and link building — and how to find these firms.",
   },
   "electronics-repair-steady-demand": {
-    title: "Electronics Repair: Low Competition Niche",
-    desc: "Repair shops fly under the radar but they're everywhere and always need marketing help. Here's how to tap the electronics repair niche for outreach.",
+    title: "Electronics Repair Shops as an SEO Client Niche",
+    desc: "Why electronics and appliance repair businesses are a low-competition client niche for SEO and outreach work, and how to approach them.",
   },
   "quality-over-quantity-backlinks": {
     title: "Quality Link Building: Why Fewer Links Win",
@@ -261,8 +261,8 @@ const POSTS_META = {
   // v28: 8 missing September 2026 slugs added — these were in posts.js but absent
   // from POSTS_META so the Worker was serving noindex for all of them.
   "longi-vs-canadian-solar-vs-jinko-panel-brand-comparison": {
-    title: "Longi vs Canadian Solar vs Jinko vs Risen: Warranty and Specs Compared",
-    desc: "Published warranty, degradation and temperature figures for Longi, Canadian Solar, Jinko and Risen panels, with sources and a buyer checklist for Pakistan.",
+    title: "Jinko vs Canadian Solar vs Longi: Warranty & Specs",
+    desc: "Compare Jinko, Canadian Solar, Longi and Risen panels on product and power warranty, degradation and temperature coefficient, with a Pakistan buyer checklist.",
   },
   "string-inverter-vs-hybrid-vs-microinverter-comparison": {
     title: "String vs Hybrid vs Microinverter: Which Solar Inverter Do You Need?",
@@ -388,7 +388,7 @@ function postDateToISO(dateStr) {
   if (!m || !MONTHS[m[1]]) return SITE_PUB_DATE;
   return m[2] + "-" + MONTHS[m[1]] + "-01";
 } // Publication date used in BlogPosting schema
-const CACHE_VERSION = "v168"; // official NEPRA references
+const CACHE_VERSION = "v169"; // article titles for search intent
 
 // v24: Related posts map — 2-3 relevant slugs per post, grouped by topic.
 // Injected as a "Read Next" section before </body> to fix Ahrefs warning

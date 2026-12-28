@@ -2337,6 +2337,11 @@ const __siteWorker = {
       }
     }
 
+    // SEO: send page requests to their final address in one 301 instead of a chain.
+    // GET/HEAD only and never /api/; the older rules below still cover other requests.
+    const finalUrl = canonicalPageUrl(url, request.method);
+    if (finalUrl) return Response.redirect(finalUrl, 301);
+
     // v62: canonical redirect — www. and http:// → https://getoutreachnest.com
     if (url.hostname === "www.getoutreachnest.com" || url.protocol === "http:") {
       const canonical = "https://getoutreachnest.com" + url.pathname + url.search;
@@ -7082,6 +7087,47 @@ function withSecurityHeaders(resp) {
     return r;
   } catch (e) { return resp; }
 }
+// Returns the canonical URL for a page request, or null when no redirect is needed.
+function canonicalPageUrl(url, method) {
+  if (method !== "GET" && method !== "HEAD") return null;
+  if (url.hostname !== "getoutreachnest.com" && url.hostname !== "www.getoutreachnest.com") return null;
+  if (url.pathname === "/api" || url.pathname.startsWith("/api/")) return null;
+  const PAGE_ALIASES = {
+    "/index.html": "/",
+    "/about.html": "/about",
+    "/blog.html": "/blog",
+    "/services.html": "/services",
+    "/niches.html": "/niches",
+    "/contact.html": "/contact",
+    "/download.html": "/download",
+    "/market.html": "/market",
+    "/marketplace.html": "/marketplace",
+    "/solar-calculator.html": "/solar-calculator",
+    "/blog/electrical-contractor-lead-generation": "/blog/b2b-lead-generation-electrical-contractors",
+  };
+  const articlePath = (slug) =>
+    "/blog/" + (Object.hasOwn(SLUG_REDIRECTS, slug) ? SLUG_REDIRECTS[slug] : slug);
+  let path = url.pathname;
+  let search = url.search;
+  if (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
+  if (path === "/post" || path === "/post.html") {
+    const slug = url.searchParams.get("p");
+    path = slug ? articlePath(slug) : "/blog";
+    search = "";
+  }
+  const article = path.match(/^\/blog\/([a-z0-9][a-z0-9-]{2,100})$/);
+  if (article) path = articlePath(article[1]);
+  if (path === "/index.html") search = "";
+  if (Object.hasOwn(PAGE_ALIASES, path)) path = PAGE_ALIASES[path];
+  if (path === "/8443") { path = "/"; search = ""; }
+  if (path === "/" && ["ref", "via", "utm_source"].some((k) => url.searchParams.has(k))) search = "";
+  const target = new URL("https://getoutreachnest.com");
+  target.pathname = path;
+  target.search = search;
+  const current = new URL(url.href);
+  return target.href === current.href ? null : target.href;
+}
+
 export default {
   async fetch(request, env, ctx) { return withSecurityHeaders(await __siteWorker.fetch(request, env, ctx)); },
   scheduled(event, env, ctx) { return __siteWorker.scheduled(event, env, ctx); }

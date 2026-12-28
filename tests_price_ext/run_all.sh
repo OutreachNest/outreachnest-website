@@ -57,4 +57,5 @@ node test_solar_manager_browser.mjs   # real headless Chrome
 node test_solar_delete_refresh.mjs   # real headless Chrome
 node test_seo_redirects.mjs
 node test_seo_soft404.mjs
+node test_seo_single_hop.mjs
 echo "ALL SUITES PASSED"

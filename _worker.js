@@ -7091,7 +7091,8 @@ function withSecurityHeaders(resp) {
 function canonicalPageUrl(url, method) {
   if (method !== "GET" && method !== "HEAD") return null;
   if (url.hostname !== "getoutreachnest.com" && url.hostname !== "www.getoutreachnest.com") return null;
-  if (url.pathname === "/api" || url.pathname.startsWith("/api/")) return null;
+  // API, licensing, activation and signed-in tool pages keep their existing behaviour.
+  if (/^\/+(api|activate|admin|databank|databank-admin|dashboard|ogra-monitor|outreachnest_activate_indexable)(\/|$)/.test(url.pathname)) return null;
   const PAGE_ALIASES = {
     "/index.html": "/",
     "/about.html": "/about",
@@ -7109,10 +7110,11 @@ function canonicalPageUrl(url, method) {
     "/blog/" + (Object.hasOwn(SLUG_REDIRECTS, slug) ? SLUG_REDIRECTS[slug] : slug);
   let path = url.pathname;
   let search = url.search;
-  if (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
+  if (path !== "/") path = path.replace(/\/+$/, "") || "/";
   if (path === "/post" || path === "/post.html") {
     const slug = url.searchParams.get("p");
-    path = slug ? articlePath(slug) : "/blog";
+    // A value that is not a slug must end in a 404, never on another page.
+    path = !slug ? "/blog" : /^[a-z0-9][a-z0-9-]{2,100}$/.test(slug) ? articlePath(slug) : "/blog/not-found";
     search = "";
   }
   const article = path.match(/^\/blog\/([a-z0-9][a-z0-9-]{2,100})$/);

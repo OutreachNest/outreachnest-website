@@ -45,4 +45,24 @@ for (const [u, m] of [[B + ':8443/api/activate', 'POST'], [B + ':8443/api/gold',
 // Protocol-relative paths must stay on this site.
 const [, loc] = await run(W + '//evil.example/a');
 assert.ok(loc.startsWith(B + '/'), loc); pass++;
+// Every published article keeps its own URL; its old forms reach it in one hop.
+const posts = JSON.parse((await import('node:fs')).readFileSync(new URL('../posts-data.json', import.meta.url)));
+for (const { slug } of posts) {
+  const [status] = await run(B + '/blog/' + slug);
+  assert.ok(![301, 302].includes(status), 'published slug redirected: ' + slug);
+  await oneHop(B + '/blog/' + slug + '/', B + '/blog/' + slug);
+  assert.deepStrictEqual(await run(B + '/post?p=' + slug), [301, B + '/blog/' + slug]); pass++;
+}
+// A ?p= value that is not a slug never leads to another page.
+for (const q of ['../admin', '..%2Fadmin', '%2e%2e', 'a/b', 'Foo']) {
+  for (const path of ['/post', '/post.html']) {
+    assert.deepStrictEqual(await run(B + path + '?p=' + q), [301, B + '/blog/not-found'], q); pass++;
+  }
+}
+await oneHop(B + '/niches//', B + '/niches');
+// Licensing, activation, admin and tool pages: no new redirect.
+for (const path of ['/activate/', '/activate.html', '/admin/', '/databank/', '/databank-admin/', '/ogra-monitor/']) {
+  const [status] = await run(B + path, 'HEAD');
+  assert.notStrictEqual(status, 301, 'HEAD ' + path); pass++;
+}
 console.log(`seo single hop: ${pass} passed`);

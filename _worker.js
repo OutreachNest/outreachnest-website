@@ -176,8 +176,8 @@ const POSTS_META = {
     desc: "Stop copying leads manually into spreadsheets. Learn how OutreachNest auto-exports your lead list to a live Google Sheet, updated in real time.",
   },
   "whatsapp-outreach-response-rates": {
-    title: "WhatsApp Outreach vs Email: More Replies",
-    desc: "Cold email open rates keep falling. WhatsApp messages get read in minutes. Here's how to run WhatsApp outreach that actually gets replies.",
+    title: "WhatsApp Outreach: Opt-In Rules & Tips",
+    desc: "WhatsApp requires opt-in before a business messages someone. Learn how to get permission, what to send and how to follow up without spamming.",
   },
   "outreachnest-finder-features": {
     title: "OutreachNest Finder: Features Guide",
@@ -388,7 +388,7 @@ function postDateToISO(dateStr) {
   if (!m || !MONTHS[m[1]]) return SITE_PUB_DATE;
   return m[2] + "-" + MONTHS[m[1]] + "-01";
 } // Publication date used in BlogPosting schema
-const CACHE_VERSION = "v170"; // NEPRA eligibility, rate revision and existing-agreement wording
+const CACHE_VERSION = "v171"; // SEO phase 3 article fixes
 
 // v24: Related posts map — 2-3 relevant slugs per post, grouped by topic.
 // Injected as a "Read Next" section before </body> to fix Ahrefs warning

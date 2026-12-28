@@ -1211,7 +1211,7 @@ footer a{color:var(--leaf);text-decoration:none}
       + (payback ? rr('Payback period', payback, 'years') : '')
       + (roi25 ? rr('25-year ROI (est.)', roi25, '%') : '')
       + (cost > 0 ? rr('System cost', fmtLocal(cost), '') : '')
-      + infoBox('<strong>Note:</strong> Assumes 80% system efficiency and all generated power offsets grid consumption. Feed-in tariffs can further improve returns.');
+      + infoBox('<strong>Note:</strong> Assumes 80% system efficiency and that all generated power is used on site. Under net billing for new connections, exported units are credited at the national average energy purchase price, not your retail tariff, so actual savings can be lower.');
   });
 
   // ── LOAD PLANNER ─────────────────────────────────────────

@@ -261,16 +261,16 @@ const POSTS_META = {
   // v28: 8 missing September 2026 slugs added — these were in posts.js but absent
   // from POSTS_META so the Worker was serving noindex for all of them.
   "longi-vs-canadian-solar-vs-jinko-panel-brand-comparison": {
-    title: "Longi vs Canadian Solar vs Jinko Panels",
-    desc: "Which solar panel brand wins on degradation, warranty, and hot-climate performance? An honest comparison of Longi, Canadian Solar, Jinko, and Risen.",
+    title: "Longi vs Canadian Solar vs Jinko vs Risen: Warranty and Specs Compared",
+    desc: "Published warranty, degradation and temperature figures for Longi, Canadian Solar, Jinko and Risen panels, with sources and a buyer checklist for Pakistan.",
   },
   "string-inverter-vs-hybrid-vs-microinverter-comparison": {
-    title: "String vs Hybrid vs Microinverter Guide",
-    desc: "Most solar buyers choose the wrong inverter type. Here's the real cost, failure rate, and 10-year economics of string, hybrid, and microinverter systems.",
+    title: "String vs Hybrid vs Microinverter: Which Solar Inverter Do You Need?",
+    desc: "Choose a solar inverter by shading, backup needs and budget, including what net billing means for buyers in Pakistan.",
   },
   "topcon-vs-perc-vs-hjt-solar-panel-technology": {
-    title: "TOPCon vs PERC vs HJT Solar Panels",
-    desc: "PERC was the standard. TOPCon took over. HJT is next. Here's what each technology means for output, 25-year degradation, and your actual payback period.",
+    title: "TOPCon vs PERC vs HJT Solar Panels: Which to Buy in 2026",
+    desc: "How PERC, TOPCon and HJT differ in efficiency, heat behaviour and availability, with a worked hot-day example and sources.",
   },
   "high-da-zero-traffic-explained": {
     title: "High DA Zero Traffic: What's Happening?",
@@ -298,7 +298,7 @@ const POSTS_META = {
   "b2b-lead-generation-electrical-contractors": { title: "B2B Leads for Electrical Contractors", desc: "Electrical contractors are one of the most reliable B2B markets for lead generation — but finding the right contacts requires a different approach." },
   "electrical-contractor-lead-generation": { title: "Electrical Contractor Lead Generation Guide", desc: "Electrical contractor lead generation is different from most B2B outreach. Here's what works, what doesn't, and how to build a consistent pipeline." },
   "link-building-solar-companies-guide": { title: "Link Building for Solar Companies (2026)", desc: "Solar is one of the most competitive niches for SEO — but most solar companies are doing link building wrong. Here's what actually works in 2026." },
-  "how-to-choose-solar-panel-guide": { title: "How to Choose the Right Solar Panel in 2026 — What Most Buyers Get Wrong", desc: "Before you spend a rupee on solar, read this. The specs everyone obsesses over matter less than two things most buyers never check." },
+  "how-to-choose-solar-panel-guide": { title: "How to Choose a Solar Panel in Pakistan: A 2026 Buyer’s Checklist", desc: "Check your roof, temperature coefficient, both warranties, serial numbers and net billing rules before you buy solar panels in Pakistan." },
 };
 
 // v27 (21 Sep 2026) — 301 redirect for /?ref=* → / to resolve Ahrefs "Orphan page"
@@ -388,7 +388,7 @@ function postDateToISO(dateStr) {
   if (!m || !MONTHS[m[1]]) return SITE_PUB_DATE;
   return m[2] + "-" + MONTHS[m[1]] + "-01";
 } // Publication date used in BlogPosting schema
-const CACHE_VERSION = "v166"; // article content update
+const CACHE_VERSION = "v167"; // article content update
 
 // v24: Related posts map — 2-3 relevant slugs per post, grouped by topic.
 // Injected as a "Read Next" section before </body> to fix Ahrefs warning

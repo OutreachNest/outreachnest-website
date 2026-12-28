@@ -388,7 +388,7 @@ function postDateToISO(dateStr) {
   if (!m || !MONTHS[m[1]]) return SITE_PUB_DATE;
   return m[2] + "-" + MONTHS[m[1]] + "-01";
 } // Publication date used in BlogPosting schema
-const CACHE_VERSION = "v166"; // nav update
+const CACHE_VERSION = "v165"; // nav update
 
 // v24: Related posts map — 2-3 relevant slugs per post, grouped by topic.
 // Injected as a "Read Next" section before </body> to fix Ahrefs warning
@@ -536,7 +536,7 @@ const PAGE_SCHEMAS = {
       "@type": "WebPage",
       "name": "Pakistan Market Rates",
       "url": "https://getoutreachnest.com/market",
-      "description": "Pakistan fuel, gold, currency, PSX index and solar equipment indicators, each shown with its source and date.",
+      "description": "Pakistan fuel prices, gold and silver rates, exchange rates, the PSX KSE-100 index and solar irradiation data.",
     },
     {
       "@context": "https://schema.org",
@@ -554,7 +554,7 @@ const PAGE_SCHEMAS = {
       "@type": "WebPage",
       "name": "Guest Post Marketplace",
       "url": "https://getoutreachnest.com/marketplace",
-      "description": "Guest post sites in solar, electrical, automation and electronics niches.",
+      "description": "Guest post placements on electrical, automation, electronics and general websites, with DA, DR, traffic and price for each.",
     },
     {
       "@context": "https://schema.org",

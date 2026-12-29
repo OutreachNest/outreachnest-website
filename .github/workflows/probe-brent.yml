@@ -1,0 +1,17 @@
+name: Probe Brent sources (temporary)
+on:
+  push:
+    branches: [probe/brent-sources]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe public sources (no secrets)
+        run: |
+          UA='OutreachNest-Market/1.0 (getoutreachnest.com)'
+          p(){ echo "== $1"; curl -sS -m 30 -A "$UA" -o out -w 'http %{http_code} bytes %{size_download} type %{content_type}\n' "$2" || true; }
+          p FRED "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DCOILBRENTEU&cosd=2026-12-01"; tail -5 out
+          p EIA-API-nokey "https://api.eia.gov/v2/petroleum/pri/spt/data/"; head -c 300 out; echo
+          p EIA-API-dummykey "https://api.eia.gov/v2/petroleum/pri/spt/data/?api_key=not-a-real-key"; head -c 300 out; echo
+          p EIA-history-page "https://www.eia.gov/dnav/pet/hist/LeafHandler.ashx?n=PET&s=RBRTE&f=D"; grep -c B6 out || true

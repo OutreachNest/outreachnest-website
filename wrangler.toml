@@ -25,3 +25,10 @@ APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyVck5HSDjcMs3FdB1rpJ
 
 [triggers]
 crons = ["0 * * * *"]
+
+# Console logs only (no per-request invocation logs, so no URLs or headers are recorded).
+[observability]
+enabled = true
+
+[observability.logs]
+invocation_logs = false

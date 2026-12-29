@@ -3282,8 +3282,7 @@ const __siteWorker = {
             } catch(eH) {}
             history.forEach(finalizeFuelMeta);   // v36 per-fuel provenance (after KV-matched metadata is attached)
             // Refresh KV cache silently (best-effort — don't fail if this fails)
-            env.LICENSE_KV.put('fuel_history', JSON.stringify(history.map(h => (h.lpg > 0 ? { ...h, lpgSource: FUEL_OGRA_LPG_SOURCE } : h))), { expirationTtl: 86400 * 365 })
-              .catch(() => {});
+            await fuelHistoryCachePut(env, history, false);
             return new Response(JSON.stringify({
               ok: true, source: 'sheet', count: history.length, history
             }), { status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
@@ -3442,7 +3441,7 @@ const __siteWorker = {
                 if (latest.meta) fuelResult._sheetMeta = latest.meta;
                 // Sync KV with fresh Sheet data
                 try {
-                  await env.LICENSE_KV.put('fuel_history', JSON.stringify(sheetData.history.map(h => (h.lpg > 0 ? { ...h, lpgSource: FUEL_OGRA_LPG_SOURCE } : h))), { expirationTtl: 86400 * 365 });
+                  await fuelHistoryCachePut(env, sheetData.history, true);
                 } catch(kvSyncErr) {}
               }
             }
@@ -4491,12 +4490,30 @@ const __siteWorker = {
   },
 };
 
+// ==== KV_WRITE_GUARD BEGIN — page reads must not spend the daily KV write allowance on unchanged data ====
+const fuelPriceSignature = rows => JSON.stringify((rows || []).map(r => [r.date, r.petrol || null, r.diesel || null, r.ldo || null, r.kerosene || null, r.lpg || null]));
+// Writes the fuel_history cache only when it would change. pricesOnly: the /api/fuel route holds unprocessed Sheet rows,
+// so it replaces the richer cache only when a price or date differs.
+async function fuelHistoryCachePut(env, rows, pricesOnly) {
+  try {
+    const next = JSON.stringify(rows.map(h => (h.lpg > 0 ? { ...h, lpgSource: FUEL_OGRA_LPG_SOURCE } : h)));
+    const prev = await env.LICENSE_KV.get('fuel_history');
+    if (prev === next) return;
+    if (pricesOnly && prev && fuelPriceSignature(JSON.parse(prev)) === fuelPriceSignature(rows)) return;
+    await env.LICENSE_KV.put('fuel_history', next, { expirationTtl: 86400 * 365 });
+  } catch (e) { /* cache only: the response never depends on it */ }
+}
+// ==== KV_WRITE_GUARD END ====
+
 // ==== PRICE_EXT BEGIN — LPG consumer price + Brent crude (added; no existing fuel logic changed) ====
+async function kvPutIfChanged(kv, key, value, opts) {
+  if ((await kv.get(key)) !== value) await kv.put(key, value, opts);
+}
 // LPG consumer price (OGRA "maximum consumer price") is a SEPARATE record from the OGRA producer price kept in the
 // fuel `lpg` column. Brent is an international commodity in USD/bbl and is never mixed with Pakistan fuel (Rs).
 const BRENT_MIN_USD = 10, BRENT_MAX_USD = 300;      // sanity band; outside = rejected, never stored
 const BRENT_STALE_AFTER_DAYS = 5;                    // weekend + a holiday is fine; older than this is flagged stale
-const BRENT_THROTTLE_MS = 6 * 3600 * 1000;           // after a SUCCESSFUL refresh: at most one fetch attempt per 6h (cron runs hourly)
+const BRENT_THROTTLE_MS = 6 * 3600 * 1000 - 10 * 60 * 1000; // after a SUCCESSFUL refresh: next attempt on the 6th hourly cron (10 min margin so cron jitter cannot push it to the 7th)
 const BRENT_RETRY_AFTER_FAILURE_MS = 50 * 60 * 1000; // after a FAILED refresh: retry on the next hourly cron (50 min < cron period, so cron jitter cannot skip it)
 const BRENT_FETCH_TIMEOUT_MS = 10000;                // per HTTP attempt
 const BRENT_RETRY_DELAY_MS = 1500;                   // pause before the single in-run retry of a transient failure
@@ -4771,6 +4788,7 @@ async function refreshBrent(env, opts) {
     status.error = res.error || 'no valid Brent observations'; status.failures = (status.failures || 0) + 1; status.lastFailure = nowMs;
     console.error('[brent] fetch failed:', (res.attempts || []).join(' | '));
   }
+  console.log('[brent] run:', res.ok ? 'ok via ' + res.source + ', newest ' + res.rows[0].date : 'failed', '| refused:', (res.attempts || []).join(' | ') || 'none');
   // Sheet mirror in batches of <=100. A row is marked synced ONLY by its own result (inserted/unchanged).
   const toSync = syncable();
   if (toSync.length && env.APPS_SCRIPT_URL && env.FUEL_API_SECRET) {
@@ -4812,10 +4830,10 @@ async function refreshBrent(env, opts) {
       status.sheetConflicts = held.filter(h => ['conflict', 'invalid', 'removed'].includes(h.sheetState)).slice(0, 50).map(h => ({ date: h.date, price: h.price, state: h.sheetState }));
       status.sheetError = held.length ? held.length + ' row(s) not confirmed in the Sheet' : null;
       if (!held.length) status.sheetConfirmedAt = nowMs;
-      await kv.put('brent_public', JSON.stringify(rb.rows), { expirationTtl: 86400 * 800 });
+      await kvPutIfChanged(kv, 'brent_public', JSON.stringify(rb.rows), { expirationTtl: 86400 * 800 });
     }
   }
-  await kv.put('brent_history', JSON.stringify(history), { expirationTtl: 86400 * 800 });
+  await kvPutIfChanged(kv, 'brent_history', JSON.stringify(history), { expirationTtl: 86400 * 800 });
   await kv.put('brent_status', JSON.stringify(status), { expirationTtl: 86400 * 800 });
   return { ok: !!(res.ok && res.rows.length), added: merged.added.length, unchanged: merged.unchanged.length, conflicts: merged.conflicts.length, rejected, error: res.ok ? null : res.error };
 }
@@ -6662,6 +6680,27 @@ function solarIrrApiPayload(state, nowMs) {
 // ==== SOLAR_IRR END ====
 
 // ==== PSX_SESSION BEGIN — KSE-100 session persistence + exchange open/closed status. Separate from fuel, Brent, LPG and solar. ====
+// ==== KV_WRITE_GUARD_PSX BEGIN ====
+// PSX: when nothing changed, the "already checked" mark is kept in memory and the data-centre cache instead of KV.
+const PSX_KV_HEARTBEAT_MS = 60 * 60 * 1000;
+const PSX_MARKS = new WeakMap();
+const psxMarkUrl = key => 'https://getoutreachnest.com/__psx-checked/' + key;
+async function psxCheckedRecently(kv, key, nowMs, gap) {
+  let at = (PSX_MARKS.get(kv) || {})[key] || 0;
+  try { if (typeof caches !== 'undefined') { const r = await caches.default.match(psxMarkUrl(key)); if (r) at = Math.max(at, Number(await r.text()) || 0); } } catch (e) {}
+  return at > 0 && nowMs - at >= 0 && nowMs - at < gap;
+}
+async function psxStore(kv, key, before, st, nowMs, gap, sched) {
+  const sig = x => JSON.stringify([x.latest || null, x.history || [], (x.status && x.status.error) || null, (x.pstate && x.pstate.value) || null]);
+  const old = before ? JSON.parse(before) : null;
+  const beat = !old || !old.status || !old.status.lastAttempt || nowMs - old.status.lastAttempt >= PSX_KV_HEARTBEAT_MS;
+  // A PSX market state that disagrees with the published schedule is only honoured while fresh, so keep it fresh.
+  const override = !!(st.pstate && st.pstate.value && sched && /open/i.test(st.pstate.value) !== (sched === 'OPEN') && (!old.pstate || nowMs - old.pstate.at >= 10 * 60 * 1000));
+  if (beat || override || sig(old) !== sig(st)) await kv.put(key, JSON.stringify(st), { expirationTtl: 86400 * 400 });
+  const marks = PSX_MARKS.get(kv) || {}; marks[key] = nowMs; PSX_MARKS.set(kv, marks);
+  try { if (typeof caches !== 'undefined') await caches.default.put(psxMarkUrl(key), new Response(String(nowMs), { headers: { 'Cache-Control': 'max-age=' + Math.ceil(gap / 1000) } })); } catch (e) {}
+}
+// ==== KV_WRITE_GUARD_PSX END ====
 // Principles: results are keyed by the EXCHANGE trading date (the "As of" date PSX prints), never by the calendar date; the last valid
 // session is kept until a real new session (volume > 0) is accepted; status comes from the official schedule + PSX's own market state,
 // never from "midnight". Source of truth for hours: https://www.psx.com.pk/psx/exchange/general/trading-hours (Designated Time Schedule).
@@ -6878,9 +6917,11 @@ async function psxFetchPage(fetchFn) {
 async function psxRefresh(env, opts) {
   const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now(), kv = env.LICENSE_KV;
   const ov = o.overrides || await psxLoadOverrides(env);
-  let st = JSON.parse((await kv.get('psx_session')) || '{}'); st.status = st.status || {};
+  const before = await kv.get('psx_session');
+  let st = JSON.parse(before || '{}'); st.status = st.status || {};
   const eff0 = psxEffectiveStatus(nowMs, ov, st.pstate), gap = eff0.state === 'OPEN' ? PSX_REFRESH_OPEN_MS : PSX_REFRESH_CLOSED_MS;
   if (!o.force && st.status.lastAttempt && nowMs - st.status.lastAttempt < gap) return { skipped: 'throttled' };
+  if (!o.force && await psxCheckedRecently(kv, 'psx_session', nowMs, gap)) return { skipped: 'throttled' };
   st.status.lastAttempt = nowMs;
   const page = await psxFetchPage(fetchFn);
   let result = { ok: false, action: null };
@@ -6893,7 +6934,7 @@ async function psxRefresh(env, opts) {
       result = { ok: true, action: m.action };
     } else { st.status.error = 'invalid:' + v.error; st.status.failures = (st.status.failures || 0) + 1; result = { ok: false, error: v.error }; }
   } else { if (page.state) st.pstate = { value: page.state, at: nowMs }; st.status.error = page.error || 'fetch'; st.status.failures = (st.status.failures || 0) + 1; result = { ok: false, error: st.status.error }; }
-  await kv.put('psx_session', JSON.stringify(st), { expirationTtl: 86400 * 400 });   // only valid data was merged; failure never clears stored sessions
+  await psxStore(kv, 'psx_session', before, st, nowMs, gap, psxEffectiveStatus(nowMs, ov, null).state);   // failures never clear stored sessions
   return result;
 }
 // Public, fixed-vocabulary error classification (no URLs, status numbers or exception text).
@@ -6972,9 +7013,11 @@ async function kse30Refresh(env, opts) {
   const o = opts || {}, fetchFn = o.fetchFn || fetch, nowMs = o.nowMs || Date.now(), kv = env.LICENSE_KV;
   const ov = o.overrides || await psxLoadOverrides(env);
   let main = {}; try { main = JSON.parse((await kv.get('psx_session')) || '{}'); } catch (e) { main = {}; }       // read-only: market state only
-  let st = JSON.parse((await kv.get('psx_kse30')) || '{}'); st.status = st.status || {};
+  const before = await kv.get('psx_kse30');
+  let st = JSON.parse(before || '{}'); st.status = st.status || {};
   const eff0 = psxEffectiveStatus(nowMs, ov, main.pstate), gap = eff0.state === 'OPEN' ? PSX_REFRESH_OPEN_MS : PSX_REFRESH_CLOSED_MS;
   if (!o.force && st.status.lastAttempt && nowMs - st.status.lastAttempt < gap) return { skipped: 'throttled' };
+  if (!o.force && await psxCheckedRecently(kv, 'psx_kse30', nowMs, gap)) return { skipped: 'throttled' };
   st.status.lastAttempt = nowMs;
   let page = { ok: false, error: 'fetch' };
   try {
@@ -6990,7 +7033,7 @@ async function kse30Refresh(env, opts) {
       result = { ok: true, action: m.action };
     } else { st.status.error = 'invalid:' + v.error; st.status.failures = (st.status.failures || 0) + 1; result = { ok: false, error: v.error }; }
   } else { st.status.error = page.error || 'fetch'; st.status.failures = (st.status.failures || 0) + 1; result = { ok: false, error: st.status.error }; }
-  await kv.put('psx_kse30', JSON.stringify(st), { expirationTtl: 86400 * 400 });   // failures never clear stored sessions
+  await psxStore(kv, 'psx_kse30', before, st, nowMs, gap, psxEffectiveStatus(nowMs, ov, null).state);   // failures never clear stored sessions
   return result;
 }
 function kse30SessionPayload(st, nowMs, ov, pstate) {

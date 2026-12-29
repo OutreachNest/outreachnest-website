@@ -40,4 +40,13 @@ for (const [name, api, expect] of [
   t('on backup: no retry within 30 minutes, retry on the next hourly cron', early.skipped === 'throttled' && next.ok && /^FRED API/.test(st(e).source));
   t('after recovery: back to the 6 hour interval', (await run(e, make(() => res(200, good)), NOW + 2 * 3600e3)).skipped === 'throttled');
 }
+{
+  const e = env(), lines = [], real = console.log;
+  console.log = (...a) => lines.push(a.join(' '));
+  await run(e, make(() => res(200, good))); await run(e, make(() => res(200, good)), NOW + 7 * 3600e3);
+  console.log = real;
+  const runs = lines.filter(l => l.startsWith('[brent] run:'));
+  t('log: first run reports the stored observation', /newest 2026-12-11 \| new observations: 1 \| sheet: confirmed/.test(runs[0]));
+  t('log: a run without newer data says so', /new observations: 0 \| sheet: confirmed/.test(runs[1]));
+}
 summary('brent-fred-api');

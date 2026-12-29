@@ -79,12 +79,6 @@ function injectShared(){
       try {
         if(window.ahrefs) window.ahrefs.track('download_click', { version: 'V13.1', type: 'free_trial' });
       } catch(e){}
-      try {
-        fetch('/api/track-download', { method: 'POST', keepalive: true,
-          headers: {'Content-Type':'application/json'},
-          body: JSON.stringify({ event: 'download_click', version: 'V13.1', ts: Date.now() })
-        }).catch(()=>{});
-      } catch(e){}
     });
   });
   document.querySelectorAll('[data-price]').forEach(el=>{

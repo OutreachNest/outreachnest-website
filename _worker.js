@@ -2571,45 +2571,6 @@ const __siteWorker = {
       return env.ASSETS.fetch(request);
     }
 
-    // POST /api/track-download — simple download click counter stored in KV
-    if (url.pathname === "/api/track-download" && request.method === "POST") {
-      try {
-        const body = await request.json().catch(() => ({}));
-        const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
-        const key = `dl_count_${today}`;
-        const existing = parseInt(await env.ON_KV.get(key) || "0");
-        await env.ON_KV.put(key, String(existing + 1), { expirationTtl: 60 * 60 * 24 * 90 }); // 90 days
-        return new Response(JSON.stringify({ ok: true, count: existing + 1, date: today }), {
-          headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
-        });
-      } catch(e) {
-        return new Response(JSON.stringify({ ok: false }), { status: 200,
-          headers: { "Content-Type": "application/json" }
-        });
-      }
-    }
-
-    // GET /api/track-download — see total counts (admin use)
-    if (url.pathname === "/api/track-download" && request.method === "GET") {
-      try {
-        const { keys } = await env.ON_KV.list({ prefix: "dl_count_" });
-        const counts = {};
-        let total = 0;
-        for (const k of keys) {
-          const val = parseInt(await env.ON_KV.get(k.name) || "0");
-          counts[k.name.replace("dl_count_", "")] = val;
-          total += val;
-        }
-        return new Response(JSON.stringify({ ok: true, total, daily: counts }), {
-          headers: { "Content-Type": "application/json" }
-        });
-      } catch(e) {
-        return new Response(JSON.stringify({ ok: false }), { status: 200,
-          headers: { "Content-Type": "application/json" }
-        });
-      }
-    }
-
     // GET /api/app-settings — Windows app feed: allowlisted public plans/payment only (see APP_SETTINGS)
     if (url.pathname === "/api/app-settings") { return await appSettingsRoute(request, env, ctx); }
 

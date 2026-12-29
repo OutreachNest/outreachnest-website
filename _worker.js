@@ -758,7 +758,10 @@ async function handlePostPage(request, env, ctx, slug) {
   // Check Cloudflare's edge cache first — avoids Worker invocation entirely on a
   // cache hit, eliminating cold-start latency for AI crawlers and repeat visitors.
   const cache = caches.default;
-  const cacheKey = new Request(request.url + "#" + CACHE_VERSION, { method: "GET" });
+  // The version must be a query parameter: the Cache API ignores "#fragment".
+  const versionedUrl = new URL(request.url);
+  versionedUrl.searchParams.set("_cv", CACHE_VERSION);
+  const cacheKey = new Request(versionedUrl.href, { method: "GET" });
   const cachedResp = await cache.match(cacheKey);
   if (cachedResp) return cachedResp;
 

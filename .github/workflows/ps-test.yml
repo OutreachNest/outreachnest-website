@@ -1,0 +1,10 @@
+name: ps-test
+on: { push: { branches: ['probe/brent-sources'] } }
+permissions: { contents: read }
+jobs:
+  ps:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - { shell: powershell, run: ./probe/run-test.ps1 }
+      - { shell: pwsh, run: ./probe/run-test.ps1 }

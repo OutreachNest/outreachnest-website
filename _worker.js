@@ -388,7 +388,7 @@ function postDateToISO(dateStr) {
   if (!m || !MONTHS[m[1]]) return SITE_PUB_DATE;
   return m[2] + "-" + MONTHS[m[1]] + "-01";
 } // Publication date used in BlogPosting schema
-const CACHE_VERSION = "v173"; // SEO phase 3 full-read corrections
+const CACHE_VERSION = "v174"; // article dateModified
 
 // v24: Related posts map — 2-3 relevant slugs per post, grouped by topic.
 // Injected as a "Read Next" section before </body> to fix Ahrefs warning
@@ -650,7 +650,7 @@ function escHtml(str) {
 // canonical — canonical URL for this post
 // h1Text    — raw article title WITHOUT " — OutreachNest" (fills the visible <h1>)
 // slug      — post slug, used to build the "Read Next" related-posts section (v24)
-function injectPostMeta(html, title, desc, canonical, h1Text, slug, postDate) {
+function injectPostMeta(html, title, desc, canonical, h1Text, slug, postDate, modDate) {
   const safeTitle = escHtml(title);
   const safeDesc = escHtml(desc);
   const safeH1 = escHtml(h1Text || title);
@@ -704,7 +704,7 @@ function injectPostMeta(html, title, desc, canonical, h1Text, slug, postDate) {
     "image": OG_IMAGE,
     "url": canonical,
     "datePublished": postDate || SITE_PUB_DATE,
-    "dateModified": postDate || SITE_PUB_DATE,
+    "dateModified": modDate || postDate || SITE_PUB_DATE,
     "author": { "@type": "Organization", "name": "OutreachNest", "url": "https://getoutreachnest.com" },
     "publisher": { "@type": "Organization", "name": "OutreachNest", "url": "https://getoutreachnest.com" },
     "mainEntityOfPage": { "@type": "WebPage", "@id": canonical },
@@ -743,6 +743,13 @@ function injectPostMeta(html, title, desc, canonical, h1Text, slug, postDate) {
   }
 
   return out;
+}
+
+// Date of the last substantive text change ("modified" in posts-data.json).
+// Ignored unless it is a YYYY-MM-DD date that is not before publication.
+function modifiedDateISO(post, published) {
+  const m = post && post.modified;
+  return /^\d{4}-\d{2}-\d{2}$/.test(m || "") && m >= published ? m : published;
 }
 
 // Handle /post?p=SLUG — fetch the post.html template from ASSETS and inject
@@ -818,7 +825,7 @@ async function handlePostPage(request, env, ctx, slug) {
   const branded = meta.title + " — OutreachNest";
   const fullTitle = branded.length <= 60 ? branded : meta.title;
   const canonical = "https://getoutreachnest.com/blog/" + slug;
-  let modified = injectPostMeta(html, fullTitle, meta.desc, canonical, meta.title, slug, postDate);
+  let modified = injectPostMeta(html, fullTitle, meta.desc, canonical, meta.title, slug, postDate, modifiedDateISO(postData, postDate));
 
   // Inject full article body + cover/category from postData (already fetched above)
   if (postData) {

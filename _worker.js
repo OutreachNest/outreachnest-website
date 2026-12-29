@@ -4577,7 +4577,7 @@ function parseFredBrentCsv(text) {
 const BRENT_REACH_CACHE = { at: 0, value: null };
 async function brentReach(env, fetchFn, nowMs, colo) {
   if (BRENT_REACH_CACHE.value && nowMs - BRENT_REACH_CACHE.at < 300000) return BRENT_REACH_CACHE.value;
-  const markUrl = 'https://getoutreachnest.com/__brent-reach';
+  const markUrl = 'https://getoutreachnest.com/__brent-reach-2';
   try { if (typeof caches !== 'undefined') { const c = await caches.default.match(markUrl); if (c) return await c.json(); } } catch (e) {}
   const eia = 'https://api.eia.gov/v2/petroleum/pri/spt/data/';
   const eiaQuery = '&frequency=daily&data[0]=value&facets[series][]=RBRTE&sort[0][column]=period&sort[0][direction]=desc&length=5';
@@ -4595,11 +4595,14 @@ async function brentReach(env, fetchFn, nowMs, colo) {
       const d = JSON.parse(t).series.docs[0]; for (let i = d.period.length - 1; i >= 0; i--) if (typeof d.value[i] === 'number') return { date: d.period[i], value: d.value[i] }; return null; }],
     alphaVantageDemo: ['https://www.alphavantage.co/query?function=BRENT&interval=monthly&apikey=demo', t => { const d = JSON.parse(t).data; return d && d[0] ? { date: d[0].date, value: d[0].value } : null; }]
   };
+  targets.fredApiNoHeaders = [fred, null, {}];
+  targets.eiaReleaseTable11 = ['https://ir.eia.gov/wpsr/table11.csv', t => ({ bytes: t.length, header: t.split('\n')[0].slice(0, 200), brent: t.split('\n').filter(l => /brent/i.test(l)).slice(0, 3).map(l => l.slice(0, 200)) })];
+  if (eiaKey) targets.eiaApiConfiguredKeyRoot = ['https://api.eia.gov/v2/?api_key=' + encodeURIComponent(eiaKey), () => ({ accepted: true })];
   if (eiaKey) targets.eiaApiConfiguredKey = [eia + '?api_key=' + encodeURIComponent(eiaKey) + eiaQuery, t => newest(parseEiaBrentJson(JSON.parse(t)).rows)];
   if (fredKey) targets.fredApiConfiguredKey = [fred + '&api_key=' + encodeURIComponent(fredKey), t => newest(parseFredApiBrentJson(JSON.parse(t)).rows)];
-  const probe = async ([u, parse]) => {
+  const probe = async ([u, parse, headers]) => {
     try {
-      const r = await fetchFn(u, { headers: { 'User-Agent': BRENT_FETCH_UA, 'Accept': 'application/json, text/csv;q=0.9, */*;q=0.5' }, signal: AbortSignal.timeout(BRENT_FETCH_TIMEOUT_MS) });
+      const r = await fetchFn(u, { headers: headers || { 'User-Agent': BRENT_FETCH_UA, 'Accept': 'application/json, text/csv;q=0.9, */*;q=0.5' }, signal: AbortSignal.timeout(BRENT_FETCH_TIMEOUT_MS) });
       const ct = String((r.headers && r.headers.get('content-type')) || '');
       const out = { reached: true, status: r.status, type: /html/i.test(ct) ? 'html' : /json/i.test(ct) ? 'json' : /csv|text/i.test(ct) ? 'text' : 'other' };
       const text = await r.text();

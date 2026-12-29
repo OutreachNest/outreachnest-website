@@ -12,7 +12,5 @@ jobs:
           set +e
           UA='OutreachNest-Market/1.0 (getoutreachnest.com)'
           p(){ echo "== $1"; : > out; curl --http1.1 -sS -m 40 -A "$UA" -o out -w 'http %{http_code} bytes %{size_download} type %{content_type}\n' "$2" || true; }
-          p FRED "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DCOILBRENTEU&cosd=2026-12-01"; tail -5 out
-          p EIA-API-nokey "https://api.eia.gov/v2/petroleum/pri/spt/data/"; head -c 300 out; echo
-          p EIA-API-dummykey "https://api.eia.gov/v2/petroleum/pri/spt/data/?api_key=not-a-real-key"; head -c 300 out; echo
-          p EIA-history-page "https://www.eia.gov/dnav/pet/hist/LeafHandler.ashx?n=PET&s=RBRTE&f=D"; grep -c B6 out || true
+          p FRED-API-nokey "https://api.stlouisfed.org/fred/series/observations?series_id=DCOILBRENTEU&file_type=json"; head -c 300 out; echo
+          p EIA-API-nokey-default-curl "https://api.eia.gov/v2/petroleum/pri/spt/data/"; head -c 200 out; echo

@@ -4790,7 +4790,6 @@ async function refreshBrent(env, opts) {
     status.error = res.error || 'no valid Brent observations'; status.failures = (status.failures || 0) + 1; status.lastFailure = nowMs;
     console.error('[brent] fetch failed:', (res.attempts || []).join(' | '));
   }
-  console.log('[brent] run:', res.ok ? 'ok via ' + res.source + ', newest ' + res.rows[0].date : 'failed', '| refused:', (res.attempts || []).join(' | ') || 'none');
   // Sheet mirror in batches of <=100. A row is marked synced ONLY by its own result (inserted/unchanged).
   const toSync = syncable();
   if (toSync.length && env.APPS_SCRIPT_URL && env.FUEL_API_SECRET) {
@@ -4837,6 +4836,10 @@ async function refreshBrent(env, opts) {
   }
   await kvPutIfChanged(kv, 'brent_history', JSON.stringify(history), { expirationTtl: 86400 * 800 });
   await kv.put('brent_status', JSON.stringify(status), { expirationTtl: 86400 * 800 });
+  // One line per run. "new observations: 0" means the run worked but no newer data exists at the source.
+  console.log('[brent] run:', res.ok ? 'ok via ' + res.source + ', newest ' + res.rows.reduce((m, r) => r.date > m ? r.date : m, '') : 'failed',
+    '| new observations:', merged.added.length, '| sheet:', status.sheetError ? 'not confirmed' : status.sheetConfirmedAt === nowMs ? 'confirmed' : 'not checked',
+    '| refused:', (res.attempts || []).join(' | ') || 'none');
   return { ok: !!(res.ok && res.rows.length), added: merged.added.length, unchanged: merged.unchanged.length, conflicts: merged.conflicts.length, rejected, error: res.ok ? null : res.error };
 }
 // Exact parsed-origin check for same-origin API reads. Missing/malformed Referer -> false (fail closed).

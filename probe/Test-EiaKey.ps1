@@ -1,6 +1,8 @@
 # EIA key test for getoutreachnest.com (Brent). Run on your own computer.
-# The key is typed at a hidden prompt. It is not written to any file, history or log, and is never displayed.
+# The key is typed at a hidden prompt. The script does not save it to any file or history, and never displays it.
+# Use a personal computer and home or mobile internet (office networks can record web addresses).
 # How to run: open Windows PowerShell, copy EVERYTHING in this file, paste it, press Enter.
+# Afterwards: close the PowerShell window, and clear the clipboard history (Windows key + V, Clear all).
 & {
   $ProgressPreference = 'SilentlyContinue'
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -58,6 +60,8 @@
   } finally {
     [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
     $key = $null; $secure = $null
+    # A failed request is kept in PowerShell's error list together with its address, which holds the key.
+    $Error.Clear()
   }
   if ($control -ne 'KEY-ERROR') { $real = 'INCONCLUSIVE (the dummy-key check did not behave normally on this network)' }
   Write-Host ''

@@ -16,3 +16,17 @@ function Invoke-WebRequest { param($Uri, [switch]$UseBasicParsing, $TimeoutSec, 
   else { [pscustomobject]@{ StatusCode = 200; Headers = @{ 'Content-Type' = 'application/json' }; Content = '{"response":{"data":[{"period":"2026-12-22","value":"93.05"}]},"request":{"params":{"api_key":"' + $dummy + '"}}}' } } }
 $d = (& ([scriptblock]::Create($src)) 6>&1 | Out-String); $d
 "leak: $($d.Contains($dummy) -or $d.Contains('api_key'))"
+
+'--- E: failed request must not leave the key in $Error'
+$dummy = 'Z' * 40
+Remove-Item function:Invoke-WebRequest
+function Read-Host { param([switch]$AsSecureString, $Prompt) ConvertTo-SecureString $dummy -AsPlainText -Force }
+$broken = $src.Replace('api.eia.gov','does-not-exist.invalid')
+function Test-Leak($code) {
+  $global:Error.Clear()
+  $null = (& ([scriptblock]::Create($code)) 6>&1 | Out-String)
+  $seen = ($global:Error | ForEach-Object { "$_ $($_.TargetObject.RequestUri) $($_.Exception.Message) $($_.Exception.Response.ResponseUri) $($_.Exception.Response.RequestMessage.RequestUri)" } | Out-String)
+  "errors kept: $($global:Error.Count); key in error list: $($seen.Contains($dummy))"
+}
+'without the clear:'; Test-Leak ($broken.Replace('$Error.Clear()',''))
+'as shipped:'; Test-Leak $broken

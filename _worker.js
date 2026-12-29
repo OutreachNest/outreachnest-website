@@ -388,7 +388,7 @@ function postDateToISO(dateStr) {
   if (!m || !MONTHS[m[1]]) return SITE_PUB_DATE;
   return m[2] + "-" + MONTHS[m[1]] + "-01";
 } // Publication date used in BlogPosting schema
-const CACHE_VERSION = "v174"; // article dateModified
+const CACHE_VERSION = "v175"; // PSX 5-minute refresh
 
 // v24: Related posts map — 2-3 relevant slugs per post, grouped by topic.
 // Injected as a "Read Next" section before </body> to fix Ahrefs warning
@@ -6641,7 +6641,7 @@ function solarIrrApiPayload(state, nowMs) {
 // session is kept until a real new session (volume > 0) is accepted; status comes from the official schedule + PSX's own market state,
 // never from "midnight". Source of truth for hours: https://www.psx.com.pk/psx/exchange/general/trading-hours (Designated Time Schedule).
 const PSX_TZ = 'Asia/Karachi';
-const PSX_REFRESH_OPEN_MS = 60 * 1000;            // while open: at most one PSX request per minute (data is 5-minute delayed anyway)
+const PSX_REFRESH_OPEN_MS = 5 * 60 * 1000;        // while open: at most one PSX request (and one KV write) per 5 minutes; PSX data is 5-minute delayed anyway
 const PSX_REFRESH_CLOSED_MS = 15 * 60 * 1000;     // while closed: one request per 15 minutes (captures the final print + PSX state)
 const PSX_STATE_FRESH_MS = 20 * 60 * 1000;        // PSX market state older than this is ignored in favour of the schedule
 const PSX_HISTORY_MAX = 90;

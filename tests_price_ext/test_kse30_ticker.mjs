@@ -54,8 +54,16 @@ t('refresh: stored under its own key psx_kse30; the KSE-100 key psx_session is n
 t('refresh: stored change/percent are exact (+256.63, +0.52%)', stored().latest.change === 256.63 && stored().latest.changePct === 0.52);
 const f1 = net(() => ok(page())); await X.kse30Refresh(env, { fetchFn: f1, nowMs: at('2026-12-16T13:05'), overrides: OV, force: true });
 t('refresh: exactly one request, to the /indices page', f1.calls.length === 1 && /dps\.psx\.com\.pk\/indices$/.test(f1.calls[0]));
-const f2 = net(() => ok(page())); const th = await X.kse30Refresh(env, { fetchFn: f2, nowMs: at('2026-12-16T13:05:30'), overrides: OV });
-t('throttle: a second refresh within 60 s while open makes no request', th.skipped === 'throttled' && f2.calls.length === 0);
+// Deliberate change (29 Dec 2026): open-session gap raised from 60 s to 5 minutes.
+const f2 = net(() => ok(page())); const th = await X.kse30Refresh(env, { fetchFn: f2, nowMs: at('2026-12-16T13:09:59'), overrides: OV });
+t('throttle: a second refresh within 5 minutes while open makes no request', th.skipped === 'throttled' && f2.calls.length === 0);
+{
+  const e6 = { LICENSE_KV: new FakeKV() }; let puts = 0;
+  const realPut = e6.LICENSE_KV.put.bind(e6.LICENSE_KV); e6.LICENSE_KV.put = (k, ...r) => { if (k === 'psx_kse30') puts++; return realPut(k, ...r); };
+  const f6 = net(() => ok(page()));
+  for (let m = 0; m < 30; m++) await X.kse30Refresh(e6, { fetchFn: f6, nowMs: at('2026-12-16T13:05') + m * 60000, overrides: OV });
+  t('KSE-30: 30 requests one minute apart while open -> 6 KV writes (5-minute gap)', puts === 6);
+}
 await run('2026-12-16T16:00', page({ asof: 'Dec 16, 2026 3:30 PM', cur: '49,700.00', chg: '461.57', pct: '0.94', high: '49,720.00', low: '49,251.45' }));
 t('closing print stored and marked final after 15:30', stored().latest.price === 49700 && stored().latest.final === true);
 const before = JSON.stringify(stored().latest);

@@ -1795,7 +1795,7 @@ function loadPSX(){
   });
 }
 loadPSX();
-setInterval(loadPSX,60000);
+setInterval(loadPSX,300000);
 // KSE-30 for the Market ticker: own endpoint /api/psx-kse30 (stored last valid session). A failed refresh keeps what is shown.
 var _k30Key='';
 function loadKSE30(){
@@ -1807,7 +1807,7 @@ function loadKSE30(){
   }).catch(function(){});
 }
 loadKSE30();
-setInterval(loadKSE30,60000);
+setInterval(loadKSE30,300000);
 
 // ==== SOLAR_EQ BEGIN ====
 // Solar Equipment Price Board — pure helpers. A price is drawn ONLY if its record is complete and verified; everything else is hidden (never shown as a current price).

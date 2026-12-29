@@ -129,7 +129,8 @@ r = await run('2026-12-16T11:50', page({ asof: 'Dec 16, 2026 11:40 AM', vol: '1,
 t('same-day volume going backwards is rejected (cumulative figure)', r.action === 'ignored:volume-regressed');
 r = await run('2026-12-16T11:52', page({ asof: 'Dec 16, 2026 11:30 AM' }), { force: true });
 t('same-day older timestamp is rejected', r.action === 'ignored:not-newer');
-t('throttle: while open a second refresh within 60 s makes no request', await (async () => { const f = net(() => ok(page())); await X.psxRefresh(env, { fetchFn: f, nowMs: at('2026-12-16T11:41'), overrides: OV, force: true }); const n = f.calls.length; const r1 = await X.psxRefresh(env, { fetchFn: f, nowMs: at('2026-12-16T11:41') + 30000, overrides: OV }); const r2 = await X.psxRefresh(env, { fetchFn: f, nowMs: at('2026-12-16T11:41') + 61000, overrides: OV }); return r1.skipped === 'throttled' && f.calls.length === n + 1 && !r2.skipped; })());
+// Deliberate change (29 Dec 2026): open-session gap raised from 60 s to 5 minutes.
+t('throttle: while open a second refresh within 5 minutes makes no request', await (async () => { const f = net(() => ok(page())); await X.psxRefresh(env, { fetchFn: f, nowMs: at('2026-12-16T11:41'), overrides: OV, force: true }); const n = f.calls.length; const r1 = await X.psxRefresh(env, { fetchFn: f, nowMs: at('2026-12-16T11:41') + 299000, overrides: OV }); const r2 = await X.psxRefresh(env, { fetchFn: f, nowMs: at('2026-12-16T11:41') + 300000, overrides: OV }); return r1.skipped === 'throttled' && f.calls.length === n + 1 && !r2.skipped; })());
 t('throttle: while closed one request per 15 minutes', await (async () => { const f = net(() => ok(page({ asof: 'Dec 16, 2026 3:30 PM', state: 'CLOSE', vol: '99,000,000' }))); await X.psxRefresh(env, { fetchFn: f, nowMs: at('2026-12-16T16:00'), overrides: OV, force: true }); const n = f.calls.length; const r1 = await X.psxRefresh(env, { fetchFn: f, nowMs: at('2026-12-16T16:10'), overrides: OV }); const r2 = await X.psxRefresh(env, { fetchFn: f, nowMs: at('2026-12-16T16:16'), overrides: OV }); return r1.skipped === 'throttled' && f.calls.length === n + 1 && !r2.skipped; })());
 // ── weekend / holiday persistence
 {
@@ -196,6 +197,14 @@ const tpage = (o = {}) => {
   await X.psxRefresh(e5, { fetchFn: net(() => ({ ok: false, status: 403 })), nowMs: at('2026-12-16T11:50'), overrides: OV, force: true });
   t('HTTP failures are reported as http-4xx / http-5xx only', X.psxSessionPayload(JSON.parse(e5.LICENSE_KV.m.get('psx_session')), at('2026-12-16T11:51'), OV).health.errorKind === 'http-4xx');
 }
+// ── open-session throttle: minute-by-minute requests may reach PSX and write KV only once per 5 minutes
+{
+  const e6 = { LICENSE_KV: new FakeKV() }; let puts = 0;
+  const realPut = e6.LICENSE_KV.put.bind(e6.LICENSE_KV); e6.LICENSE_KV.put = (k, ...r) => { if (k === 'psx_session') puts++; return realPut(k, ...r); };
+  const f6 = net(() => ok(page({ asof: 'Dec 16, 2026 10:00 AM' })));
+  for (let m = 0; m < 30; m++) await X.psxRefresh(e6, { fetchFn: f6, nowMs: at('2026-12-16T10:00') + m * 60000, overrides: OV });
+  t('KSE-100: 30 requests one minute apart while open -> 6 KV writes (5-minute gap)', puts === 6);
+}
 // ── route (same-origin, KV read; refresh through the injected page fetch)
 {
   const Worker = (await import(process.env.PATCHED_WORKER)).default, O = 'https://getoutreachnest.com';
@@ -224,7 +233,8 @@ t('panel reads /api/psx-session; no stooq / open-as-previous-close fallback and 
 t('panel shows MARKET: OPEN/CLOSED, Last Trading Session, High/Low, Prev Close, Volume, Trading Date', /MARKET: /.test(script) && /Last Trading Session: /.test(script) && /Day High \/ Low/.test(script) && /Prev Close/.test(script) && />Volume</.test(script) && /Trading Date/.test(script));
 t('panel marks previous-session data as "Completed session (not live)" and live only when server says kind=live', /Completed session \(not live\)/.test(script) && /x\.kind==='live'/.test(script) && /d\.kind==='live'/.test(script));
 t('a failed refresh never blanks displayed data (error branch only when nothing was ever shown)', /if\(!PSX_STATE\)\{/.test(script) && /PSX_STATE=p;updateMarketOpenClass\(\);renderPSX\(p\)/.test(script));
-t('refreshes every 60 s so open/close edges appear within a minute', /setInterval\(loadPSX,60000\)/.test(script));
+// Deliberate change (29 Dec 2026): 60 s polling caused about 2 KV writes a minute per open session; PSX data is 5-minute delayed.
+t('polls KSE-100 and KSE-30 every 5 minutes', /setInterval\(loadPSX,300000\)/.test(script) && /setInterval\(loadKSE30,300000\)/.test(script));
 t('status pill styles for open (green, blinking) and closed (red) exist', /\.psx-pill\.open\{/.test(H) && /\.psx-pill\.closed\{/.test(H));
 t('ticker KSE-100 item is fed from the stored session (price + change)', /_tickerData\.psx=\{price:d\.price,chg:d\.change,change:d\.change,changePct:d\.changePct,prev:d\.prev,tradingDate:d\.tradingDate\}/.test(script));
 t('existing five-column KSE-100 panel structure kept', (script.match(/class="psx-col"/g) || []).length === 5 && /psx-range-bar/.test(script));

@@ -62,7 +62,8 @@ t('throttle: a second refresh within 5 minutes while open makes no request', th.
   const realPut = e6.LICENSE_KV.put.bind(e6.LICENSE_KV); e6.LICENSE_KV.put = (k, ...r) => { if (k === 'psx_kse30') puts++; return realPut(k, ...r); };
   const f6 = net(() => ok(page()));
   for (let m = 0; m < 30; m++) await X.kse30Refresh(e6, { fetchFn: f6, nowMs: at('2026-12-16T13:05') + m * 60000, overrides: OV });
-  t('KSE-30: 30 requests one minute apart while open -> 6 KV writes (5-minute gap)', puts === 6);
+  // Deliberate change (29 Dec 2026): unchanged data is no longer rewritten.
+  t('KSE-30: 30 requests one minute apart while open -> 6 PSX requests (5-minute gap), unchanged data written once', f6.calls.length === 6 && puts === 1);
 }
 await run('2026-12-16T16:00', page({ asof: 'Dec 16, 2026 3:30 PM', cur: '49,700.00', chg: '461.57', pct: '0.94', high: '49,720.00', low: '49,251.45' }));
 t('closing print stored and marked final after 15:30', stored().latest.price === 49700 && stored().latest.final === true);

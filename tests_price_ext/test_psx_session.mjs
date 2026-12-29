@@ -203,7 +203,8 @@ const tpage = (o = {}) => {
   const realPut = e6.LICENSE_KV.put.bind(e6.LICENSE_KV); e6.LICENSE_KV.put = (k, ...r) => { if (k === 'psx_session') puts++; return realPut(k, ...r); };
   const f6 = net(() => ok(page({ asof: 'Dec 16, 2026 10:00 AM' })));
   for (let m = 0; m < 30; m++) await X.psxRefresh(e6, { fetchFn: f6, nowMs: at('2026-12-16T10:00') + m * 60000, overrides: OV });
-  t('KSE-100: 30 requests one minute apart while open -> 6 KV writes (5-minute gap)', puts === 6);
+  // Deliberate change (29 Dec 2026): unchanged data is no longer rewritten.
+  t('KSE-100: 30 requests one minute apart while open -> 6 PSX requests (5-minute gap), unchanged data written once', f6.calls.length === 6 && puts === 1);
 }
 // ── route (same-origin, KV read; refresh through the injected page fetch)
 {

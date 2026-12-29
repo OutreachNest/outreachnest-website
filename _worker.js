@@ -6695,7 +6695,7 @@ async function psxStore(kv, key, before, st, nowMs, gap, sched) {
   const old = before ? JSON.parse(before) : null;
   const beat = !old || !old.status || !old.status.lastAttempt || nowMs - old.status.lastAttempt >= PSX_KV_HEARTBEAT_MS;
   // A PSX market state that disagrees with the published schedule is only honoured while fresh, so keep it fresh.
-  const override = !!(st.pstate && st.pstate.value && sched && /open/i.test(st.pstate.value) !== (sched === 'OPEN') && (!old.pstate || nowMs - old.pstate.at >= 10 * 60 * 1000));
+  const override = !!(st.pstate && st.pstate.value && sched && /open/i.test(st.pstate.value) !== (sched === 'OPEN') && (!old || !old.pstate || nowMs - old.pstate.at >= 10 * 60 * 1000));
   if (beat || override || sig(old) !== sig(st)) await kv.put(key, JSON.stringify(st), { expirationTtl: 86400 * 400 });
   const marks = PSX_MARKS.get(kv) || {}; marks[key] = nowMs; PSX_MARKS.set(kv, marks);
   try { if (typeof caches !== 'undefined') await caches.default.put(psxMarkUrl(key), new Response(String(nowMs), { headers: { 'Cache-Control': 'max-age=' + Math.ceil(gap / 1000) } })); } catch (e) {}

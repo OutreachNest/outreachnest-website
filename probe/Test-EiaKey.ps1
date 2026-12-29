@@ -20,6 +20,14 @@
         if ($resp.ContentType) { $type = [string]$resp.ContentType } elseif ($resp.Content) { $type = [string]$resp.Content.Headers.ContentType }
       }
       if ($_.ErrorDetails) { $body = [string]$_.ErrorDetails.Message }
+      # Windows PowerShell 5.1 often leaves that empty; read the reply body directly.
+      if (-not $body -and $resp -and ($resp | Get-Member -Name GetResponseStream)) {
+        try {
+          $stream = $resp.GetResponseStream()
+          if ($stream.CanSeek) { $stream.Position = 0 }
+          $body = (New-Object IO.StreamReader($stream)).ReadToEnd()
+        } catch { }
+      }
     }
     $kind = 'other'; $note = ''; $verdict = 'INCONCLUSIVE'
     $json = $null

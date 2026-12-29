@@ -1,7 +1,7 @@
-// FRED official API: valid, missing, malformed and failed responses; backup retry; connectivity route. No real network.
+// FRED official API: valid, missing, malformed and failed responses; backup retry. No real network.
 import { loadBlock, FakeKV, t, summary, fakeSheet } from './harness.mjs';
 if (!process.env.PATCHED_WORKER) { console.error('Run via run_all.sh'); process.exit(2); }
-const X = loadBlock(), Worker = (await import(process.env.PATCHED_WORKER)).default;
+const X = loadBlock();
 const API = 'https://api.stlouisfed.org', CSV = 'https://fred.stlouisfed.org', MIRROR = 'https://raw.githubusercontent.com';
 const NOW = Date.parse('2026-12-15T07:00:00Z');
 const mirrorCsv = 'Date,Price\n2026-12-10,73.40\n2026-12-11,73.55\n';
@@ -39,17 +39,5 @@ for (const [name, api, expect] of [
   const next = await run(e, make(() => res(200, good)), NOW + 3600e3 - 40000);
   t('on backup: no retry within 30 minutes, retry on the next hourly cron', early.skipped === 'throttled' && next.ok && /^FRED API/.test(st(e).source));
   t('after recovery: back to the 6 hour interval', (await run(e, make(() => res(200, good)), NOW + 2 * 3600e3)).skipped === 'throttled');
-}
-{
-  const e = { ...env(), EIA_API_KEY: 'A'.repeat(40) }, real = globalThis.fetch, seen = [];
-  globalThis.fetch = async u => { seen.push(String(u)); return String(u).startsWith(API) ? (String(u).includes('kkkk') ? new Response(good, { headers: { 'content-type': 'application/json' } }) : new Response('{"error_code":400,"error_message":"api_key is not set"}', { status: 400, headers: { 'content-type': 'application/json' } })) : new Response('<html>', { status: 403, headers: { 'content-type': 'text/html' } }); };
-  const get = h => Worker.fetch(new Request('https://getoutreachnest.com/api/brent-reach', { headers: h }), e, { waitUntil() {} });
-  t('connectivity route needs a same-origin Referer', (await get({})).status === 403 && seen.length === 0);
-  const r = await get({ Referer: 'https://getoutreachnest.com/market' }), body = await r.text(), j = JSON.parse(body);
-  t('connectivity route separates reachability, key and block', j.sources.fredApiNoKey.error === 'API-key-rejected' && j.sources.eiaApiNoKey.type === 'html' && j.sources.fredApiConfiguredKey.newest.date === '2026-12-11');
-  t('connectivity route never returns a key or a page body', !body.includes('kkkk') && !body.includes('AAAA') && !body.includes('<html') && j.eiaKeyLooksValid === true);
-  const n = seen.length; await get({ Referer: 'https://getoutreachnest.com/market' });
-  t('a second call within 5 minutes reaches no provider', seen.length === n);
-  globalThis.fetch = real;
 }
 summary('brent-fred-api');

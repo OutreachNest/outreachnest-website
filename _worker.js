@@ -3317,12 +3317,6 @@ const __siteWorker = {
       try { return pxJson(solarMarketPayload(JSON.parse((await env.LICENSE_KV.get('solar_market')) || '[]'), Date.now())); }
       catch (e) { return pxJson({ ok: false, error: 'read failed' }, 500); }
     }
-    // Temporary source connectivity check, run from Cloudflare itself (remove once a direct source is verified).
-    if (url.pathname === "/api/brent-reach" && request.method === "GET") {
-      if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
-      return pxJson(await brentReach(env, fetch, Date.now(), request.cf && request.cf.colo));
-    }
-
     if ((url.pathname === "/api/brent" || url.pathname === "/api/lpg-consumer") && request.method === "GET") {
       if (!pxSameOrigin(request, url)) return pxJson({ error: 'forbidden' }, 403);
       try {
@@ -4572,54 +4566,6 @@ function parseFredBrentCsv(text) {
   return { ok: true, rows };
 }
 // EIA API v2 JSON: { response: { data: [ { period:"YYYY-MM-DD", value:"74.12", series:"RBRTE", ... } ] } }
-// Fixed URLs only (no caller input). Reports status, response type and a short error class; never a body or a key.
-// Real keys are used only where configured, and only the newest public observation is returned. Cached for 5 minutes.
-const BRENT_REACH_CACHE = { at: 0, value: null };
-async function brentReach(env, fetchFn, nowMs, colo) {
-  if (BRENT_REACH_CACHE.value && nowMs - BRENT_REACH_CACHE.at < 300000) return BRENT_REACH_CACHE.value;
-  const markUrl = 'https://getoutreachnest.com/__brent-reach-2';
-  try { if (typeof caches !== 'undefined') { const c = await caches.default.match(markUrl); if (c) return await c.json(); } } catch (e) {}
-  const eia = 'https://api.eia.gov/v2/petroleum/pri/spt/data/';
-  const eiaQuery = '&frequency=daily&data[0]=value&facets[series][]=RBRTE&sort[0][column]=period&sort[0][direction]=desc&length=5';
-  const fred = 'https://api.stlouisfed.org/fred/series/observations?series_id=DCOILBRENTEU&file_type=json&sort_order=desc&limit=40';
-  const eiaKey = String(env.EIA_API_KEY || '').trim(), fredKey = String(env.FRED_API_KEY || '').trim();
-  const last = r => (r && r[0]) ? { date: r[0].date, value: r[0].value } : null;
-  const today = new Date(nowMs).toISOString().slice(0, 10);
-  const newest = rows => last(rows.filter(x => x.date <= today).sort((a, b) => a.date < b.date ? 1 : -1));
-  const targets = {
-    fredApiNoKey: [fred], fredApiDummyKey: [fred + '&api_key=00000000000000000000000000000000'],
-    eiaApiNoKey: [eia], eiaApiDummyKey: [eia + '?api_key=not-a-real-key' + eiaQuery],
-    fredWebsiteCsv: [brentFredUrl(nowMs), t => newest(parseFredBrentCsv(t).rows)],
-    dataHubMirror: [BRENT_MIRROR_URL, t => newest(parseBrentMirrorCsv(t).rows)],
-    dbnomics: ['https://api.db.nomics.world/v22/series/EIA/PET/RBRTE.D?observations=1', t => {
-      const d = JSON.parse(t).series.docs[0]; for (let i = d.period.length - 1; i >= 0; i--) if (typeof d.value[i] === 'number') return { date: d.period[i], value: d.value[i] }; return null; }],
-    alphaVantageDemo: ['https://www.alphavantage.co/query?function=BRENT&interval=monthly&apikey=demo', t => { const d = JSON.parse(t).data; return d && d[0] ? { date: d[0].date, value: d[0].value } : null; }]
-  };
-  targets.fredApiNoHeaders = [fred, null, {}];
-  targets.eiaReleaseTable11 = ['https://ir.eia.gov/wpsr/table11.csv', t => ({ bytes: t.length, header: t.split('\n')[0].slice(0, 200), brent: t.split('\n').filter(l => /brent/i.test(l)).slice(0, 3).map(l => l.slice(0, 200)) })];
-  if (eiaKey) targets.eiaApiConfiguredKeyRoot = ['https://api.eia.gov/v2/?api_key=' + encodeURIComponent(eiaKey), () => ({ accepted: true })];
-  if (eiaKey) targets.eiaApiConfiguredKey = [eia + '?api_key=' + encodeURIComponent(eiaKey) + eiaQuery, t => newest(parseEiaBrentJson(JSON.parse(t)).rows)];
-  if (fredKey) targets.fredApiConfiguredKey = [fred + '&api_key=' + encodeURIComponent(fredKey), t => newest(parseFredApiBrentJson(JSON.parse(t)).rows)];
-  const probe = async ([u, parse, headers]) => {
-    try {
-      const r = await fetchFn(u, { headers: headers || { 'User-Agent': BRENT_FETCH_UA, 'Accept': 'application/json, text/csv;q=0.9, */*;q=0.5' }, signal: AbortSignal.timeout(BRENT_FETCH_TIMEOUT_MS) });
-      const ct = String((r.headers && r.headers.get('content-type')) || '');
-      const out = { reached: true, status: r.status, type: /html/i.test(ct) ? 'html' : /json/i.test(ct) ? 'json' : /csv|text/i.test(ct) ? 'text' : 'other' };
-      const text = await r.text();
-      if (!r.ok) {
-        try { const j = JSON.parse(text); const c = j.error && j.error.code; if (/^[A-Z_]{3,40}$/.test(c)) out.error = c;
-          else if (typeof j.error_message === 'string') out.error = /api_key/.test(j.error_message) ? 'API-key-rejected' : 'request-rejected'; } catch (e) {}
-      } else if (parse) { try { out.newest = parse(text); } catch (e) { out.newest = null; out.error = 'unparseable'; } }
-      return out;
-    } catch (e) { return { reached: false, error: e && e.name === 'TimeoutError' ? 'timeout' : 'network' }; }
-  };
-  const names = Object.keys(targets), results = await Promise.all(names.map(n => probe(targets[n])));
-  const value = { checkedAt: new Date(nowMs).toISOString(), colo: colo || null, eiaKeyConfigured: !!eiaKey, fredKeyConfigured: !!fredKey,
-    eiaKeyLooksValid: eiaKey ? /^[A-Za-z0-9]{40}$/.test(eiaKey) : null, sources: Object.fromEntries(names.map((n, i) => [n, results[i]])) };
-  BRENT_REACH_CACHE.at = nowMs; BRENT_REACH_CACHE.value = value;
-  try { if (typeof caches !== 'undefined') await caches.default.put(markUrl, new Response(JSON.stringify(value), { headers: { 'Cache-Control': 'max-age=300' } })); } catch (e) {}
-  return value;
-}
 function parseFredApiBrentJson(obj) {
   const data = obj && Array.isArray(obj.observations) ? obj.observations : null;
   if (!data) return { ok: false, error: 'unexpected FRED API response shape', rows: [] };

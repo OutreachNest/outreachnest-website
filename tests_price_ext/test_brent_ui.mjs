@@ -172,6 +172,8 @@ t('LPG consumer loader is byte-identical to HEAD except the empty-state message 
 {
   const b = await show(api({ status: { lastSuccess: 1, lastAttempt: 1, sourceError: null, sheetError: null, backup: true } }));
   t('backup refresh is clearly indicated', /Backup source in use/.test(b.text));
+  const s = await show(api({ latest: latest({ marketDate: '2026-12-01', stale: true }), history: [row('2026-12-01', 73.55)], status: { lastSuccess: 1, lastAttempt: 1, sourceError: null, sheetError: null, backup: true } }));
+  t('stale backup data makes no claim about what the source has published', /no newer price has reached this page/.test(s.text) && !/has not published/.test(s.text));
   const n = await show(api());
   t('no backup or FRED API notice on a normal refresh', !/Backup source in use|FRED® API/.test(n.text));
   const f = await show(api({ latest: latest({ source: 'FRED API / U.S. EIA (DCOILBRENTEU) Europe Brent spot' }) }));

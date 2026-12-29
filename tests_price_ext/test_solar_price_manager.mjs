@@ -51,6 +51,7 @@ const PW = 'pw-' + crypto.randomBytes(9).toString('hex'), salt = crypto.randomBy
 const account = { id: 'editor-01', name: 'Test Editor', role: 'solar_admin', status: 'active', accountVersion: 1, salt: salt.toString('hex'), iterations: 10000, hash: crypto.pbkdf2Sync(PW, salt, 10000, 32, 'sha256').toString('hex') };
 const kv = new FakeKV(), ORIGIN = 'https://getoutreachnest.com';
 const env = { LICENSE_KV: kv, SV_LIMITER: LIM.forKv(kv), SESSION_SECRET: 'TEST_NOT_REAL_' + crypto.randomBytes(24).toString('hex'), APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: FUEL_SECRET, SOLAR_VERIFIERS: JSON.stringify([account]), ASSETS: { fetch: async () => new Response('asset') } };
+env.SV_LIMITER._bind(env);   // the collector runs inside the Durable Object, which sees the same bindings
 const req = async (path, init = {}) => { const r = await W.default.fetch(new Request(ORIGIN + path, init), env, { waitUntil() {} }); return { s: r.status, b: await r.json(), h: r.headers }; };
 const base = { Origin: ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' };
 const li = await req('/api/verifier-login', { method: 'POST', headers: base, body: JSON.stringify({ id: 'editor-01', password: PW }) });

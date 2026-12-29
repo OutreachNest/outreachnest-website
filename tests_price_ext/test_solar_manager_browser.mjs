@@ -21,16 +21,19 @@ const accounts = [await rec('admin-01', 'Test Admin', 'solar_admin', PW['admin-0
 const kv = new FakeKV(); let skew = 0; const realNow = Date.now.bind(Date); Date.now = () => realNow() + skew;
 const sheet = new Map(), mode = { post: 'ok' }; const rk = (b) => (b.category + '|' + b.name).toLowerCase(); let upstream = [];
 const realFetch = globalThis.fetch;
+const market = []; let feedHits = 0, feedOn = false;   // Run Now path: a synthetic feed and an in-memory "Solar Market" tab
 globalThis.fetch = async (u, o) => { u = String(u);
+  if (u === 'https://api.test/p') { feedHits++; return new Response(JSON.stringify({ published: new Date(Date.now() + 5 * 3600000).toISOString().slice(0, 10), items: [{ category: 'panel', model: 'UI Panel 585W', spec: 'x', unit: 'PKR/W', price: 40 }] })); }
   if (!u.startsWith('https://script.test')) throw new Error('network blocked in test: ' + u.split('?')[0]);
   if (!o || !o.method || o.method === 'GET') return new Response(JSON.stringify({ ok: true, items: [...sheet.values()] }));
   const b = JSON.parse(o.body); if (b.action === 'solar-read-v2') return new Response(JSON.stringify(b.secret === FUEL ? { ok: true, items: [...sheet.values()], solarSchema: 2 } : { ok: false, error: 'Unauthorized' }));
+  if (/^solar-market-/.test(b.action)) { if (b.rows) market.push(...b.rows.map((r) => ({ ...r, priceMax: String(r.priceMax) }))); return new Response(JSON.stringify({ ok: true, action: b.action, fence: b.fence, rows: market })); }
   upstream.push(b.action); if (b.secret !== FUEL) return new Response(JSON.stringify({ ok: false, error: 'Unauthorized' }));
   let res; if (b.action === 'solar-upsert-v2') { const had = sheet.has(rk(b)); sheet.set(rk(b), { category: b.category, name: b.name, price: b.price, unit: b.unit, brand: b.brand, model: b.model, specs: b.specs, source: b.source, sourceCount: b.sourceCount, lastVerified: b.lastVerified, gstTreatment: b.gstTreatment, status: 'verified', solarSchema: 2 }); res = { ok: true, status: had ? 'updated' : 'inserted', evidence: b.brand !== undefined };
   } else res = sheet.delete(rk(b)) ? { ok: true, status: 'deleted' } : { ok: false, error: 'No item found' };
   if (mode.post === 'timeout_after_apply') { mode.post = 'ok'; const e = new Error('timed out'); e.name = 'TimeoutError'; throw e; }
   res.solarSchema = 2; return new Response(JSON.stringify(res)); };
-const env = () => ({ LICENSE_KV: kv, SV_LIMITER: LIMNS, SESSION_SECRET, ADMIN_PASS: 'x', APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: FUEL, SOLAR_VERIFIERS: JSON.stringify(accounts), ASSETS: { fetch: async () => new Response('asset', { status: 200 }) } });
+const env = () => ({ LICENSE_KV: kv, SV_LIMITER: LIMNS, SESSION_SECRET, ADMIN_PASS: 'x', APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: FUEL, SOLAR_VERIFIERS: JSON.stringify(accounts), ASSETS: { fetch: async () => new Response('asset', { status: 200 }) }, ...(feedOn ? { SOLAR_MARKET_FEEDS: JSON.stringify([{ name: 'UI source', url: 'https://api.test/p', permission: 'test only' }]) } : {}) });
 // The Worker redirects plain http to https, so the test server is real HTTPS with a throw-away self-signed certificate (created in a temp dir, deleted at the end).
 const certDir = fs.mkdtempSync(path.join(os.tmpdir(), 'solar-ed-')); const gen = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', certDir + '/k.pem', '-out', certDir + '/c.pem', '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost'], { encoding: 'utf8' });
 if (gen.status !== 0) { console.log('solar manager browser: SKIPPED (openssl not available to create a test certificate)'); process.exit(process.env.ALLOW_BROWSER_SKIP === '1' ? 0 : 3); }
@@ -40,7 +43,7 @@ const server = https.createServer({ key: fs.readFileSync(certDir + '/k.pem'), ce
   const chunks = []; for await (const c of req) chunks.push(c);
   const headers = new Headers(); for (const [k, v] of Object.entries(req.headers)) if (typeof v === 'string') headers.set(k, v);
   headers.set('CF-Connecting-IP', '127.0.0.1');
-  let r; try { r = await W.fetch(new Request(url.href, { method: req.method, headers, body: ['GET', 'HEAD'].includes(req.method) ? undefined : Buffer.concat(chunks) }), env(), { waitUntil() {} }); } catch (e) { res.statusCode = 500; return res.end('worker error'); }
+  let r; try { r = await W.fetch(new Request(url.href, { method: req.method, headers, body: ['GET', 'HEAD'].includes(req.method) ? undefined : Buffer.concat(chunks) }), LIMNS._bind(env())._inst.env, { waitUntil() {} }); } catch (e) { res.statusCode = 500; return res.end('worker error'); }
   res.statusCode = r.status; r.headers.forEach((v, k) => { if (k !== 'set-cookie') res.setHeader(k, v); }); const sc = r.headers.getSetCookie ? r.headers.getSetCookie() : []; if (sc.length) res.setHeader('Set-Cookie', sc);
   res.end(Buffer.from(await r.arrayBuffer())); });
 await new Promise((r) => server.listen(0, r)); const B = 'https://localhost:' + server.address().port;
@@ -83,6 +86,11 @@ try {
   t('automatic tab shows every status line', ['Automation status', 'Enabled / Disabled', 'Last successful run', 'Next scheduled run', 'Sources configured', 'Panels collection status', 'Inverters collection status', 'Batteries collection status', 'Pending records', 'Failed records'].every((x) => info.includes(x)));
   t('no source: Enable and Run Now are disabled', await page.isDisabled('#sadm-auto-run') && await page.isDisabled('#sadm-auto-enable'));
   if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
+  feedOn = true; await page.click('#sadm-tab-add'); await page.click('#sadm-tab-auto'); await page.waitForTimeout(700);
+  await page.click('#sadm-auto-enable'); await page.waitForTimeout(900);
+  t('with a source: Enable works and Run Now becomes clickable, nothing fetched yet', !(await page.isDisabled('#sadm-auto-run')) && feedHits === 0);
+  await page.click('#sadm-auto-run'); await page.waitForTimeout(1500);
+  t('Run Now click runs the collector: source fetched, row written and read back, success shown', feedHits === 1 && market.length === 1 && market[0].price === 40 && /Done/.test(await txt('sadm-auto-status')) && !/Last successful run: —/.test(await txt('sadm-auto-info')));
   await page.click('#sadm-tab-add'); await page.click('button:has-text("Sign out")'); await page.waitForTimeout(500);
   await login('editor-01', PW['editor-01']);
   t('editor: no Delete tab, no automation buttons', !(await vis('sadm-tab-del')) && !(await vis('sadm-auto-actions')));

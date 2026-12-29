@@ -24,4 +24,5 @@ new_sqlite_classes = ["SvLimiter"]
 APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyVck5HSDjcMs3FdB1rpJe0xMOPeuAuUEJo1hENEMTpzRxmutKlSJ26fiOdScu1S8m8/exec"
 
 [triggers]
-crons = ["0 * * * *"]
+# 0: fuel, Brent and the other jobs. 30: Solar market collector only (separate CPU budget; must match SM_CRON in _worker.js).
+crons = ["0 * * * *", "30 * * * *"]

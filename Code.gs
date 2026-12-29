@@ -352,7 +352,7 @@ function doPost(e) {
     if (body.action === 'brent-upsert')        { return handleBrentUpsert_(body, true); }
     if (body.action === 'brent-read')          { return handleBrentRead_(body, true); }
     if (body.action === 'solar-market-upsert') { return handleSolarMarketUpsert_(body); }
-    if (body.action === 'solar-market-read')   { return handleSolarMarketRead_(); }
+    if (body.action === 'solar-market-read')   { return handleSolarMarketRead_(body); }
     if (body.action === 'lpg-consumer-upsert') { return handleLpgConsumerUpsert_(body, true); }
 
     // ── Fuel: delete ──────────────────────────────────────────────
@@ -1447,8 +1447,8 @@ function handleLpgConsumerUpsertLocked_(body) {
 
 // ==== SOLAR_MARKET BEGIN — append-only "Solar Market" tab (never touches Fuel, Brent or "Solar Prices") ====
 var SM_TAB = 'Solar Market';
-var SM_HEAD = ['Category','Model','Spec','Unit','Price','City','Available','Source','URL','Published','FetchedAt'];
-var SM_KEYS = ['category','model','spec','unit','price','city','available','source','url','published','fetchedAt'];
+var SM_HEAD = ['Category','Model','Spec','Unit','Price','City','Available','Source','URL','Published','FetchedAt','Brand','GST','ProductURL','PriceMax'];
+var SM_KEYS = ['category','model','spec','unit','price','city','available','source','url','published','fetchedAt','brand','gst','productUrl','priceMax'];
 function smSheet_() {
   var ss = SpreadsheetApp.openById(SHEET_ID), sh = ss.getSheetByName(SM_TAB);
   if (!sh) { sh = ss.insertSheet(SM_TAB); sh.getRange(1, 1, 1, SM_HEAD.length).setValues([SM_HEAD]); sh.setFrozenRows(1); }
@@ -1462,29 +1462,47 @@ function smRows_(sh) {
     var r = {}; SM_KEYS.forEach(function(k, i) { r[k] = k === 'price' ? Number(v[i]) : String(v[i]); }); return r;
   });
 }
-function smId_(r) { return [r.category, r.model, r.spec, r.unit, r.city, r.source, r.published].join('|').toLowerCase(); }
+function smId_(r) { return [r.category, r.model, r.spec, r.unit, r.city].concat(r.gst || []).concat([r.source, r.published]).join('|').toLowerCase(); }
+// Newest observation per product and source. The tab keeps all history; the Worker only needs the latest of each.
+function smLatest_(rows) {
+  var latest = {};
+  rows.forEach(function(r) {
+    var k = [r.category, r.model, r.spec, r.unit, r.city].concat(r.gst || []).concat([r.source]).join('|').toLowerCase();
+    if (!latest[k] || latest[k].published < r.published) latest[k] = r;
+  });
+  return Object.keys(latest).map(function(k) { return latest[k]; });
+}
+// Fencing for collector runs (caller holds the script lock): a token lower than one already seen belongs to a superseded run.
+function smFence_(token) {
+  if (!(typeof token === 'number' && token > 0 && token % 1 === 0)) throw new Error('missing run token');
+  var props = PropertiesService.getScriptProperties(), seen = Number(props.getProperty('SM_FENCE')) || 0;
+  if (token < seen) throw new Error('superseded run');
+  if (token > seen) props.setProperty('SM_FENCE', String(token));
+  return token;
+}
 function handleSolarMarketUpsert_(body) {
   try {
+    var fence = smFence_(body.fence);
     var rows = body.rows;
     if (!Array.isArray(rows) || !rows.length || rows.length > 100) throw new Error('rows must hold 1-100 items');
     var sh = smSheet_(), have = {}, add = [], results = [];
-    smRows_(sh).forEach(function(r) { have[smId_(r)] = r.price; });
+    smRows_(sh).forEach(function(r) { have[smId_(r)] = r.price + '|' + (r.priceMax || ''); });
     rows.forEach(function(r) {
       var values = SM_KEYS.map(function(k) { return k === 'price' ? Number(r[k]) : String(r[k] == null ? '' : r[k]).substring(0, 300); });
       var bad = !(Number(r.price) > 0) || !/^\d{4}-\d{2}-\d{2}$/.test(String(r.published)) || values.some(function(v) { return typeof v === 'string' && /^[=+\-@]/.test(v); });
-      var id = smId_(r), status = bad ? 'invalid' : have[id] === undefined ? 'inserted' : have[id] === Number(r.price) ? 'unchanged' : 'conflict';
-      if (status === 'inserted') { add.push(values); have[id] = Number(r.price); }
+      var id = smId_(r), status = bad ? 'invalid' : have[id] === undefined ? 'inserted' : have[id] === Number(r.price) + '|' + (r.priceMax || '') ? 'unchanged' : 'conflict';
+      if (status === 'inserted') { add.push(values); have[id] = Number(r.price) + '|' + (r.priceMax || ''); }
       results.push({ status: status });
     });
     if (add.length) {
       var range = sh.getRange(sh.getLastRow() + 1, 1, add.length, SM_KEYS.length);
       range.setNumberFormat('@'); range.setValues(add); SpreadsheetApp.flush();
     }
-    return jsonOut_({ ok: true, action: 'solar-market-upsert', results: results });
+    return jsonOut_({ ok: true, action: 'solar-market-upsert', fence: fence, results: results });
   } catch (err) { return jsonOut_({ ok: false, error: err.message }); }
 }
-function handleSolarMarketRead_() {
-  try { return jsonOut_({ ok: true, action: 'solar-market-read', rows: smRows_(smSheet_()) }); }
+function handleSolarMarketRead_(body) {
+  try { var fence = smFence_(body.fence); return jsonOut_({ ok: true, action: 'solar-market-read', fence: fence, rows: smLatest_(smRows_(smSheet_())) }); }
   catch (err) { return jsonOut_({ ok: false, error: err.message }); }
 }
 // ==== SOLAR_MARKET END ====

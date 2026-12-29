@@ -3,16 +3,18 @@ import fs from 'fs'; import vm from 'vm'; import os from 'os'; import path from 
 import { t, summary } from './harness.mjs';
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..') + '/';
 const tmp = path.join(os.tmpdir(), 'sm_worker.mjs'); fs.copyFileSync(root + '_worker.js', tmp);
-const W = (await import(tmp)).default;
+const MOD = await import(tmp), W = MOD.default;
+const LIM = (await import('./fake_limiter.mjs')).makeLimiterFactory(MOD.SvLimiter);
 const fault = {}; const sheets = {};
 class Sheet { constructor() { this.rows = []; } getLastRow() { return this.rows.length; } setFrozenRows() {}
   getRange(r, c, nr = 1, nc = 1) { const s = this; return { setNumberFormat() { return this; },
     setValues(v) { if (!fault.lost) v.forEach((row, i) => { s.rows[r - 1 + i] = row.slice(); }); return this; },
     getValues() { if (fault.read) throw new Error('read failed'); return Array.from({ length: nr }, (_, i) => Array.from({ length: nc }, (_, j) => (s.rows[r - 1 + i] || [])[c - 1 + j] ?? '')); } }; } }
+const props = {};
 const gs = { console, Date, JSON, Math, String, Number, Object, Array, RegExp, Error, parseFloat, isNaN, isFinite,
   SpreadsheetApp: { openById: () => ({ getSheetByName: n => sheets[n] || null, insertSheet: n => (sheets[n] = new Sheet()) }), flush() {} },
   ContentService: { MimeType: { JSON: 'j' }, createTextOutput: s => ({ setMimeType() { return this; }, getContent: () => s }) },
-  LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) }, PropertiesService: { getScriptProperties: () => ({ getProperty: () => 'fs' }) }, Logger: { log() {} }, Utilities: { formatDate: d => d.toISOString().slice(0, 10) } };
+  LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) }, PropertiesService: { getScriptProperties: () => ({ getProperty: k => k === 'SM_FENCE' ? props.SM_FENCE ?? null : 'fs', setProperty: (k, v) => { props[k] = v; } }) }, Logger: { log() {} }, Utilities: { formatDate: d => d.toISOString().slice(0, 10) } };
 vm.createContext(gs); vm.runInContext(fs.readFileSync(root + 'Code.gs', 'utf8'), gs);
 let feeds = {}; let calls = [];
 const item = (price, extra) => Object.assign({ category: 'panel', model: 'Test N-type 585W', spec: 'bifacial', unit: 'PKR/W', price }, extra);
@@ -24,12 +26,14 @@ globalThis.fetch = async (u, o) => { u = String(u);
 let puts = []; const kv = { m: new Map(), async get(k, type) { const v = this.m.get(k) ?? null; return type === 'json' && v ? JSON.parse(v) : v; }, async put(k, v) { puts.push(k); this.m.set(k, v); }, async delete() {}, async list() { return { keys: [] }; } };
 const A = 'https://feed-a.test/p.json', B = 'https://feed-b.test/p.json';
 kv.m.set('solar_auto_enabled', 'on');   // collection is off until an administrator enables it
-const env = { SOLAR_MARKET_PUBLIC: 'yes', LICENSE_KV: kv, APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SESSION_SECRET: 's', ADMIN_PASS: 'x', ASSETS: { fetch: async () => new Response('a') } };
+const env = { SV_LIMITER: LIM.forKv(kv), SOLAR_MARKET_PUBLIC: 'yes', LICENSE_KV: kv, APPS_SCRIPT_URL: 'https://script.test/x', FUEL_API_SECRET: 'fs', SESSION_SECRET: 's', ADMIN_PASS: 'x', ASSETS: { fetch: async () => new Response('a') } };
+env.SV_LIMITER._bind(env);
 let now = Date.parse('2026-12-20T01:00:00Z'); const RealNow = Date.now; Date.now = () => now; const log = console.log; console.error = console.warn = () => {};
-const cron = async () => { const p = []; console.log = () => {}; await W.scheduled({}, env, { waitUntil: x => p.push(x) }); await Promise.allSettled(p); console.log = log; };
+const cron = async () => { const p = []; console.log = () => {}; await W.scheduled({ cron: '30 * * * *' }, env, { waitUntil: x => p.push(x) }); await Promise.allSettled(p); console.log = log; };
 const smPuts = () => puts.filter(k => k.startsWith('solar_market')).length;
 const api = async () => { const o = 'https://getoutreachnest.com'; return (await W.fetch(new Request(o + '/api/solar-market', { headers: { Referer: o + '/market' } }), env, { waitUntil() {} })).json(); };
-const status = () => JSON.parse(kv.m.get('solar_market_status') || '{}'); const rows = () => (sheets['Solar Market'] ? sheets['Solar Market'].rows.length - 1 : 0);
+const status = () => env.SV_LIMITER._store.get('smrun:status') || {};   // run status lives in the Durable Object, not KV
+const rows = () => (sheets['Solar Market'] ? sheets['Solar Market'].rows.length - 1 : 0);
 
 await cron(); t('no permitted feed configured: nothing fetched, no KV writes', !calls.length && smPuts() === 0);
 env.SOLAR_MARKET_FEEDS = JSON.stringify([{ name: 'No permission', url: A }]); await cron(); t('feed without recorded permission is never fetched', !calls.some(c => c === A) && smPuts() === 0);
@@ -38,9 +42,10 @@ feeds = { [A]: feed('2026-12-19', [item(40)]), [B]: feed('2026-12-19', [item(44)
 await cron(); let d = await api();
 t('daily cron: collect -> Sheet -> read-back -> publish range with both sources', d.items.length === 1 && d.items[0].min === 40 && d.items[0].max === 44 && d.items[0].sources.length === 2 && rows() === 2);
 t('order is read, write, read', calls.filter(c => /solar-market/.test(c)).join() === 'solar-market-read,solar-market-upsert,solar-market-read');
-t('KV cost on a change day is 2 writes', smPuts() === 2);
+// Run status moved from KV to the Durable Object, so the only KV write left is the public snapshot, and only when it changes.
+t('KV cost on a change day is 1 write', smPuts() === 1);
 puts = []; calls = []; now += 3600e3; await cron(); t('second run the same day is skipped (no fetch, no write)', !calls.length && smPuts() === 0);
-now += 86400e3; await cron(); t('unchanged page next day: no new observation, snapshot not rewritten', rows() === 2 && smPuts() === 1);
+now += 86400e3; await cron(); t('unchanged page next day: no new observation, snapshot not rewritten', rows() === 2 && smPuts() === 0);
 now += 86400e3; delete feeds[A]; feeds[B] = feed('2026-12-22', [item(45)]); await cron(); d = await api();
 t('primary source down: fallback still publishes', d.items[0].max === 45 && /HTTP 500/.test(status().sources.Alpha));
 t('history is kept (old rows not overwritten)', rows() === 3);
@@ -67,7 +72,7 @@ t('page: text is escaped and non-https links are dropped', !h.includes('<img') &
 // A feed address can carry an access key; it must not reach the Sheet, the KV copy or any response.
 {
   const K = 'https://feed-k.test/v1/TOKEN123/p.json?apikey=SECRET456';
-  kv.m.delete('solar_market'); kv.m.delete('solar_market_status'); delete sheets['Solar Market'];
+  kv.m.delete('solar_market'); env.SV_LIMITER._store.delete('smrun:status'); delete sheets['Solar Market'];
   env.SOLAR_MARKET_FEEDS = JSON.stringify([{ name: 'Keyed', url: K, permission: 'test' }]); feeds = { [K]: feed(new Date(now).toISOString().slice(0, 10), [item(41)]) };
   await cron(); const out = await api(); const everywhere = JSON.stringify([out, [...kv.m.values()], sheets['Solar Market'] && sheets['Solar Market'].rows]);
   t('keyed feed URL: rows are collected and published with the site address only', out.items.length === 1 && out.items[0].sources[0].url === 'https://feed-k.test/');

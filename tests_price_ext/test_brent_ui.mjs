@@ -168,4 +168,13 @@ const HEADL = "      var l=d.latest;\n      box.appendChild(row('🟠 LPG (consu
 const NEWL = "      var l=d.latest,old=d.status==='last-recorded';\n      if(old)box.appendChild(row('⚠ Last recorded OGRA consumer price (not current)','','','No newer consumer price is on record. Press reports say OGRA stopped notifying consumer prices from '+((d.policy&&d.policy.since)||'1 Dec 2026')+', but this has not been verified against the original OGRA notification.'));\n      box.appendChild(row(old?'🟠 LPG (last recorded, consumer)':'🟠 LPG (consumer)',num(l.pricePerKg,2),'Rs./kg','Effective '+l.effective+' · '+l.source+(l.reference?' · Ref '+l.reference:'')));";
 const lpgApproved = lpgBase.replace(HEADL, NEWL);
 t('LPG consumer loader is byte-identical to HEAD except the empty-state message and the approved last-recorded-status rendering', lpgApproved !== lpgBase && lpgApproved === lpgFn(cur, "  window.addEventListener('load',function(){loadLpgConsumer();});"));
+// ── backup-source indicator and FRED API attribution
+{
+  const b = await show(api({ status: { lastSuccess: 1, lastAttempt: 1, sourceError: null, sheetError: null, backup: true } }));
+  t('backup refresh is clearly indicated', /Backup source in use/.test(b.text));
+  const n = await show(api());
+  t('no backup or FRED API notice on a normal refresh', !/Backup source in use|FRED® API/.test(n.text));
+  const f = await show(api({ latest: latest({ source: 'FRED API / U.S. EIA (DCOILBRENTEU) Europe Brent spot' }) }));
+  t('FRED API data shows the required notice and terms link', /not endorsed or certified/.test(f.text) && f.nodes.some(x => x.href === 'https://fred.stlouisfed.org/docs/api/terms_of_use.html'));
+}
 summary('brent-ui');

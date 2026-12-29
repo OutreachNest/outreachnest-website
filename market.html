@@ -3312,6 +3312,8 @@ window.addEventListener('load', function(){
     var f=(typeof st.lastSuccess==='number'&&st.lastSuccess>0)?st.lastSuccess:Date.parse(l.fetchedAt||'');
     v.fetchedMs=isFinite(f)&&f>0?f:null;             // a FETCH time — never used as the market date
     v.refreshFailing=!!st.sourceError;
+    v.backup=st.backup===true;                        // latest refresh came from the mirror, not from EIA or FRED
+    v.fredApi=/^FRED API/.test(String(l.source||''));
     // daily change: only from a valid earlier observation, consistent with the latest row, and not when stale
     if(!v.stale&&Array.isArray(d.history)&&d.history[0]&&d.history[0].marketDate===l.marketDate&&Math.abs(d.history[0].price-l.price)<0.005){
       for(var i=1;i<d.history.length;i++){var p=d.history[i];
@@ -3422,6 +3424,9 @@ window.addEventListener('load', function(){
     // When the latest refresh attempt FAILED we must not claim the source has nothing newer: we do not know that.
     if(v.stale)box.appendChild(note('⚠ Stale: the latest market price is '+(v.ageDays!=null?v.ageDays+' days':'several days')+' old'+(v.refreshFailing?'. The most recent refresh attempt also failed, so a newer observation may exist.':' and the source has not published a newer one.')+' Do not treat it as the current price.',amber));
     else if(v.ageDays!=null&&v.ageDays>=1)box.appendChild(note('Latest published market date (weekend/holiday or publication lag) — not a live quote.','var(--muted)'));
+    if(v.backup)box.appendChild(note('Backup source in use: the latest refresh could not get this series directly from EIA or FRED.',amber));
+    if(v.fredApi){var fn=note('This product uses the FRED® API but is not endorsed or certified by the Federal Reserve Bank of St. Louis. By using this data you agree to the ','var(--muted)');
+      var fa=el('a','','FRED API Terms of Use');fa.href='https://fred.stlouisfed.org/docs/api/terms_of_use.html';fa.target='_blank';fa.rel='noopener noreferrer';fa.style.color='var(--green)';fn.appendChild(fa);box.appendChild(fn);}
     if(v.refreshFailing&&!v.stale)box.appendChild(note('The most recent refresh attempt failed; showing the last stored price.','var(--muted)'));
   }
   function loadBrent(){

@@ -388,7 +388,7 @@ function postDateToISO(dateStr) {
   if (!m || !MONTHS[m[1]]) return SITE_PUB_DATE;
   return m[2] + "-" + MONTHS[m[1]] + "-01";
 } // Publication date used in BlogPosting schema
-const CACHE_VERSION = "v175"; // PSX 5-minute refresh
+const CACHE_VERSION = "v176"; // Brent backup-source indicator
 
 // v24: Related posts map — 2-3 relevant slugs per post, grouped by topic.
 // Injected as a "Read Next" section before </body> to fix Ahrefs warning
@@ -4549,6 +4549,17 @@ function parseFredBrentCsv(text) {
   return { ok: true, rows };
 }
 // EIA API v2 JSON: { response: { data: [ { period:"YYYY-MM-DD", value:"74.12", series:"RBRTE", ... } ] } }
+function parseFredApiBrentJson(obj) {
+  const data = obj && Array.isArray(obj.observations) ? obj.observations : null;
+  if (!data) return { ok: false, error: 'unexpected FRED API response shape', rows: [] };
+  const rows = [];
+  for (const r of data) {
+    const date = pxIsoDate(r && r.date), val = pxStrictNum(r && r.value);   // FRED marks a missing day with "."
+    if (!date || val === null) continue;
+    rows.push({ date, value: val });
+  }
+  return { ok: true, rows };
+}
 function parseEiaBrentJson(obj) {
   const data = obj && obj.response && Array.isArray(obj.response.data) ? obj.response.data : null;
   if (!data) return { ok: false, error: 'unexpected EIA response shape', rows: [] };
@@ -4642,6 +4653,8 @@ async function brentGet(fetchFn, url, init, kind, sleepFn) {
         // api.data.gov style errors carry a short code (e.g. API_KEY_INVALID). Only that code is kept, never the body.
         let code = '';
         try { const j = await r.json(); const c = j && j.error && j.error.code; if (/^[A-Z_]{3,40}$/.test(c)) code = ' ' + c; } catch (_) {}
+        // Without an API error code, note only the response type: an HTML refusal points to a network block, not to the key.
+        if (!code) { const ct = String((r.headers && typeof r.headers.get === 'function' && r.headers.get('content-type')) || ''); code = /html/i.test(ct) ? ' HTML-response' : /json/i.test(ct) ? ' JSON-without-code' : ''; }
         trace.push('HTTP ' + r.status + code + ' (attempt ' + n + ')');
         if (!brentIsTransientStatus(r.status)) throw new Error(trace.join('; '));
         transient = true; delay = brentRetryDelayMs(r);
@@ -4682,6 +4695,17 @@ async function fetchBrentRows(env, fetchFn, nowMs, sleepFn) {
       return { ok: true, source: 'EIA (api.eia.gov) spot price, Europe Brent', series: 'RBRTE', rows: v.good.slice(0, 30), rejected: v.rejected, attempts };
     } catch (e) { attempts.push('EIA: ' + brentRedact(e && e.message || e)); }
   } else attempts.push('EIA: EIA_API_KEY not configured');
+  // Official FRED API (free key, secret FRED_API_KEY). Used only when the owner has configured the key.
+  const fredKey = String(env.FRED_API_KEY || '').trim();
+  if (fredKey) {
+    try {
+      const u = 'https://api.stlouisfed.org/fred/series/observations?series_id=DCOILBRENTEU&api_key=' + encodeURIComponent(fredKey) +
+        '&file_type=json&sort_order=desc&limit=40';
+      const body = await brentGet(fetchFn, u, { headers: { 'Accept': 'application/json', 'User-Agent': BRENT_FETCH_UA } }, 'json', sleep);
+      const v = usable(parseFredApiBrentJson(body), 'FRED API');
+      return { ok: true, source: 'FRED API / U.S. EIA (DCOILBRENTEU) Europe Brent spot', series: 'DCOILBRENTEU', rows: v.good.slice(0, 30), rejected: v.rejected, attempts };
+    } catch (e) { attempts.push('FRED API: ' + brentRedact(e && e.message || e)); }
+  }
   try {
     // Only the recent window is requested (cosd=); the former request downloaded the whole history back to 1987.
     const body = await brentGet(fetchFn, brentFredUrl(now), { headers: { 'Accept': 'text/csv, text/plain;q=0.9, */*;q=0.5', 'User-Agent': BRENT_FETCH_UA } }, 'text', sleep);
@@ -4813,7 +4837,8 @@ function brentApiPayload(history, status, nowMs) {
     history: (history || []).slice(0, 30).map(h => ({ marketDate: h.date, price: h.price, unit: 'USD/bbl', source: h.source })),
     // Public status is deliberately generic: source/Apps Script error text and per-source diagnostics stay in protected KV (brent_status).
     status: { lastSuccess: status.sheetConfirmedAt || (status.sheetError ? null : status.lastSuccess) || null, lastAttempt: status.lastAttempt || null,
-              sourceError: status.error ? 'source temporarily unavailable' : null, sheetError: status.sheetError ? 'archive sync pending' : null }
+              sourceError: status.error ? 'source temporarily unavailable' : null, sheetError: status.sheetError ? 'archive sync pending' : null,
+              backup: /mirror/i.test(String(status.source || '')) }
   };
 }
 

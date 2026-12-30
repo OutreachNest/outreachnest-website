@@ -388,7 +388,7 @@ function postDateToISO(dateStr) {
   if (!m || !MONTHS[m[1]]) return SITE_PUB_DATE;
   return m[2] + "-" + MONTHS[m[1]] + "-01";
 } // Publication date used in BlogPosting schema
-const CACHE_VERSION = "v177"; // Brent stale wording on backup source
+const CACHE_VERSION = "v178"; // five-minute refresh: drop 24h article copies
 
 // v24: Related posts map — 2-3 relevant slugs per post, grouped by topic.
 // Injected as a "Read Next" section before </body> to fix Ahrefs warning
@@ -862,9 +862,8 @@ async function handlePostPage(request, env, ctx, slug) {
     status: 200,
     headers: {
       "Content-Type": "text/html; charset=UTF-8",
-      // 1-hour browser cache, 24-hour CDN edge cache — long enough to serve AI
-      // crawlers from cache instantly, short enough to pick up post additions.
-      "Cache-Control": "public, max-age=3600, s-maxage=86400",
+      // Five-minute refresh: the edge copy lives 300 s; the browser revalidates, so the two do not add up.
+      "Cache-Control": "public, max-age=0, s-maxage=300, must-revalidate",
     },
   });
 
@@ -4118,7 +4117,7 @@ const __siteWorker = {
       );
       return new Response(noindexHtml, {
         status: 200,
-        headers: { "Content-Type": "text/html; charset=UTF-8", "Cache-Control": "public, max-age=3600" },
+        headers: { "Content-Type": "text/html; charset=UTF-8", "Cache-Control": "public, max-age=300" },
       });
     }
 
@@ -4179,7 +4178,7 @@ const __siteWorker = {
         status: 200,
         headers: {
           "Content-Type": "application/xml; charset=UTF-8",
-          "Cache-Control": "public, max-age=3600, s-maxage=86400",
+          "Cache-Control": "public, max-age=300",
         },
       });
     }

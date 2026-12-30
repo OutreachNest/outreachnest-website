@@ -1,12 +1,4 @@
+# Five-minute refresh: one rule only. Overlapping rules would join Cache-Control values with a comma.
 /*
   Content-Security-Policy: img-src 'self' https: data:
-  Cache-Control: public, max-age=3600
-
-/blog/*
-  Cache-Control: public, max-age=3600, s-maxage=86400
-
-/*.js
-  Cache-Control: public, max-age=86400
-
-/*.css
-  Cache-Control: public, max-age=86400
+  Cache-Control: public, max-age=300

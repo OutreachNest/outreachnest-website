@@ -1,9 +1,11 @@
 name: gsc-check
-on: { push: { branches: ['probe/brent-sources'], paths: ['probe/gsc-urls.txt', 'probe/gsc-check.sh', '.github/workflows/gsc-check.yml'] } }
+on: { push: { branches: ['probe/brent-sources'], paths: ['probe/gsc-urls.txt', 'probe/gsc-full.py', '.github/workflows/gsc-check.yml'] } }
 permissions: { contents: read }
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: bash probe/gsc-check.sh
+      - run: python3 probe/gsc-full.py S
+      - run: python3 probe/gsc-full.py A
+      - run: python3 probe/gsc-full.py B

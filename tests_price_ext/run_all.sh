@@ -64,4 +64,5 @@ node test_seo_single_hop.mjs
 node test_article_cache_key.mjs
 node test_cache_policy.mjs
 node test_posts_cache_bust.mjs
+node test_psx_refresh.mjs
 echo "ALL SUITES PASSED"

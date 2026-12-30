@@ -230,12 +230,13 @@ const tpage = (o = {}) => {
 const script = H.slice(H.indexOf('// ── PSX KSE-100 ───'), H.indexOf('// ── Solar Prices'));
 t('browser holds no hard-coded trading hours or holiday table', !/PSX_HOLIDAYS/.test(H) && !/9\*60\+30|15\*60\+30/.test(H) && !/Mon–Fri · 09:30/.test(H));
 t('isPSXOpen() is driven by the server status', /function isPSXOpen\(\)\{ return !!\(PSX_STATE&&PSX_STATE\.status&&PSX_STATE\.status\.state==='OPEN'\); \}/.test(H));
-t('panel reads /api/psx-session; no stooq / open-as-previous-close fallback and no constituent-derived high/low', /fetch\('\/api\/psx-session'\)/.test(script) && !/stooq/.test(H) && !/fetch\('\/api\/psx'/.test(H) && !/d\.open/.test(script));
+t('panel reads /api/psx-session; no stooq / open-as-previous-close fallback and no constituent-derived high/low', /psxJson\('\/api\/psx-session',/.test(script) && !/stooq/.test(H) && !/fetch\('\/api\/psx'/.test(H) && !/d\.open/.test(script));
 t('panel shows MARKET: OPEN/CLOSED, Last Trading Session, High/Low, Prev Close, Volume, Trading Date', /MARKET: /.test(script) && /Last Trading Session: /.test(script) && /Day High \/ Low/.test(script) && /Prev Close/.test(script) && />Volume</.test(script) && /Trading Date/.test(script));
 t('panel marks previous-session data as "Completed session (not live)" and live only when server says kind=live', /Completed session \(not live\)/.test(script) && /x\.kind==='live'/.test(script) && /d\.kind==='live'/.test(script));
 t('a failed refresh never blanks displayed data (error branch only when nothing was ever shown)', /if\(!PSX_STATE\)\{/.test(script) && /PSX_STATE=p;updateMarketOpenClass\(\);renderPSX\(p\)/.test(script));
 // Deliberate change (29 Dec 2026): 60 s polling caused about 2 KV writes a minute per open session; PSX data is 5-minute delayed.
-t('polls KSE-100 and KSE-30 every 5 minutes', /setInterval\(loadPSX,300000\)/.test(script) && /setInterval\(loadKSE30,300000\)/.test(script));
+// Deliberate change (30 Dec 2026): setInterval never fired, because the page reloads every 2 minutes. See test_psx_refresh.mjs.
+t('polls KSE-100 and KSE-30 every 5 minutes', /PSX_REFRESH_MS=300000,/.test(H) && /psxEvery\(loadPSX,'\/api\/psx-session'\);/.test(script) && /psxEvery\(loadKSE30,'\/api\/psx-kse30'\);/.test(script));
 t('status pill styles for open (green, blinking) and closed (red) exist', /\.psx-pill\.open\{/.test(H) && /\.psx-pill\.closed\{/.test(H));
 t('ticker KSE-100 item is fed from the stored session (price + change)', /_tickerData\.psx=\{price:d\.price,chg:d\.change,change:d\.change,changePct:d\.changePct,prev:d\.prev,tradingDate:d\.tradingDate\}/.test(script));
 t('existing five-column KSE-100 panel structure kept', (script.match(/class="psx-col"/g) || []).length === 5 && /psx-range-bar/.test(script));

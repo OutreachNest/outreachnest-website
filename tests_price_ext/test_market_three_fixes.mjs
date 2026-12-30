@@ -91,7 +91,7 @@ t('KSE: price but no previous close -> "change n/a", no movement invented', /cha
 // last-valid fallback: the panel is rebuilt from the retained _tickerData, so a failed refresh (which does not touch it) keeps the last values
 els['ix-kse100'].innerHTML = ''; K.ixSetFixed();
 t('KSE: re-render with retained data keeps the last valid values', /169,085\.76/.test(els['ix-kse100'].innerHTML));
-t('KSE: failed KSE-30 refresh does not clear _tickerData (catch is a no-op, early return on bad payload)', /\}\)\.catch\(function\(\)\{\}\);\s*\}\s*loadKSE30\(\);/.test(H) && /var d=p&&p\.ok&&p\.symbol==='KSE30'\?p\.display:null;if\(!d\)return;/.test(H));
+t('KSE: failed KSE-30 refresh does not clear _tickerData (catch is a no-op, early return on bad payload)', /\}\)\.catch\(function\(\)\{\}\);\s*\}\s*psxEvery\(loadKSE30,/.test(H) && /var d=p&&p\.ok&&p\.symbol==='KSE30'\?p\.display:null;if\(!d\)return;/.test(H));
 // markup / layout wiring
 t('KSE: fixed panel exists in the Market bar between label and scrolling lines, KSE-100 above KSE-30', (() => { const i = H.indexOf('id="mkt-fixed"'), j = H.indexOf('id="ix-kse100"'), k = H.indexOf('id="ix-kse30"'), m = H.indexOf('class="mkt-stack"'), l = H.indexOf('class="ticker-label lbl-market"'); return l < i && i < j && j < k && k < m; })());
 t('KSE: the scrolling tracks no longer contain index items (no duplicate display)', !/market\.push\(ixIndexItem/.test(H) && !/market30 = \[ixIndexItem/.test(H) && !/ixIndexItem\('KSE-/.test(H.slice(H.indexOf('function buildTicker'), H.indexOf('// ── Row 2: Pakistan Fuel'))));

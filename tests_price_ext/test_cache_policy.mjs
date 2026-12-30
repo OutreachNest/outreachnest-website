@@ -29,6 +29,9 @@ for (const p of ['/', '/blog', '/download', '/services', '/niches', '/contact', 
 const post = JSON.parse(fs.readFileSync(new URL('posts-data.json', root), 'utf8'))[0].slug;
 await check('/blog/' + post, 'article (first request)');
 await check('/blog/' + post, 'article (edge copy)');
+// Live, the cache hands back the zone's Browser Cache TTL instead of the stored value.
+for (const [k, r] of store) { const h = new Headers(r.headers); h.set('Cache-Control', 'public, max-age=14400, s-maxage=86400'); store.set(k, new Response(await r.clone().arrayBuffer(), { headers: h })); }
+await check('/blog/' + post, 'article (edge copy with zone TTL applied)');
 await check('/sitemap.xml');
 const rules = fs.readFileSync(new URL('_headers', root), 'utf8').split(/\r?\n/).filter(l => l && !/^[\s#]/.test(l));
 const values = [...fs.readFileSync(new URL('_headers', root), 'utf8').matchAll(/^\s+Cache-Control:\s*(.+?)\s*$/gm)].map(m => m[1]);

@@ -763,7 +763,12 @@ async function handlePostPage(request, env, ctx, slug) {
   versionedUrl.searchParams.set("_cv", CACHE_VERSION);
   const cacheKey = new Request(versionedUrl.href, { method: "GET" });
   const cachedResp = await cache.match(cacheKey);
-  if (cachedResp) return cachedResp;
+  if (cachedResp) {
+    // Cloudflare raises max-age on cache reads to the zone's Browser Cache TTL (4 h seen live), so set it again.
+    const fresh = new Response(cachedResp.body, cachedResp);
+    fresh.headers.set("Cache-Control", "public, max-age=0, s-maxage=300, must-revalidate");
+    return fresh;
+  }
 
   // Fetch template + posts-data.json in PARALLEL to minimize cold-start latency
   const templateUrl = new URL(request.url);

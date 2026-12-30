@@ -4183,7 +4183,7 @@ const __siteWorker = {
         status: 200,
         headers: {
           "Content-Type": "application/xml; charset=UTF-8",
-          "Cache-Control": "public, max-age=300",
+          "Cache-Control": "public, max-age=3600, s-maxage=86400",
         },
       });
     }

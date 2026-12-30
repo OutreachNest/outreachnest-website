@@ -1,4 +1,25 @@
-# Five-minute refresh: one rule only. Overlapping rules would join Cache-Control values with a comma.
+# Pages and data: 5 minutes. The rules below detach that value so static assets keep their own lifetime.
+# Rules run in byte order of the pattern, so /* comes first. Without "!" the values would be comma-joined.
 /*
   Content-Security-Policy: img-src 'self' https: data:
   Cache-Control: public, max-age=300
+
+/*.css
+  ! Cache-Control
+  Cache-Control: public, max-age=86400
+
+/*.js
+  ! Cache-Control
+  Cache-Control: public, max-age=86400
+
+/*.svg
+  ! Cache-Control
+  Cache-Control: public, max-age=3600
+
+/*.webp
+  ! Cache-Control
+  Cache-Control: public, max-age=3600
+
+/robots.txt
+  ! Cache-Control
+  Cache-Control: public, max-age=3600

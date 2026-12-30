@@ -1667,20 +1667,42 @@ function applyStocksData(stocks, source){
   if(srcEl) srcEl.textContent = '📡 PSX Live';
 }
 
+// ==== PSX_REFRESH BEGIN ====
+// PSX data (stocks, KSE-100, KSE-30) is requested once per PSX_REFRESH_MS. This page reloads itself every 2 minutes for the other cards,
+// so the last answer is kept in sessionStorage: a reload shows it again and waits only for the time left, instead of asking again.
+var PSX_REFRESH_MS=300000, psxLeaving=false;
+window.addEventListener('beforeunload',function(){psxLeaving=true;});   // a request cut off by a reload is not a failed attempt
+function psxRead(url){try{var c=JSON.parse(sessionStorage.getItem('psx:'+url));return c&&typeof c.at==='number'?c:null;}catch(e){return null;}}
+function psxWrite(url,at,data){try{sessionStorage.setItem('psx:'+url,JSON.stringify({at:at,data:data}));}catch(e){}}
+function psxLeft(url){var c=psxRead(url),age=c?Date.now()-c.at:-1;return age>=0&&age<PSX_REFRESH_MS?PSX_REFRESH_MS-age:0;}
+function psxJson(url,valid,opts){
+  var c=psxRead(url);
+  if(c&&c.data&&psxLeft(url))return Promise.resolve(c.data);
+  var at=Date.now();
+  return fetch(url,opts).then(function(r){if(!r.ok)throw new Error('http');return r.json();}).then(function(d){
+    if(!valid(d))throw new Error('bad');
+    psxWrite(url,at,d);return d;
+  }).catch(function(e){
+    if(!psxLeaving&&c&&c.data)psxWrite(url,at,c.data);   // failed: keep the last good answer and try again one interval later
+    throw e;
+  });
+}
+// One timer chain per loader: the next run is set only by the current one.
+function psxEvery(load,url){(function run(){var left=psxLeft(url);load();setTimeout(run,left||PSX_REFRESH_MS);})();}
+// ==== PSX_REFRESH END ====
+
 function fetchKSEStocks(){
   // Fetch both halves in parallel — each is 50 symbols, stays under CF Workers CPU limit
   var hdrs = { 'Referer': window.location.href };
-  var p1 = fetch('/api/stocks?page=1', {headers:hdrs}).then(function(r){return r.ok?r.json():{stocks:[]};}).catch(function(){return {stocks:[]};});
-  var p2 = fetch('/api/stocks?page=2', {headers:hdrs}).then(function(r){return r.ok?r.json():{stocks:[]};}).catch(function(){return {stocks:[]};});
+  var p1 = psxJson('/api/stocks?page=1', function(d){return d&&d.stocks&&d.stocks.length;}, {headers:hdrs}).catch(function(){return {stocks:[]};});
+  var p2 = psxJson('/api/stocks?page=2', function(d){return d&&d.stocks&&d.stocks.length;}, {headers:hdrs}).catch(function(){return {stocks:[]};});
   Promise.all([p1, p2]).then(function(results){
     var merged = (results[0].stocks||[]).concat(results[1].stocks||[]);
     var source = results[0].source || results[1].source || 'psx';
     applyStocksData(merged, source);
   });
 }
-fetchKSEStocks();
-// refresh every 2 min during trading hours
-setInterval(fetchKSEStocks, 2*60*1000);
+psxEvery(fetchKSEStocks,'/api/stocks?page=1');
 
 // ── Market-open body class (controls blink dot animation) ─────────────
 function updateMarketOpenClass(){
@@ -1787,27 +1809,24 @@ function psxFeedTicker(p){
 }
 // PSX session: one server endpoint (stored last valid session + exchange status). A failed refresh never blanks what is already shown.
 function loadPSX(){
-  fetch('/api/psx-session').then(function(r){if(!r.ok)throw new Error('http');return r.json();}).then(function(p){
-    if(!p||!p.ok||!p.status)throw new Error('bad');
+  psxJson('/api/psx-session',function(p){return p&&p.ok&&p.status;}).then(function(p){
     PSX_STATE=p;updateMarketOpenClass();renderPSX(p);psxFeedTicker(p);
   }).catch(function(){
     if(!PSX_STATE){var b=document.getElementById('psx-body');if(b)b.innerHTML='<div style="padding:28px 20px;text-align:center"><div style="font-size:14px;font-weight:600;color:var(--dim);margin-bottom:6px">KSE-100 data unavailable</div><div style="font-size:12px;color:var(--muted);line-height:1.6">The market-data service did not respond. Nothing is estimated.</div></div>';}
   });
 }
-loadPSX();
-setInterval(loadPSX,300000);
+psxEvery(loadPSX,'/api/psx-session');
 // KSE-30 for the Market ticker: own endpoint /api/psx-kse30 (stored last valid session). A failed refresh keeps what is shown.
 var _k30Key='';
 function loadKSE30(){
-  fetch('/api/psx-kse30').then(function(r){if(!r.ok)throw new Error('http');return r.json();}).then(function(p){
+  psxJson('/api/psx-kse30',function(p){return p&&p.ok;}).then(function(p){
     var d=p&&p.ok&&p.symbol==='KSE30'?p.display:null;if(!d)return;
     var key=d.price+'|'+d.change+'|'+d.prev+'|'+d.tradingDate;if(key===_k30Key)return;_k30Key=key;
     _tickerData.kse30={price:d.price,change:d.change,changePct:d.changePct,prev:d.prev,tradingDate:d.tradingDate};
     if(typeof buildTicker==='function')buildTicker();
   }).catch(function(){});
 }
-loadKSE30();
-setInterval(loadKSE30,300000);
+psxEvery(loadKSE30,'/api/psx-kse30');
 
 // ==== SOLAR_EQ BEGIN ====
 // Solar Equipment Price Board — pure helpers. A price is drawn ONLY if its record is complete and verified; everything else is hidden (never shown as a current price).

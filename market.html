@@ -1674,7 +1674,7 @@ var PSX_REFRESH_MS=300000, psxLeaving=false;
 window.addEventListener('beforeunload',function(){psxLeaving=true;});   // a request cut off by a reload is not a failed attempt
 function psxRead(url){try{var c=JSON.parse(sessionStorage.getItem('psx:'+url));return c&&typeof c.at==='number'?c:null;}catch(e){return null;}}
 function psxWrite(url,at,data){try{sessionStorage.setItem('psx:'+url,JSON.stringify({at:at,data:data}));}catch(e){}}
-function psxLeft(url){var c=psxRead(url),age=c?Date.now()-c.at:-1;return age>=0&&age<PSX_REFRESH_MS?PSX_REFRESH_MS-age:0;}
+function psxLeft(url){var c=psxRead(url),age=c?Date.now()-c.at:-1;return age>=0&&PSX_REFRESH_MS>age?PSX_REFRESH_MS-age:0;}
 function psxJson(url,valid,opts){
   var c=psxRead(url);
   if(c&&c.data&&psxLeft(url))return Promise.resolve(c.data);

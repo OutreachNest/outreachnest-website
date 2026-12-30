@@ -135,7 +135,10 @@ if (process.env.HEAD_MARKET) {
   const eL = x => x.split('\n'), eAdd = eL(E2).filter(l => !eL(E1).includes(l)), eRem = eL(E1).filter(l => !eL(E2).includes(l));
   const GET_NEW = "    fetch(url).then(function(r){if(!r.ok)throw 0;return r.json();}).then(function(d){ST[key]=d&&d.ok?d:(ST[key]||null);},function(){ST[key]=(ST[key]||null);}).then(function(){window.renderEnergyTicker();if(key==='solar')renderSolarCard();});";
   t('isolation: Energy ticker block differs from HEAD only in the LPG consumer lines and the exact approved last-valid-retention line in get() (Brent and solar-irradiation rows untouched)', E1 !== null && E2 !== null && eRem.every(l => /LPG Consumer|ST\[key\]=d&&d\.ok\?d:null/.test(l)) && eAdd.filter(l => l.trim() !== '}' && l !== GET_NEW).every(l => /lpgNoPriceText|lpgPolicyTail|Dated, explicit|var po=|verified===true|no OGRA consumer price on record|LPG Consumer|last-recorded/.test(l)) && eAdd.includes(GET_NEW) && eAdd.filter(l => l.trim() === '}').length <= 2);
-  const L1 = slice(B, 'function loadKSE30()', 'loadKSE30();'), L2 = slice(H, 'function loadKSE30()', 'loadKSE30();');
-  t('isolation: loadKSE30() is byte-identical to HEAD', L1 !== null && L1 === L2);
+  const L1 = slice(B, 'function loadKSE30()', 'loadKSE30();'), L2 = slice(H, 'function loadKSE30()', '// ==== SOLAR_EQ BEGIN');
+  // Deliberate change (30 Dec 2026): only the request line differs (psxJson, one request per 5 minutes; see test_psx_refresh.mjs).
+  const psxLine = x => x && x.replace("fetch('/api/psx-kse30').then(function(r){if(!r.ok)throw new Error('http');return r.json();})", "psxJson('/api/psx-kse30',function(p){return p&&p.ok;})").replace(/loadKSE30\(\);\s*setInterval\(loadKSE30,300000\);[\s\S]*$/, '');
+  const body = x => x && x.split('\npsxEvery(')[0].trim();
+  t('isolation: loadKSE30() is byte-identical to HEAD apart from its request line', L1 !== null && body(psxLine(L1)) === body(L2));
 }
 summary('solar equipment board');

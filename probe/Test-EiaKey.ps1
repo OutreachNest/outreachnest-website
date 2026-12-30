@@ -1,69 +1,65 @@
 # EIA key test for getoutreachnest.com (Brent). Run on your own computer.
-# The key is typed at a hidden prompt. The script does not save it to any file or history, and never displays it.
+# The key is typed at a hidden prompt. It is not saved to any file or history, and is never displayed.
 # Use a personal computer and home or mobile internet (office networks can record web addresses).
-# How to run: open Windows PowerShell, copy EVERYTHING in this file, paste it, press Enter.
+# How to run: open Windows PowerShell, copy EVERYTHING in this file, paste it. Press Enter only if no prompt appears.
 # Afterwards: close the PowerShell window, and clear the clipboard history (Windows key + V, Clear all).
 & {
-  $ProgressPreference = 'SilentlyContinue'
-  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-  $base = 'https://api.eia.gov/v2/petroleum/pri/spt/data/'
-
-  function Test-Eia([string]$Key, [string]$Label) {
+  $ErrorActionPreference = 'Stop'
+  function Test-Eia([string]$Key) {
+    $base = 'https://api.eia.gov/v2/petroleum/pri/spt/data/'
     $q = 'frequency=daily&data[0]=value&facets[series][]=RBRTE&sort[0][column]=period&sort[0][direction]=desc&length=5'
-    $status = 0; $type = ''; $body = ''
+    $status = 0; $type = ''; $body = ''; $resp = $null
+    # .NET request (not a cmdlet), so PowerShell module logging does not record the address. Redirects are not followed.
     try {
-      $r = Invoke-WebRequest -Uri ($base + '?api_key=' + [uri]::EscapeDataString($Key) + '&' + $q) -UseBasicParsing -TimeoutSec 30 -UserAgent 'OutreachNest-Market/1.0 (getoutreachnest.com)'
-      $status = [int]$r.StatusCode; $type = [string]$r.Headers['Content-Type']; $body = [string]$r.Content
-    } catch {
-      # The error text is deliberately never printed: it can contain the request address.
-      $resp = $_.Exception.Response
+      $req = [Net.WebRequest]::Create($base + '?api_key=' + [uri]::EscapeDataString($Key) + '&' + $q)
+      $req.AllowAutoRedirect = $false
+      $req.Timeout = 30000
+      $req.UserAgent = 'OutreachNest-Market/1.0 (getoutreachnest.com)'
+      try { $resp = $req.GetResponse() }
+      catch {
+        # The error text is never printed: it can contain the request address.
+        $e = $_.Exception
+        while ($e -and -not ($e -is [Net.WebException])) { $e = $e.InnerException }
+        if ($e) { $resp = $e.Response }
+      }
       if ($resp) {
         $status = [int]$resp.StatusCode
-        if ($resp.ContentType) { $type = [string]$resp.ContentType } elseif ($resp.Content) { $type = [string]$resp.Content.Headers.ContentType }
+        $type = [string]$resp.ContentType
+        $reader = New-Object IO.StreamReader($resp.GetResponseStream())
+        # EIA can echo the request, so remove the key before the reply is looked at.
+        $body = $reader.ReadToEnd().Replace($Key, '')
+        $reader.Close()
+        $resp.Close()
       }
-      if ($_.ErrorDetails) { $body = [string]$_.ErrorDetails.Message }
-      # Windows PowerShell 5.1 often leaves that empty; read the reply body directly.
-      if (-not $body -and $resp -and ($resp | Get-Member -Name GetResponseStream)) {
-        try {
-          $stream = $resp.GetResponseStream()
-          if ($stream.CanSeek) { $stream.Position = 0 }
-          $body = (New-Object IO.StreamReader($stream)).ReadToEnd()
-        } catch { }
-      }
-    }
-    $kind = 'other'; $note = ''; $verdict = 'INCONCLUSIVE'
+    } catch { return 'INCONCLUSIVE' }
+    if ($type -match 'html' -or $body -match '^\s*<') { if ($status -eq 403) { return 'BLOCKED-HTML' } else { return 'INCONCLUSIVE' } }
     $json = $null
-    try { $json = $body | ConvertFrom-Json } catch { }
-    if ($status -eq 0) { $kind = 'no response'; $note = 'network error or timeout' }
-    elseif ($type -match 'html' -or $body -match '^\s*<') { $kind = 'HTML page'; if ($status -eq 403) { $verdict = 'BLOCKED-HTML' } }
-    elseif ($json) {
-      $kind = 'JSON'
-      $rows = @($json.response.data | Where-Object { $_ })
-      if ($status -eq 200 -and $rows.Count -gt 0 -and [string]$rows[0].period -match '^\d{4}-\d{2}-\d{2}$' -and [string]$rows[0].value -match '^\d+(\.\d+)?$') {
-        $note = 'newest ' + $rows[0].period + ' = ' + $rows[0].value + ' USD/bbl (' + $rows.Count + ' rows)'; $verdict = 'DATA'
-      } elseif ([string]$json.error.code -cmatch '^[A-Z_]{3,40}$') {
-        $note = [string]$json.error.code; $verdict = 'KEY-ERROR'
-      }
-    }
-    Write-Host ('{0}: HTTP {1} | {2} {3}' -f $Label, $status, $kind, $note)
-    return $verdict
+    try { $json = $body | ConvertFrom-Json } catch { return 'INCONCLUSIVE' }
+    $rows = @($json.response.data | Where-Object { $_ })
+    if ($status -eq 200 -and $rows.Count -gt 0 -and [string]$rows[0].period -match '^\d{4}-\d{2}-\d{2}' -and [string]$rows[0].value -match '^\d+(\.\d+)?$') { return 'DATA' }
+    if (($status -eq 400 -or $status -eq 401 -or $status -eq 403) -and [string]$json.error.code -cmatch '^API_KEY_[A-Z_]+$') { return 'KEY-ERROR' }
+    return 'INCONCLUSIVE'
   }
-
-  Write-Host ''
-  $control = Test-Eia 'not-a-real-key' 'Control (dummy key)'
-  $secure = Read-Host -AsSecureString 'Paste your EIA API key and press Enter (it stays hidden)'
-  $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+  $result = 'INCONCLUSIVE'
+  $key = $null; $secure = $null
   try {
-    $key = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr).Trim()
-    Write-Host ('Key looks like an EIA key (40 letters/digits): ' + [bool]($key -match '^[A-Za-z0-9]{40}$'))
-    $real = Test-Eia $key 'Your key'
-  } finally {
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
-    $key = $null; $secure = $null
-    # A failed request is kept in PowerShell's error list together with its address, which holds the key.
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $control = Test-Eia 'not-a-real-key'
+    # An empty or wrong paste is asked again, so it cannot be reported as a key error.
+    for ($i = 0; $i -lt 3; $i++) {
+      $secure = Read-Host -AsSecureString 'Paste your EIA API key and press Enter (it stays hidden)'
+      $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+      try { $key = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr).Trim() }
+      finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
+      if ($key -match '^[A-Za-z0-9]{30,64}$') { break }
+      $key = $null
+    }
+    if ($key -and $control -eq 'KEY-ERROR') { $result = Test-Eia $key }
+  } catch { $result = 'INCONCLUSIVE' }
+  finally {
+    $key = $null
+    if ($secure) { $secure.Dispose() }
     $Error.Clear()
   }
-  if ($control -ne 'KEY-ERROR') { $real = 'INCONCLUSIVE (the dummy-key check did not behave normally on this network)' }
-  Write-Host ''
-  Write-Host ('SEND ONLY THIS LINE:  RESULT = ' + $real)
+  Write-Host ('RESULT: ' + $result)
 }

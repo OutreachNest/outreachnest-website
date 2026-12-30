@@ -148,7 +148,7 @@ const bIife = idx(base, '// ── LPG consumer'), cIife = idx(cur, '// ── L
 const bodyOf = (s, end) => s.slice(idx(s, '<body'), end);
 // The ticker block (<div class="ticker-wrap"> … </div> before <!-- HERO -->) is redesigned on purpose (two-row energy ticker): compare everything else.
 const noTicker = h => { const a = h.indexOf('<!-- TICKER'), b = h.indexOf('<!-- HERO -->'); return (h.slice(0, a) + h.slice(b)).replace(/ aria-label="[^"]*"/g, ''); };
-t('page markup from <body> to the Brent card is unchanged apart from the redesigned ticker (header, exchange rates, fuel, LPG card)', noTicker(bodyOf(base, bCardS)) === noTicker(bodyOf(cur, cCardS)));
+t('page markup from <body> to the Brent card is unchanged apart from the redesigned ticker (header, exchange rates, fuel, LPG card)', noTicker(bodyOf(base, bCardS)).replace('Next refresh in 2:00', 'Next refresh in 5:00') === noTicker(bodyOf(cur, cCardS)));   // deliberate (30 Dec 2026): page reload is 5 minutes
 // Deliberate change (30 Dec 2026): the three PSX loaders call fetch through psxJson (one request per 5 minutes). Same URLs, same order;
 // psxJson is read as fetch here so the URL comparison stays exact. Behaviour is covered by test_psx_refresh.mjs.
 const fetches = s => (s.replace(/psxJson\('/g, "fetch('").match(/fetch\(['"][^'"]+['"]/g) || []).join('|');

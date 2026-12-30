@@ -541,7 +541,7 @@ footer a{color:#4a7a6a;text-decoration:none}
     <div class="hero-badge">🇵🇰 Pakistan Live Rates</div>
     <h1>Pakistan Market Rates — <span style="color:var(--green)">Rates, Prices &amp; Market Indicators</span></h1>
     <p>Currency exchange rates, OGRA fuel prices, gold & silver spot prices, PSX KSE-100 index, and solar equipment prices — all in one place.</p>
-    <div class="hero-meta"><span class="live-dot"></span> Auto-refreshed · <span id="page-time">—</span> · <span id="refresh-countdown" style="color:var(--muted)">Next refresh in 2:00</span></div>
+    <div class="hero-meta"><span class="live-dot"></span> Auto-refreshed · <span id="page-time">—</span> · <span id="refresh-countdown" style="color:var(--muted)">Next refresh in 5:00</span></div>
   </div>
 </div>
 
@@ -687,25 +687,25 @@ function fmt(n,dec){ return n!=null ? Number(n).toLocaleString('en-PK',{minimumF
 // Page time
 document.getElementById('page-time').textContent = 'As of ' + new Date().toLocaleString('en-PK',{timeZone:'Asia/Karachi',hour:'2-digit',minute:'2-digit',day:'numeric',month:'short'});
 
-// ── Auto-refresh every 2 minutes ─────────────────────────────────────
+// ── Auto-refresh every 5 minutes ─────────────────────────────────────
+var PAGE_REFRESH_MS = 300000, pageReloadAt = Date.now() + PAGE_REFRESH_MS, pageReloading = false;
+// Don't reload if any admin modal is open — user might be entering data
+function adminModalOpen(){
+  return ['fuel-admin-overlay','solar-admin-overlay'].some(function(id){ var o=document.getElementById(id); return !!(o && o.style.display === 'flex'); });
+}
 (function(){
-  var REFRESH_SECS = 2 * 60; // 2 minutes
-  var remaining = REFRESH_SECS;
   var el = document.getElementById('refresh-countdown');
-  function tick(){
-    remaining--;
-    if(remaining <= 0){
-      // Don't reload if any admin modal is open — user might be entering data
-      var fuelOpen = document.getElementById('fuel-admin-overlay') && document.getElementById('fuel-admin-overlay').style.display === 'flex';
-      var solarOpen = document.getElementById('solar-admin-overlay') && document.getElementById('solar-admin-overlay').style.display === 'flex';
-      if(fuelOpen || solarOpen){ remaining = REFRESH_SECS; return; } // reset timer, try again next cycle
-      window.location.reload(); return;
-    }
-    var m = Math.floor(remaining/60);
-    var s = remaining % 60;
-    if(el) el.textContent = 'Next refresh in ' + m + ':' + (s<10?'0':'')+s;
+  // The countdown is worked out from the clock, so it stays right even when the browser slows timers in a background tab.
+  function show(){
+    var left = Math.max(0, Math.ceil((pageReloadAt - Date.now()) / 1000)), s = left % 60;
+    if(el) el.textContent = 'Next refresh in ' + Math.floor(left/60) + ':' + (10>s?'0':'')+s;
   }
-  setInterval(tick, 1000);
+  function due(){
+    if(adminModalOpen()){ pageReloadAt = Date.now() + PAGE_REFRESH_MS; setTimeout(due, PAGE_REFRESH_MS); show(); return; } // try again next cycle
+    pageReloading = true; window.location.reload();
+  }
+  setTimeout(due, PAGE_REFRESH_MS);
+  show(); setInterval(show, 500);
 })();
 
 // ── Ticker — 3 simultaneous stacked rows ─────────────────────────────
@@ -1668,7 +1668,7 @@ function applyStocksData(stocks, source){
 }
 
 // ==== PSX_REFRESH BEGIN ====
-// PSX data (stocks, KSE-100, KSE-30) is requested once per PSX_REFRESH_MS. This page reloads itself every 2 minutes for the other cards,
+// PSX data (stocks, KSE-100, KSE-30) is requested once per PSX_REFRESH_MS. The page also reloads every 5 minutes,
 // so the last answer is kept in sessionStorage: a reload shows it again and waits only for the time left, instead of asking again.
 var PSX_REFRESH_MS=300000, psxLeaving=false;
 window.addEventListener('beforeunload',function(){psxLeaving=true;});   // a request cut off by a reload is not a failed attempt
@@ -1683,12 +1683,17 @@ function psxJson(url,valid,opts){
     if(!valid(d))throw new Error('bad');
     psxWrite(url,at,d);return d;
   }).catch(function(e){
-    if(!psxLeaving&&c&&c.data)psxWrite(url,at,c.data);   // failed: keep the last good answer and try again one interval later
-    throw e;
+    if(!c||!c.data)throw e;
+    if(!psxLeaving)psxWrite(url,at,c.data);   // failed: show the last good answer and try again one interval later
+    return c.data;
   });
 }
 // One timer chain per loader: the next run is set only by the current one.
-function psxEvery(load,url){(function run(){var left=psxLeft(url);load();setTimeout(run,left||PSX_REFRESH_MS);})();}
+// A request due just as the page is about to reload is left to the new page, so it is not sent twice.
+function psxEvery(load,url){var first=true;(function run(){
+  if(!first&&(pageReloading||(2000>=pageReloadAt-Date.now()&&!adminModalOpen()))){setTimeout(run,5000);return;}
+  first=false;var left=psxLeft(url);load();setTimeout(run,left||PSX_REFRESH_MS);
+})();}
 // ==== PSX_REFRESH END ====
 
 function fetchKSEStocks(){

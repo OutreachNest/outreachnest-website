@@ -33,6 +33,12 @@ await check('/blog/' + post, 'article (edge copy)');
 for (const [k, r] of store) { const h = new Headers(r.headers); h.set('Cache-Control', 'public, max-age=14400, s-maxage=86400'); store.set(k, new Response(await r.clone().arrayBuffer(), { headers: h })); }
 await check('/blog/' + post, 'article (edge copy with zone TTL applied)');
 await check('/sitemap.xml');
+const realFetch = globalThis.fetch;
+globalThis.fetch = async () => new Response('"Name","Email"\n"A","a@example.com"\n');
+await check('/api/databank-data', 'databank data (first request)');
+for (const [k, r] of store) if (k.includes('databank')) { const h = new Headers(r.headers); h.set('Cache-Control', 'public, max-age=14400'); store.set(k, new Response(await r.clone().arrayBuffer(), { headers: h })); }
+await check('/api/databank-data', 'databank data (edge copy with zone TTL applied)');
+globalThis.fetch = realFetch;
 const rules = fs.readFileSync(new URL('_headers', root), 'utf8').split(/\r?\n/).filter(l => l && !/^[\s#]/.test(l));
 const values = [...fs.readFileSync(new URL('_headers', root), 'utf8').matchAll(/^\s+Cache-Control:\s*(.+?)\s*$/gm)].map(m => m[1]);
 t('_headers: a single catch-all rule, so no comma-joined values', rules.length === 1 && rules[0] === '/*', rules.join(' '));

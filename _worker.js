@@ -7084,7 +7084,9 @@ function dbRowsToObjects(csv) {
 async function databankData(request, ctx) {
   const H = { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=60', 'Access-Control-Allow-Origin': '*' };
   const key = new Request('https://getoutreachnest.com/__cache/databank-data-v1');
-  try { const hit = await caches.default.match(key); if (hit) return hit; } catch (e) {}
+  // The browser always revalidates; only the edge keeps a copy, for 300 s. A cache read can carry the zone's Browser Cache TTL, so set it again.
+  const served = r => { const out = new Response(r.body, r); out.headers.set('Cache-Control', 'public, max-age=0, s-maxage=300, must-revalidate'); return out; };
+  try { const hit = await caches.default.match(key); if (hit) return served(hit); } catch (e) {}
   try {
     const parts = await Promise.all(DB_TABS.map(async (tab) => {
       const r = await fetch('https://docs.google.com/spreadsheets/d/' + DB_SHEET_ID + '/gviz/tq?tqx=out:csv&sheet=' + encodeURIComponent(tab), { headers: { 'Accept': 'text/csv' } });
@@ -7096,7 +7098,7 @@ async function databankData(request, ctx) {
     const body = {}; for (const [tab, rows] of parts) body[tab] = rows;
     const resp = new Response(JSON.stringify(body), { status: 200, headers: Object.assign({}, H, { 'Cache-Control': 'public, max-age=300' }) });
     try { ctx.waitUntil(caches.default.put(key, resp.clone())); } catch (e) {}
-    return resp;
+    return served(resp);
   } catch (e) {
     return new Response(JSON.stringify({ error: 'Data Bank source unavailable', detail: String(e && e.message || e).slice(0, 120) }), { status: 502, headers: Object.assign({}, H, { 'Cache-Control': 'no-store' }) });
   }

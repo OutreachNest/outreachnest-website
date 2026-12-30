@@ -61,4 +61,6 @@ node test_posts_single_source.mjs
 node test_seo_redirects.mjs
 node test_seo_soft404.mjs
 node test_seo_single_hop.mjs
+node test_article_cache_key.mjs
+node test_cache_policy.mjs
 echo "ALL SUITES PASSED"

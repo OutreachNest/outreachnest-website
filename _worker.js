@@ -388,7 +388,7 @@ function postDateToISO(dateStr) {
   if (!m || !MONTHS[m[1]]) return SITE_PUB_DATE;
   return m[2] + "-" + MONTHS[m[1]] + "-01";
 } // Publication date used in BlogPosting schema
-const CACHE_VERSION = "v177"; // Brent stale wording on backup source
+const CACHE_VERSION = "v178"; // five-minute refresh: drop 24h article copies
 
 // v24: Related posts map — 2-3 relevant slugs per post, grouped by topic.
 // Injected as a "Read Next" section before </body> to fix Ahrefs warning
@@ -763,7 +763,12 @@ async function handlePostPage(request, env, ctx, slug) {
   versionedUrl.searchParams.set("_cv", CACHE_VERSION);
   const cacheKey = new Request(versionedUrl.href, { method: "GET" });
   const cachedResp = await cache.match(cacheKey);
-  if (cachedResp) return cachedResp;
+  if (cachedResp) {
+    // Cloudflare raises max-age on cache reads to the zone's Browser Cache TTL (4 h seen live), so set it again.
+    const fresh = new Response(cachedResp.body, cachedResp);
+    fresh.headers.set("Cache-Control", "public, max-age=0, s-maxage=300, must-revalidate");
+    return fresh;
+  }
 
   // Fetch template + posts-data.json in PARALLEL to minimize cold-start latency
   const templateUrl = new URL(request.url);
@@ -862,9 +867,8 @@ async function handlePostPage(request, env, ctx, slug) {
     status: 200,
     headers: {
       "Content-Type": "text/html; charset=UTF-8",
-      // 1-hour browser cache, 24-hour CDN edge cache — long enough to serve AI
-      // crawlers from cache instantly, short enough to pick up post additions.
-      "Cache-Control": "public, max-age=3600, s-maxage=86400",
+      // Five-minute refresh: the edge copy lives 300 s; the browser revalidates, so the two do not add up.
+      "Cache-Control": "public, max-age=0, s-maxage=300, must-revalidate",
     },
   });
 
@@ -4118,7 +4122,7 @@ const __siteWorker = {
       );
       return new Response(noindexHtml, {
         status: 200,
-        headers: { "Content-Type": "text/html; charset=UTF-8", "Cache-Control": "public, max-age=3600" },
+        headers: { "Content-Type": "text/html; charset=UTF-8", "Cache-Control": "public, max-age=300" },
       });
     }
 
@@ -7080,7 +7084,9 @@ function dbRowsToObjects(csv) {
 async function databankData(request, ctx) {
   const H = { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=60', 'Access-Control-Allow-Origin': '*' };
   const key = new Request('https://getoutreachnest.com/__cache/databank-data-v1');
-  try { const hit = await caches.default.match(key); if (hit) return hit; } catch (e) {}
+  // The browser always revalidates; only the edge keeps a copy, for 300 s. A cache read can carry the zone's Browser Cache TTL, so set it again.
+  const served = r => { const out = new Response(r.body, r); out.headers.set('Cache-Control', 'public, max-age=0, s-maxage=300, must-revalidate'); return out; };
+  try { const hit = await caches.default.match(key); if (hit) return served(hit); } catch (e) {}
   try {
     const parts = await Promise.all(DB_TABS.map(async (tab) => {
       const r = await fetch('https://docs.google.com/spreadsheets/d/' + DB_SHEET_ID + '/gviz/tq?tqx=out:csv&sheet=' + encodeURIComponent(tab), { headers: { 'Accept': 'text/csv' } });
@@ -7092,7 +7098,7 @@ async function databankData(request, ctx) {
     const body = {}; for (const [tab, rows] of parts) body[tab] = rows;
     const resp = new Response(JSON.stringify(body), { status: 200, headers: Object.assign({}, H, { 'Cache-Control': 'public, max-age=300' }) });
     try { ctx.waitUntil(caches.default.put(key, resp.clone())); } catch (e) {}
-    return resp;
+    return served(resp);
   } catch (e) {
     return new Response(JSON.stringify({ error: 'Data Bank source unavailable', detail: String(e && e.message || e).slice(0, 120) }), { status: 502, headers: Object.assign({}, H, { 'Cache-Control': 'no-store' }) });
   }

@@ -4524,6 +4524,8 @@ const BRENT_RETRY_DELAY_MS = 1500;                   // pause before the single 
 const BRENT_RETRY_AFTER_MAX_MS = 5000;               // a longer server "Retry-After" is not waited for (next cron retries instead)
 const BRENT_FRED_LOOKBACK_DAYS = 60;                 // FRED request window (~40 trading days; only the 30 newest rows are used)
 const BRENT_FETCH_UA = 'OutreachNest-Market/1.0 (getoutreachnest.com)';
+// Direct EIA API only: with BRENT_FETCH_UA, api.eia.gov answered 403 (HTML) from a Windows test on 1 Jan 2027; this form got 200.
+const BRENT_EIA_UA = 'OutreachNest-Market/1.0 (+https://getoutreachnest.com)';
 const BRENT_HISTORY_MAX = 800;
 // Last-resort source, used only when both EIA and FRED fail: the DataHub open-data copy of the EIA daily series.
 const BRENT_MIRROR_URL = 'https://raw.githubusercontent.com/datasets/oil-prices/main/data/brent-daily.csv';
@@ -4712,7 +4714,7 @@ async function fetchBrentRows(env, fetchFn, nowMs, sleepFn) {
     try {
       const u = 'https://api.eia.gov/v2/petroleum/pri/spt/data/?api_key=' + encodeURIComponent(eiaKey) +
         '&frequency=daily&data[0]=value&facets[series][]=RBRTE&sort[0][column]=period&sort[0][direction]=desc&length=30';
-      const body = await brentGet(fetchFn, u, { headers: { 'Accept': 'application/json', 'User-Agent': BRENT_FETCH_UA } }, 'json', sleep);
+      const body = await brentGet(fetchFn, u, { headers: { 'Accept': 'application/json', 'User-Agent': BRENT_EIA_UA } }, 'json', sleep);
       const v = usable(parseEiaBrentJson(body), 'EIA');
       return { ok: true, source: 'EIA (api.eia.gov) spot price, Europe Brent', series: 'RBRTE', rows: v.good.slice(0, 30), rejected: v.rejected, attempts };
     } catch (e) { attempts.push('EIA: ' + brentRedact(e && e.message || e)); }

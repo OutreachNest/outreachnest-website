@@ -143,7 +143,7 @@ for (const [label, val] of [['blank', ''], ['garbage', 'abc'], ['copied from ano
   g.sheet.rows[1][14] = v; t('invalid signature (' + label + ') -> modified', row(g).status === 'modified'); }
 
 // ---- 5. UpdatedAt
-{ const g = seeded(); g.sheet.rows[1][4] = '1 Jan 2027'; t('manual UpdatedAt change -> modified', row(g).status === 'modified'); }
+{ const g = seeded(); g.sheet.rows[1][4] = '2 Jan 1999'; t('manual UpdatedAt change -> modified', row(g).status === 'modified'); }
 { const g = seeded(); const day = g.sheet.rows[1][4];
   g.sheet.rows[1][4] = new Date(day.length > 10 ? day : day + 'T00:00:00Z'); t('same day re-typed by Sheets as a date value stays verified', row(g).status === 'verified'); }
 

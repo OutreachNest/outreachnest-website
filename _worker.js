@@ -265,7 +265,7 @@ const POSTS_META = {
     desc: "Compare Jinko, Canadian Solar, Longi and Risen panels on product and power warranty, degradation and temperature coefficient, with a Pakistan buyer checklist.",
   },
   "string-inverter-vs-hybrid-vs-microinverter-comparison": {
-    title: "String vs Hybrid vs Microinverter: Which Solar Inverter Do You Need?",
+    title: "String vs Hybrid vs Microinverter: Which Inverter to Pick?",
     desc: "Choose a solar inverter by shading, backup needs and budget, including what net billing means for buyers in Pakistan.",
   },
   "topcon-vs-perc-vs-hjt-solar-panel-technology": {
@@ -298,7 +298,7 @@ const POSTS_META = {
   "b2b-lead-generation-electrical-contractors": { title: "B2B Leads for Electrical Contractors", desc: "Electrical contractors are one of the most reliable B2B markets for lead generation — but finding the right contacts requires a different approach." },
   "electrical-contractor-lead-generation": { title: "Electrical Contractor Lead Generation Guide", desc: "Electrical contractor lead generation is different from most B2B outreach. Here's what works, what doesn't, and how to build a consistent pipeline." },
   "link-building-solar-companies-guide": { title: "Link Building for Solar Companies (2026)", desc: "Solar is one of the most competitive niches for SEO — but most solar companies are doing link building wrong. Here's what actually works in 2026." },
-  "how-to-choose-solar-panel-guide": { title: "How to Choose a Solar Panel in Pakistan: A 2026 Buyer’s Checklist", desc: "Check your roof, temperature coefficient, both warranties, serial numbers and net billing rules before you buy solar panels in Pakistan." },
+  "how-to-choose-solar-panel-guide": { title: "How to Choose a Solar Panel in Pakistan: 2026 Checklist", desc: "Check your roof, temperature coefficient, both warranties, serial numbers and net billing rules before you buy solar panels in Pakistan." },
 };
 
 // v27 (21 Sep 2026) — 301 redirect for /?ref=* → / to resolve Ahrefs "Orphan page"

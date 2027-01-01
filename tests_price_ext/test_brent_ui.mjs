@@ -34,7 +34,7 @@ async function show(api, opts = {}) {
 const row = (marketDate, price) => ({ marketDate, price, unit: 'USD/bbl', source: 'S' });
 const latest = (o = {}) => ({ marketDate: '2026-12-11', price: 73.55, unit: 'USD/bbl', source: 'FRED / U.S. EIA (DCOILBRENTEU) Europe Brent spot', fetchedAt: '2026-12-14T00:00:00.000Z', ageDays: 4, stale: false, ...o });
 const api = (o = {}) => ({ ok: true, unit: 'USD per barrel', latest: latest(), history: [row('2026-12-11', 73.55), row('2026-12-10', 72.10)],
-  status: { lastSuccess: Date.parse('2026-12-15T17:00:47Z'), lastAttempt: Date.parse('2026-12-15T17:00:47Z'), sourceError: null, sheetError: null }, ...o });
+  status: { lastSuccess: Date.parse('2026-12-15T17:00:47Z'), lastProviderFetch: Date.parse('2026-12-15T17:00:47Z'), lastAttempt: Date.parse('2026-12-15T17:00:47Z'), sourceError: null, sheetError: null }, ...o });
 const priceNode = r => r.nodes.find(n => /^\$\d/.test(n._t) && n.style.cssText && /font-size:30px/.test(n.style.cssText));
 
 // ── 1. valid data: every required element, correct format
@@ -50,7 +50,7 @@ t('header row reuses Gold card classes (gold-row / gold-name)', r.nodes.some(n =
 t('market date and fetch time are SEPARATE rows with different values', (() => {
   const md = r.nodes.find(n => n._t === 'Market date'), lf = r.nodes.find(n => n._t === 'Last fetched');
   return md && lf && /11 Dec 2026/.test(r.text.split('Market date')[1].split('Source')[0]) && /15 Dec 2026/.test(r.text.split('Last fetched')[1]) && !/15 Dec 2026/.test(r.text.split('Market date')[1].split('Source')[0]); })());
-t('EIA source mapped to "U.S. EIA"', /U\.S\. EIA/.test((await show(api({ latest: latest({ source: 'EIA (api.eia.gov) spot price, Europe Brent' }) }))).text));
+t('EIA source mapped to "Direct EIA API"', /Direct EIA API · RBRTE/.test((await show(api({ latest: latest({ source: 'EIA (api.eia.gov) spot price, Europe Brent' }) }))).text));
 t('never labelled ICE Brent in the rendered card', !/\bICE\b/.test(r.text));
 
 // ── 2. daily change from valid previous observation only
@@ -124,11 +124,11 @@ t('fetch timestamp is NEVER promoted to market date (unavailable instead)', d.te
 
 // ── 5. fetch-time handling
 d = await show(api({ status: { sourceError: null } }));
-t('no lastSuccess: falls back to the record fetch time (14 Dec 2026, PKT), labelled Last fetched', /Last fetched/.test(d.text) && /14 Dec 2026/.test(d.text) && /PKT/.test(d.text));
+t('no lastSuccess: falls back to the record fetch time (14 Dec 2026, PKT), labelled First fetched', /First fetched/.test(d.text) && /14 Dec 2026/.test(d.text) && /PKT/.test(d.text));
 d = await show(api({ status: {}, latest: latest({ fetchedAt: 'not a date' }) }));
 t('no usable fetch time anywhere: "Not available", nothing fabricated', /Last fetched\s*Not available/.test(d.text.replace(/\s+/g, ' ').replace('Last fetchedNot available', 'Last fetched Not available')) || /Not available/.test(d.text));
 d = await show(api({ latest: latest({ source: '<img src=x onerror=alert(1)>' }) }));
-t('hostile source text is rendered as plain text (textContent), length-capped', /<img src=x onerror=alert\(1\)>/.test(d.text));
+t('unrecognised or hostile source text is never shown', !/<img|onerror/.test(d.text) && /source not recognised/.test(d.text));
 
 // ── 6. static markup and safety
 t('block never uses innerHTML / insertAdjacentHTML / document.write', !/innerHTML|insertAdjacentHTML|document\.write/.test(block));

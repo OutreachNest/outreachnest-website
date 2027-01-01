@@ -1,4 +1,5 @@
 // Solar Equipment Price Board (Phase 1A): classification, status rules, rendering, placement, placeholder removal. No network; time is injected.
+import crypto from 'crypto';
 import fs from 'fs';
 import { t, summary } from './harness.mjs';
 if (!process.env.PATCHED_MARKET) { console.error('Run via run_all.sh'); process.exit(2); }
@@ -132,7 +133,15 @@ if (process.env.HEAD_MARKET) {
   const cssB = B.split('\n').filter(cssTouch), cssH = H.split('\n').filter(cssTouch);
   t('isolation: every HEAD ticker / market / index CSS line is unchanged and in order; the only added lines are the approved .mkt-fix rules', cssH.length > cssB.length && cssH.filter(l => !/^\s*\.mkt-fix/.test(l)).join('\n') === cssB.join('\n'));
   const E1 = slice(B, '// ==== ENERGY_TICKER BEGIN', '// ==== ENERGY_TICKER END'), E2 = slice(H, '// ==== ENERGY_TICKER BEGIN', '// ==== ENERGY_TICKER END');
-  const eL = x => x.split('\n'), eAdd = eL(E2).filter(l => !eL(E1).includes(l)), eRem = eL(E1).filter(l => !eL(E2).includes(l));
+  // Deliberate change (Brent ticker: change rule + provider label). Only the EXACT approved text is swapped back to the
+  // previous text; any other edit in these regions, including inside the helpers (pinned by hash), still fails below.
+  const brentApproved = x => {
+    const h0 = x.indexOf('  function brentSourceLabel(s){'), h1 = x.indexOf('  function energyItems(){');
+    if (h0 < 0 || h1 < h0 || crypto.createHash('sha256').update(x.slice(h0, h1)).digest('hex') !== 'de4d5f24fe55c1a14e2b59f317a9a5c5e1c5b23ac66fedb6574009be7c6387c5') return x;
+    return (x.slice(0, h0) + x.slice(h1)).replace("      var bl=b.latest,prev=brentPrev(b,Date.now());\n      out.push('\ud83d\udee2\ufe0f Brent Europe Spot <span class=\"tval neu\">'+num(bl.price,2)+'</span><span class=\"tu\">USD/bbl</span>'+(prev?move(bl.price-prev.price,2)+'<span class=\"tu\">vs '+esc(dm(prev.marketDate))+'</span>':'')\n        +'<span class=\"tu\">\u00b7 market date '+esc(dmy(bl.marketDate))+' \u00b7 '+esc(brentSourceLabel(bl.source))+'</span>'+(bl.stale?'<span class=\"tflag\">STALE</span>':''));\n    }\n", () => "      var bl=b.latest,prev=b.history&&b.history[1]&&isFinite(b.history[1].price)?b.history[1].price:null;\n      out.push('\ud83d\udee2\ufe0f Brent Europe Spot <span class=\"tval neu\">'+num(bl.price,2)+'</span><span class=\"tu\">USD/bbl</span>'+(prev!==null?move(bl.price-prev,2):'')\n        +'<span class=\"tu\">\u00b7 market date '+esc(dmy(bl.marketDate))+' \u00b7 EIA RBRTE</span>'+(bl.stale?'<span class=\"tflag\">STALE</span>':''));\n    }\n");
+  };
+  const E2a = E2 === null ? null : brentApproved(E2);
+  const eL = x => x.split('\n'), eAdd = eL(E2a).filter(l => !eL(E1).includes(l)), eRem = eL(E1).filter(l => !eL(E2a).includes(l));
   const GET_NEW = "    fetch(url).then(function(r){if(!r.ok)throw 0;return r.json();}).then(function(d){ST[key]=d&&d.ok?d:(ST[key]||null);},function(){ST[key]=(ST[key]||null);}).then(function(){window.renderEnergyTicker();if(key==='solar')renderSolarCard();});";
   t('isolation: Energy ticker block differs from HEAD only in the LPG consumer lines and the exact approved last-valid-retention line in get() (Brent and solar-irradiation rows untouched)', E1 !== null && E2 !== null && eRem.every(l => /LPG Consumer|ST\[key\]=d&&d\.ok\?d:null/.test(l)) && eAdd.filter(l => l.trim() !== '}' && l !== GET_NEW).every(l => /lpgNoPriceText|lpgPolicyTail|Dated, explicit|var po=|verified===true|no OGRA consumer price on record|LPG Consumer|last-recorded/.test(l)) && eAdd.includes(GET_NEW) && eAdd.filter(l => l.trim() === '}').length <= 2);
   const L1 = slice(B, 'function loadKSE30()', 'loadKSE30();'), L2 = slice(H, 'function loadKSE30()', '// ==== SOLAR_EQ BEGIN');

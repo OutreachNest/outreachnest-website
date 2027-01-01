@@ -31,6 +31,7 @@ node test_brent_sheet_first.mjs
 node test_solar_market.mjs
 node test_brent_ui.mjs
 node test_brent_history.mjs
+node test_brent_display.mjs
 node test_market_colors.mjs
 node test_solar_irradiation.mjs
 node test_psx_session.mjs

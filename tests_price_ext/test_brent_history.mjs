@@ -37,7 +37,7 @@ const gen = n => { const out = []; let d = Date.parse('2026-12-11T00:00:00Z'); f
 let r = await show(api());
 t('uses the single existing /api/brent endpoint (one fetch, no new API)', fetchCount === 1 && lastUrl === '/api/brent');
 t('headers shown', ['Market date', 'Price (USD/bbl)', 'Daily movement', 'Source'].every(h => r.text.includes(h)));
-t('three rows rendered with dates, prices, source EIA', /11 Dec 2026/.test(r.text) && /10 Dec 2026/.test(r.text) && /9 Dec 2026/.test(r.text) && /\$73\.55/.test(r.text) && /\$72\.10/.test(r.text) && /\$74\.00/.test(r.text) && (r.text.match(/U\.S\. EIA/g) || []).length === 3);
+t('three rows rendered with dates, prices, source EIA', /11 Dec 2026/.test(r.text) && /10 Dec 2026/.test(r.text) && /9 Dec 2026/.test(r.text) && /\$73\.55/.test(r.text) && /\$72\.10/.test(r.text) && /\$74\.00/.test(r.text) && (r.text.match(/Direct EIA API · RBRTE/g) || []).length === 3);
 t('newest row labelled "latest published", not "live"/"current"', /latest published/.test(r.text) && !/\blive\b|\bcurrent\b/i.test(r.text));
 t('daily movement up vs previous obs: ▲ +$1.45 (+2.01%)', /▲ \+\$1\.45 \(\+2\.01%\)/.test(r.text));
 t('daily movement down: ▼ −$1.90 (−2.57%) styled dn', /▼ −\$1\.90 \(−2\.57%\)/.test(r.text) && r.nodes.some(n => n.className === 'row-change cost-dn'));
@@ -76,7 +76,7 @@ t('exactly 5 records: all shown, no toggle button', dataRows(r.hbox).length === 
 r = await show(api());
 t('3 records: all shown, no toggle button, count label only', dataRows(r.hbox).length === 4 && !toggle(r.hbox) && /3 readings/.test(r.text));
 r = await show(api({ history: gen(12) }));
-t('latest reading keeps its "latest published" badge and the price/movement/source fields in both states', (() => { const c = r.text; const c1 = /latest published/.test(c) && /\$70\.00|\$70\.0/.test(c) || /▲|▼/.test(c); toggle(r.hbox).click(); const e = r.hbox.textContent; return c1 && /latest published/.test(e) && (e.match(/U\.S\. EIA/g) || []).length === 12 && (e.match(/latest published/g) || []).length === 1; })());
+t('latest reading keeps its "latest published" badge and the price/movement/source fields in both states', (() => { const c = r.text; const c1 = /latest published/.test(c) && /\$70\.00|\$70\.0/.test(c) || /▲|▼/.test(c); toggle(r.hbox).click(); const e = r.hbox.textContent; return c1 && /latest published/.test(e) && (e.match(/Direct EIA API · RBRTE/g) || []).length === 12 && (e.match(/latest published/g) || []).length === 1; })());
 r = await show(api({ latest: latest({ marketDate: '2026-12-04', ageDays: 11, stale: true }), history: gen(12).map((x, i) => ({ ...x, marketDate: new Date(Date.parse('2026-12-04') - i * 86400000).toISOString().slice(0, 10) })) }));
 t('stale status is kept in the collapsed and expanded states (tag + warning note)', (() => { const c = /STALE · latest published/.test(r.text) && /Stale: the newest observation is 11 days old/.test(r.text); toggle(r.hbox).click(); return c && /STALE · latest published/.test(r.hbox.textContent) && /Stale: the newest observation is 11 days old/.test(r.hbox.textContent); })());
 
@@ -97,7 +97,7 @@ for (const [name, a, o] of [['reject', api(), { reject: true }], ['ok:false', { 
 r = await show(api(), { noHistoryBox: true });
 t('missing history container does not break the Brent card', /Europe Brent Spot/.test(r.card));
 r = await show(api({ history: [row('2026-12-11', 73.55, '<img src=x onerror=alert(1)>'), row('2026-12-10', 72)] }));
-t('hostile source rendered as text only', /<img src=x/.test(r.text));
+t('unrecognised or hostile source text is never shown', !/<img|onerror/.test(r.text) && /source not recognised/.test(r.text));
 
 // static markup
 const m = cur.indexOf('<div class="card" id="brent-history-card"'), g = cur.indexOf('<!-- Gold & Silver -->'), bc = cur.indexOf('<div class="card" id="brent-card">');

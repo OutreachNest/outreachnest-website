@@ -3220,15 +3220,35 @@ window.addEventListener('load', function(){
     return (po&&po.verified===true?'OGRA notifies only the producer price since ':'reported policy change since ')+dmy(since)+(po&&po.verified===true?'':' (unverified)');
   }
   function lpgNoPriceText(l){return 'no OGRA consumer price on record · '+lpgPolicyTail(l);}
+  function brentSourceLabel(s){   // exact identifiers written by the Worker; other text is never shown
+    var M={'EIA (api.eia.gov) spot price, Europe Brent':'Direct EIA API · RBRTE',
+      'FRED API / U.S. EIA (DCOILBRENTEU) Europe Brent spot':'FRED API (U.S. EIA data) · DCOILBRENTEU',
+      'FRED / U.S. EIA (DCOILBRENTEU) Europe Brent spot':'FRED (U.S. EIA data) · DCOILBRENTEU',
+      'DataHub open-data mirror of U.S. EIA Europe Brent spot':'DataHub mirror of U.S. EIA data · RBRTE'};
+    var k=String(s||'').trim();
+    return Object.prototype.hasOwnProperty.call(M,k)?M[k]:'source not recognised';
+  }
+  // Same rule as the Brent card: previous observation 1..4 calendar days earlier, never for stale data.
+  function brentPrev(b,nowMs){
+    var l=b.latest,h=b.history;
+    function day(s){return /^\d{4}-\d{2}-\d{2}$/.test(s||'')?Date.parse(s+'T00:00:00Z'):NaN;}
+    function ok(n){return typeof n==='number'&&isFinite(n)&&n>0&&n<1000;}
+    var t=day(l.marketDate);
+    if(!isFinite(t)||!ok(l.price)||l.stale===true||Math.floor((nowMs-t)/86400000)>5) return null;
+    if(!Array.isArray(h)||!h[0]||h[0].marketDate!==l.marketDate||!(Math.abs(h[0].price-l.price)<0.005)) return null;
+    for(var i=1;i<h.length;i++){var p=h[i];
+      if(p&&ok(p.price)&&day(p.marketDate)<t){var gap=Math.round((t-day(p.marketDate))/86400000);return gap>=1&&gap<=4?p:null;}}
+    return null;
+  }
   function energyItems(){
     var out=[],b=ST.brent,l=ST.lpg,s=ST.solar;
     // Brent — Europe Brent Spot (EIA RBRTE): market observation date always shown, STALE flagged, never "live"
     if(b===undefined) out.push('🛢️ Brent <span class="tu">loading…</span>');
     else if(!b||!b.latest) out.push('🛢️ Brent <span class="tval flat tna">N/A</span><span class="tu">USD/bbl · unavailable</span>');
     else{
-      var bl=b.latest,prev=b.history&&b.history[1]&&isFinite(b.history[1].price)?b.history[1].price:null;
-      out.push('🛢️ Brent Europe Spot <span class="tval neu">'+num(bl.price,2)+'</span><span class="tu">USD/bbl</span>'+(prev!==null?move(bl.price-prev,2):'')
-        +'<span class="tu">· market date '+esc(dmy(bl.marketDate))+' · EIA RBRTE</span>'+(bl.stale?'<span class="tflag">STALE</span>':''));
+      var bl=b.latest,prev=brentPrev(b,Date.now());
+      out.push('🛢️ Brent Europe Spot <span class="tval neu">'+num(bl.price,2)+'</span><span class="tu">USD/bbl</span>'+(prev?move(bl.price-prev.price,2)+'<span class="tu">vs '+esc(dm(prev.marketDate))+'</span>':'')
+        +'<span class="tu">· market date '+esc(dmy(bl.marketDate))+' · '+esc(brentSourceLabel(bl.source))+'</span>'+(bl.stale?'<span class="tflag">STALE</span>':''));
     }
     // LPG consumer — only a verified, dated OGRA consumer price; otherwise an explicit unavailable state
     if(l===undefined) out.push('🟠 LPG Consumer <span class="tu">loading…</span>');
@@ -3322,7 +3342,15 @@ window.addEventListener('load', function(){
   function fmtDate(iso){return new Date(iso+'T00:00:00Z').toLocaleDateString('en-GB',{timeZone:'UTC',weekday:'short',day:'numeric',month:'short',year:'numeric'});}
   function fmtPkt(ms){var d=new Date(ms);if(!isFinite(d.getTime()))return null;
     return d.toLocaleString('en-PK',{timeZone:'Asia/Karachi',day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'})+' PKT';}
-  function srcLabel(s){s=String(s||'');if(/^EIA/i.test(s))return 'U.S. EIA';if(/FRED/i.test(s))return 'FRED (U.S. EIA data)';return s.slice(0,60)||null;}
+  function brentSourceLabel(s){   // exact identifiers written by the Worker; other text is never shown
+    var M={'EIA (api.eia.gov) spot price, Europe Brent':'Direct EIA API · RBRTE',
+      'FRED API / U.S. EIA (DCOILBRENTEU) Europe Brent spot':'FRED API (U.S. EIA data) · DCOILBRENTEU',
+      'FRED / U.S. EIA (DCOILBRENTEU) Europe Brent spot':'FRED (U.S. EIA data) · DCOILBRENTEU',
+      'DataHub open-data mirror of U.S. EIA Europe Brent spot':'DataHub mirror of U.S. EIA data · RBRTE'};
+    var k=String(s||'').trim();
+    return Object.prototype.hasOwnProperty.call(M,k)?M[k]:'source not recognised';
+  }
+  function srcLabel(s){return s?brentSourceLabel(s):null;}
   // Pure view-model: returns {state:'unavailable'} unless a valid price AND a valid market date exist.
   function brentView(d,nowMs){
     if(!d||d.ok!==true||!d.latest)return {state:'unavailable'};
@@ -3333,7 +3361,10 @@ window.addEventListener('load', function(){
            ageDays:(typeof l.ageDays==='number'&&isFinite(l.ageDays))?l.ageDays:(age>=0?age:null),
            stale:l.stale===true||age>STALE_DAYS,change:null,fetchedMs:null,refreshFailing:false};
     var st=d.status||{};
-    var f=(typeof st.lastSuccess==='number'&&st.lastSuccess>0)?st.lastSuccess:Date.parse(l.fetchedAt||'');
+    var pf=typeof st.lastProviderFetch==='number'&&st.lastProviderFetch>0;   // lastSuccess can be a Sheet time, so it is not used here
+    var f=pf?st.lastProviderFetch:Date.parse(l.fetchedAt||'');
+    v.fetchedLabel=pf?'Last fetched':'First fetched';
+    v.sheetPending=!!st.sheetError;
     v.fetchedMs=isFinite(f)&&f>0?f:null;             // a FETCH time — never used as the market date
     v.refreshFailing=!!st.sourceError;
     v.backup=st.backup===true;                        // latest refresh came from the mirror, not from EIA or FRED
@@ -3442,12 +3473,13 @@ window.addEventListener('load', function(){
     var det=el('div','');det.style.cssText='margin-top:12px';
     det.appendChild(detailRow('Market date',fmtDate(v.marketDate),false));
     det.appendChild(detailRow('Source',v.source||'Not stated',false));
-    det.appendChild(detailRow('Last fetched',(v.fetchedMs?fmtPkt(v.fetchedMs):null)||'Not available',true));
+    det.appendChild(detailRow(v.fetchedLabel,(v.fetchedMs?fmtPkt(v.fetchedMs):null)||'Not available',true));
     box.appendChild(det);
     // notes
     // When the latest refresh attempt FAILED we must not claim the source has nothing newer: we do not know that.
     if(v.stale)box.appendChild(note('⚠ Stale: the latest market price is '+(v.ageDays!=null?v.ageDays+' days':'several days')+' old'+(v.refreshFailing?'. The most recent refresh attempt also failed, so a newer observation may exist.':v.backup?' and no newer price has reached this page.':' and the source has not published a newer one.')+' Do not treat it as the current price.',amber));
     else if(v.ageDays!=null&&v.ageDays>=1)box.appendChild(note('Latest published market date (weekend/holiday or publication lag) — not a live quote.','var(--muted)'));
+    if(v.sheetPending)box.appendChild(note('Archive sync pending: the price shown is the last confirmed one and may be older than the last fetch.','var(--muted)'));
     if(v.backup)box.appendChild(note('Backup source in use: the latest refresh could not get this series directly from EIA or FRED.',amber));
     if(v.fredApi){var fn=note('This product uses the FRED® API but is not endorsed or certified by the Federal Reserve Bank of St. Louis. By using this data you agree to the ','var(--muted)');
       var fa=el('a','','FRED API Terms of Use');fa.href='https://fred.stlouisfed.org/docs/api/terms_of_use.html';fa.target='_blank';fa.rel='noopener noreferrer';fa.style.color='var(--green)';fn.appendChild(fa);box.appendChild(fn);}

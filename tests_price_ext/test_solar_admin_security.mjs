@@ -316,7 +316,8 @@ const update = async (env, cookie, o) => {
     // Deliberate change (29 Dec 2026): /api/brent status gains the boolean `backup`; everything else must stay identical.
     { const env = () => mkEnv(kvSync(solarRec), { APPS_SCRIPT_URL: '' }); const o = await j(await W(OLD, '/api/brent', ref, env())), n = await j(await W(NEW, '/api/brent', ref, env()));
       const hasFlag = !!(n.b && n.b.status && typeof n.b.status.backup === 'boolean'); if (hasFlag) delete n.b.status.backup;
-      t('G3 /api/brent identical to 7cf416f apart from the added status.backup flag', o.s === n.s && JSON.stringify(o.b) === JSON.stringify(n.b)); }
+      const pf = n.b && n.b.status ? n.b.status.lastProviderFetch : undefined; if (pf === null || Number.isFinite(pf)) delete n.b.status.lastProviderFetch;
+      t('G3 /api/brent identical to 7cf416f apart from the added status.backup flag and status.lastProviderFetch', o.s === n.s && JSON.stringify(o.b) === JSON.stringify(n.b)); }
     t('G3 /api/lpg-consumer: every field of 7cf416f deep-equal except the hedged empty-state message; only policy and status added', o.s === n.s && Object.keys(o.b).filter(k => k !== 'message').every(k => JSON.stringify(o.b[k]) === JSON.stringify(n.b[k])) && added === 'policy,status' && n.b.status === 'no-official-price' && n.b.policy.verified === false && /NOT been verified/.test(n.b.message) && n.b.latest === null); }
   t('G3 /admin login page identical to 7cf416f', await sameBody('/admin', {}, () => mkEnv(new FakeKV())));
   const lpg = { method: 'POST', headers: { Referer: ORIGIN + '/market', Origin: ORIGIN, 'Content-Type': 'application/json' }, body: '{}' };

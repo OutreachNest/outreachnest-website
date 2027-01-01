@@ -4865,7 +4865,8 @@ function brentApiPayload(history, status, nowMs) {
     // Public status is deliberately generic: source/Apps Script error text and per-source diagnostics stay in protected KV (brent_status).
     status: { lastSuccess: status.sheetConfirmedAt || (status.sheetError ? null : status.lastSuccess) || null, lastAttempt: status.lastAttempt || null,
               sourceError: status.error ? 'source temporarily unavailable' : null, sheetError: status.sheetError ? 'archive sync pending' : null,
-              backup: /mirror/i.test(String(status.source || '')) }
+              backup: /mirror/i.test(String(status.source || '')),
+              lastProviderFetch: status.lastSuccess || null }   // when a provider last returned valid rows; never a Sheet-confirmation time
   };
 }
 

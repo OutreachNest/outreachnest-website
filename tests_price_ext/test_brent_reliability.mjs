@@ -191,6 +191,44 @@ for (const code of [400, 401, 403, 404]) {
   const healthy = JSON.stringify(X.brentApiPayload([], { lastSuccess: 1, lastAttempt: 2 }, NOW));
   t('healthy status shows null errors', /"sourceError":null/.test(healthy) && /"sheetError":null/.test(healthy));
 }
+// ── EIA-only User-Agent (1 Jan 2027). Mocked network and a dummy key only.
+{
+  const EIA_UA = 'OutreachNest-Market/1.0 (+https://getoutreachnest.com)';
+  const SHARED_UA = 'OutreachNest-Market/1.0 (getoutreachnest.com)';
+  const KEY = 'DUMMYEIAKEY000000000000000000000000000';
+  const EIA = 'https://api.eia.gov', FAPI = 'https://api.stlouisfed.org';
+  const CSV_ACCEPT = 'text/csv, text/plain;q=0.9, */*;q=0.5';
+  const mirror = 'Date,Price\n' + '1987-05-20,18.63\n'.repeat(400) + '2026-12-11,73.90\n2026-12-14,75.10\n';
+  const heads = (f, p) => f.calls.filter(c => c.u.startsWith(p)).map(c => c.o.headers);
+  const every = (list, ua, accept) => list.length > 0 && list.every(h => h['User-Agent'] === ua && h.Accept === accept && Object.keys(h).length === 2);
+  const logged = [], saved = {};
+  for (const m of ['log', 'info', 'warn', 'error', 'debug']) { saved[m] = console[m]; console[m] = (...a) => logged.push(a.map(String).join(' ')); }
+  let env, f, r, envOk, fOk;
+  try {
+    envOk = mkEnv({ EIA_API_KEY: KEY }); fOk = net({ [EIA]: [ok('', eiaOk)], 'https://script.test': [sheetOK] });
+    await run(envOk, fOk);
+    // Every source fails, so each one is requested. The EIA error text carries the request address with the key.
+    env = mkEnv({ EIA_API_KEY: KEY, FRED_API_KEY: 'DUMMYFREDKEY' }); sleeps.length = 0;
+    f = net({ [EIA]: [http(503), new Error('boom ' + EIA + '/v2/?api_key=' + KEY)], [FAPI]: [http(503)], [FRED]: [http(520)], [MIRROR]: [http(503)] });
+    r = await run(env, f);
+  } finally { Object.assign(console, saved); }
+  const failSleeps = sleeps.slice();
+  t('EIA UA: a successful direct EIA request sends the new value and the same Accept header', every(heads(fOk, EIA), EIA_UA, 'application/json') && fOk.calls[0].u.startsWith(EIA));
+  t('EIA UA: EIA stays primary (success means no other source is requested)', fOk.calls.every(c => c.u.startsWith(EIA) || c.u.startsWith('https://script.test')) && /EIA/.test(hist(envOk)[0].source));
+  t('EIA UA: the retried EIA request sends the new value too', heads(f, EIA).length === 2 && every(heads(f, EIA), EIA_UA, 'application/json'));
+  t('EIA UA: FRED API keeps the shared value and Accept header', every(heads(f, FAPI), SHARED_UA, 'application/json'));
+  t('EIA UA: FRED CSV keeps the shared value and Accept header', every(heads(f, FRED), SHARED_UA, CSV_ACCEPT));
+  t('EIA UA: DataHub mirror keeps the shared value and Accept header', every(heads(f, MIRROR), SHARED_UA, CSV_ACCEPT));
+  const order = f.calls.map(c => [EIA, FAPI, FRED, MIRROR].findIndex(p => c.u.startsWith(p))).filter(i => i >= 0).join('');   // Sheet calls are not a data source
+  t('EIA UA: fallback order and two attempts per source unchanged', !r.ok && order === '00112233');
+  t('EIA UA: retry delay and per-attempt timeout unchanged', failSleeps.length === 4 && new Set(failSleeps).size === 1 && f.calls.every(c => !!c.o.signal));
+  const stored = JSON.stringify([...env.LICENSE_KV.m.entries(), ...envOk.LICENSE_KV.m.entries()]);
+  const sheetBodies = fOk.calls.filter(c => c.u.startsWith('https://script.test')).map(c => c.o.body).join('');
+  const payload = JSON.stringify([X.brentApiPayload(hist(env), status(env), NOW), X.brentApiPayload(hist(envOk), status(envOk), NOW)]);
+  t('EIA UA: dummy key absent from logs, KV, status, Sheet requests and public payload', ![logged.join('\n'), stored, sheetBodies, payload, JSON.stringify(r)].some(x => x.includes(KEY)));
+  const src = fs.readFileSync(process.env.PATCHED_WORKER, 'utf8');
+  t('EIA UA: new constant is declared once and used once; shared constant unchanged', src.split('BRENT_EIA_UA').length === 3 && src.includes("const BRENT_FETCH_UA = '" + SHARED_UA + "';") && src.includes("const BRENT_EIA_UA = '" + EIA_UA + "';"));
+}
 // ── 11. no regression: everything outside the PRICE_EXT block is byte-identical to production main
 {
   const base = fs.readFileSync(process.env.BASE_WORKER, 'utf8'), cur = fs.readFileSync(process.env.PATCHED_WORKER, 'utf8');
